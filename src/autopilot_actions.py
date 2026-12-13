@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Klikaci, kamerove a stavitelske rutiny pro FoE Cechovni bitvy (100% BEZ klavesy Esc)."""
+"""Klikaci, kamerove, mestske (vstup do CB) a stavitelske rutiny pro FoE (100% BEZ klavesy Esc)."""
 
 from __future__ import annotations
 
@@ -12,13 +12,14 @@ FIGHT_Y1, FIGHT_Y2 = 823, 826
 ATTACK_BTN_X1, ATTACK_BTN_X2 = 955, 975
 ATTACK_BTN_Y1, ATTACK_BTN_Y2 = 825, 834
 SAFE_MAP_X, SAFE_MAP_Y = 435, 560
+DEFAULT_CB_ENTRY_X, DEFAULT_CB_ENTRY_Y = 1155, 505
 
 TEST_RE = re.compile(r"^TEST:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 MID_STOP_RE = re.compile(r"^(LM|RM)_(\d+)$")
 
 
 class AutopilotActionsMixin:
-    """Obsahuje akce kamery, zavirani oken krizkem [X] / klikem do mapy, utok i stavbu Polnich taboru."""
+    """Obsahuje akce kamery, zavirani oken krizkem [X] / klikem do mapy, vstup do CB, utok i stavbu taboru."""
 
     def _sync_monitor_for_hwnd(self, hwnd: int) -> tuple[int, int, int, int]:
         mx, my, mw, mh = self.ctrl.get_monitor_rect(hwnd)
@@ -41,6 +42,78 @@ class AutopilotActionsMixin:
         gx, gy = self.scanner.to_global(lx, ly)
         self.ctrl.move_mouse(gx, gy)
 
+    def _is_already_in_cb(self, cmd: str) -> bool:
+        with self._lock:
+            fresh = (time.time() - self.telemetry_at) < 3.5
+            active_map = str(self.telemetry.get("activeMap") or "") if fresh else ""
+        return active_map == "gg" or bool(cmd and cmd not in ("WAIT:MIMO_CB", "IDLE"))
+
+    def _align_city_to_rt_for_cb(self, hwnd: int) -> None:
+        """Oddali kameru mesta a 3 tahy ji dorazi do praveho horniho rohu (RT), kde stoji budova CB."""
+        self.ctrl.release_r()
+        self._sync_monitor_for_hwnd(hwnd)
+        self.scanner.refresh_snapshot()
+        self.dismiss_modal_popup_if_open(False)
+        cx, cy = self.scanner.find_top_right_close_btn()
+        if cx > 0 and cy > 0:
+            self._click_local(cx, cy, hold_ms=16)
+            time.sleep(0.18)
+        self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+        time.sleep(0.03)
+        self.ctrl.wheel_down(12)
+        time.sleep(0.08)
+        for _ in range(3):
+            self._drag_canvas(1460, 240, 435, 850, steps=6, hold_end_s=0.105)
+        time.sleep(0.18)
+
+    def enter_cb_from_city(self) -> str:
+        """Probudi/spusti FoE a pokud je hra ve meste (WAIT:MIMO_CB), srovna RT a klikne na budovu CB."""
+        if getattr(self, "_cb_nav_busy", False):
+            return "busy"
+        self._cb_nav_busy = True
+        try:
+            hwnd, _, _ = self.ctrl.find_foe_window()
+            if not hwnd:
+                url = str(self.config.get("default_foe_url") or "https://cz8.forgeofempires.com/game/index")
+                self.ctrl.launch_browser_foe(url)
+                self.log("Spoustim Chrome s FoE — cekam na nacteni okna...")
+                deadline_launch = time.monotonic() + 16.0
+                while time.monotonic() < deadline_launch and self._running:
+                    time.sleep(0.5)
+                    hwnd, _, _ = self.ctrl.find_foe_window()
+                    if hwnd:
+                        time.sleep(3.0)
+                        break
+                if not hwnd:
+                    self.log("Okno FoE se zatim nenacetlo — zkus Vstoupit do CB za chvili znovu")
+                    return "launched_waiting"
+
+            self._sync_monitor_for_hwnd(hwnd)
+            self.ctrl.bring_to_foreground(hwnd)
+            time.sleep(0.28)
+            if self._is_already_in_cb(self._get_current_command()[1]):
+                self.log("Mapa Cechovnich bitev uz je otevrena")
+                return "already_in_cb"
+
+            cb_x = int(self.config.get("cb_entry_x") or DEFAULT_CB_ENTRY_X)
+            cb_y = int(self.config.get("cb_entry_y") or DEFAULT_CB_ENTRY_Y)
+            self.log(f"Srovnavam mesto na RT a oteviram Cechovni bitvy ({cb_x}, {cb_y})...")
+            self._align_city_to_rt_for_cb(hwnd)
+            self._click_local(cb_x, cb_y, hold_ms=24)
+
+            wait_until = time.monotonic() + 4.8
+            while time.monotonic() < wait_until and self._running:
+                time.sleep(0.22)
+                if self._is_already_in_cb(self._get_current_command()[1]):
+                    self.invalidate_camera_state()
+                    self.ctrl.beep(880, 90)
+                    self.log("Vstup do Cechovnich bitev uspesny — mapa CB aktivni")
+                    return "entered_cb"
+            self.log(f"Kliknuto na budovu CB ({cb_x}, {cb_y}) — pokud se neotevrela, zkalibruj pozici pres F7")
+            return "clicked_cb"
+        finally:
+            self._cb_nav_busy = False
+
     def dismiss_modal_popup_if_open(self, take_snapshot: bool = False) -> int:
         if take_snapshot:
             self.scanner.refresh_snapshot()
@@ -49,14 +122,15 @@ class AutopilotActionsMixin:
             return 0
         self.ctrl.release_r()
         self.reset_prep_state()
-        ox = self.scanner.modal_click_x + random.randint(-16, 16)
-        oy = self.scanner.modal_click_y + random.randint(-2, 2)
-        self._click_local(ox, oy, hold_ms=random.randint(14, 22))
+        self._click_local(
+            self.scanner.modal_click_x + random.randint(-16, 16),
+            self.scanner.modal_click_y + random.randint(-2, 2),
+            hold_ms=random.randint(14, 22),
+        )
         time.sleep(0.26 if kind == 3 else 0.135)
         return kind
 
     def close_any_center_dialogs(self, max_attempts: int = 7) -> None:
-        """Zavira modalni okna, Spravu armady / Provincni budovy krizkem [X] a Provincii klikem do mapy — BEZ Esc!"""
         self.ctrl.release_r()
         for _ in range(max(1, max_attempts)):
             cmd = self._get_current_command()[1]
@@ -71,11 +145,7 @@ class AutopilotActionsMixin:
                 continue
             close_x, close_y = self.scanner.find_top_right_close_btn()
             if close_x > 0 and close_y > 0:
-                self._click_local(
-                    close_x + random.randint(-4, 4),
-                    close_y + random.randint(-3, 3),
-                    hold_ms=16,
-                )
+                self._click_local(close_x + random.randint(-4, 4), close_y + random.randint(-3, 3), hold_ms=16)
                 time.sleep(0.155)
                 continue
             if not self.scanner.is_center_dialog_open():
@@ -104,8 +174,7 @@ class AutopilotActionsMixin:
         time.sleep(0.018)
         self.ctrl.wheel_down(8)
         time.sleep(0.045)
-        self.map_zoomed_out = True
-        self.last_zoom_out_at = time.monotonic()
+        self.map_zoomed_out, self.last_zoom_out_at = True, time.monotonic()
 
     def ensure_zoomed_out(self, force: bool = False) -> None:
         if force or not self.map_zoomed_out or (time.monotonic() - self.last_zoom_out_at) >= 60.0:
@@ -132,12 +201,7 @@ class AutopilotActionsMixin:
         if m:
             base_stop = "LT" if m.group(1) == "LM" else "RT"
             mid_shift = min(560, int(m.group(2)))
-        coords = {
-            "LT": (435, 220, 1420, 860),
-            "RT": (1460, 220, 435, 860),
-            "LB": (435, 860, 1420, 220),
-            "RB": (1460, 860, 435, 220),
-        }
+        coords = {"LT": (435, 220, 1420, 860), "RT": (1460, 220, 435, 860), "LB": (435, 860, 1420, 220), "RB": (1460, 860, 435, 220)}
         if base_stop in coords:
             x1, y1, x2, y2 = coords[base_stop]
             self._drag_canvas(x1, y1, x2, y2, steps=5, hold_end_s=0.035)
@@ -145,15 +209,10 @@ class AutopilotActionsMixin:
         if mid_shift > 0:
             self._drag_canvas(SAFE_MAP_X, 835, SAFE_MAP_X, 835 - mid_shift, steps=6, hold_end_s=0.105)
         time.sleep(0.025)
-        self.known_camera_stop = stop_code
-        self.known_camera_at = time.monotonic()
+        self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
 
     def _click_attack_button_once(self) -> None:
-        self._click_local(
-            random.randint(ATTACK_BTN_X1, ATTACK_BTN_X2),
-            random.randint(ATTACK_BTN_Y1, ATTACK_BTN_Y2),
-            hold_ms=random.randint(13, 21),
-        )
+        self._click_local(random.randint(ATTACK_BTN_X1, ATTACK_BTN_X2), random.randint(ATTACK_BTN_Y1, ATTACK_BTN_Y2), hold_ms=random.randint(13, 21))
 
     def _click_sector_and_wait_dialog(self, gx: int, gy: int, timeout_s: float = 0.60) -> bool:
         self.ctrl.click_at(gx + random.randint(-2, 2), gy + random.randint(-2, 2), hold_ms=random.randint(14, 22))
@@ -181,10 +240,8 @@ class AutopilotActionsMixin:
             self.ensure_zoomed_out()
             self.move_camera_to_stop(stop_code)
         self.ctrl.move_mouse(gx, gy)
-        self.prepped_stop, self.prepped_sig = stop_code, sig
-        self.prepped_at = time.monotonic()
-        self.known_camera_stop, self.known_camera_at = stop_code, self.prepped_at
-        self.last_auto_action_at = self.prepped_at
+        self.prepped_stop, self.prepped_sig, self.prepped_at = stop_code, sig, time.monotonic()
+        self.known_camera_stop, self.known_camera_at, self.last_auto_action_at = stop_code, self.prepped_at, self.prepped_at
 
     def open_sector_and_start_attack(self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int) -> bool:
         self.ctrl.release_r()
@@ -198,19 +255,16 @@ class AutopilotActionsMixin:
             return False
         if first_pop == 3:
             self.close_any_center_dialogs(6)
-
         now = time.monotonic()
         self.scanner.refresh_snapshot()
         was_prepped = self.prepped_stop == stop_code and (now - self.prepped_at) < 14.0 and not self.scanner.is_center_dialog_open()
         self.reset_prep_state()
         if not was_prepped and self.scanner.is_center_dialog_open():
             self.close_any_center_dialogs(6)
-
         can_reuse = was_prepped or (self.known_camera_stop == stop_code and self.map_zoomed_out and (now - self.known_camera_at) < 45.0)
         if not can_reuse:
             self.ensure_zoomed_out()
             self.move_camera_to_stop(stop_code)
-
         opened = self._click_sector_and_wait_dialog(gx, gy, 0.46 if can_reuse else 0.64)
         if not opened and can_reuse and self.auto_toggle:
             self.invalidate_camera_state()
@@ -221,12 +275,10 @@ class AutopilotActionsMixin:
         if not opened:
             self.invalidate_camera_state()
             return False
-
         self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
         time.sleep(0.035)
         self._click_attack_button_once()
-        attack_clicked_at, extra_clicks = time.monotonic(), 0
-        deadline, tick = time.monotonic() + 1.45, 0
+        attack_clicked_at, extra_clicks, deadline, tick = time.monotonic(), 0, time.monotonic() + 1.45, 0
         while time.monotonic() < deadline and self.auto_toggle:
             if self._get_current_command()[1].startswith(("FIGHT:", "NEXT:", "STOP:")):
                 self.last_auto_action_at = time.monotonic()
@@ -262,13 +314,11 @@ class AutopilotActionsMixin:
             self.close_any_center_dialogs(5)
         if not self.auto_toggle or not self._get_current_command()[1].startswith("BUILD:"):
             return False
-
         now = time.monotonic()
         can_reuse = self.known_camera_stop == stop_code and self.map_zoomed_out and (now - self.known_camera_at) < 45.0
         if not can_reuse:
             self.ensure_zoomed_out()
             self.move_camera_to_stop(stop_code)
-
         opened = self._click_sector_and_wait_dialog(gx, gy, 0.48 if can_reuse else 0.66)
         if not opened and can_reuse and self.auto_toggle:
             self.invalidate_camera_state()
@@ -280,7 +330,6 @@ class AutopilotActionsMixin:
             self.invalidate_camera_state()
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 45.0
             return False
-
         self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
         time.sleep(0.07)
         self.scanner.refresh_snapshot()
@@ -289,7 +338,6 @@ class AutopilotActionsMixin:
             self.close_any_center_dialogs(5)
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
             return False
-
         self._click_local(random.randint(1042, 1078), bud_y + random.randint(-4, 4), hold_ms=18)
         bld_opened, wait_deadline = False, time.monotonic() + 0.95
         time.sleep(0.085)
@@ -306,12 +354,10 @@ class AutopilotActionsMixin:
                 bld_opened = True
                 break
             time.sleep(0.028)
-
         if not bld_opened:
             self.close_any_center_dialogs(5)
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
             return False
-
         built_now = 0
         for _ in range(2 if need_clicks >= 2 else 1):
             if not self.auto_toggle or not self._get_current_command()[1].startswith("BUILD:"):
@@ -320,18 +366,13 @@ class AutopilotActionsMixin:
             self.scanner.refresh_snapshot()
             if self.scanner.count_occupied_camp_slots() >= 2 or self.scanner.find_polni_tabor_postavit() != 1:
                 break
-            self._click_local(
-                self.scanner.postavit_click_x + random.randint(-18, 18),
-                self.scanner.postavit_click_y + random.randint(-3, 3),
-                hold_ms=18,
-            )
+            self._click_local(self.scanner.postavit_click_x + random.randint(-18, 18), self.scanner.postavit_click_y + random.randint(-3, 3), hold_ms=18)
             built_now += 1
             self.last_auto_action_at = time.monotonic()
             time.sleep(0.28)
             self.scanner.refresh_snapshot()
             if self.dismiss_modal_popup_if_open(False) > 0:
                 break
-
         self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
         self.close_any_center_dialogs(5)
         self.last_auto_action_at = time.monotonic()
@@ -350,26 +391,13 @@ class AutopilotActionsMixin:
                 self.close_any_center_dialogs(6)
             self.manual_dialog_latched = False
             return False
-        if (
-            self.scanner.is_provincni_budovy_open()
-            or self.scanner.is_army_management_open()
-            or not self.scanner.is_province_parchment_open()
-        ):
-            if (
-                self.scanner.is_battle_result_ok_open()
-                or (
-                    self.scanner.is_army_management_open()
-                    and (time.monotonic() - self.last_manual_click_at) > 1.8
-                )
-            ):
+        if self.scanner.is_provincni_budovy_open() or self.scanner.is_army_management_open() or not self.scanner.is_province_parchment_open():
+            if self.scanner.is_battle_result_ok_open() or (self.scanner.is_army_management_open() and (time.monotonic() - self.last_manual_click_at) > 1.8):
                 self.close_any_center_dialogs(6)
             self.manual_dialog_latched = False
             return False
-        if not self.scanner.is_middle_attack_btn_enabled():
+        if not self.scanner.is_middle_attack_btn_enabled() or self.manual_dialog_latched or (time.monotonic() - self.last_manual_click_at) < 1.4:
             return False
-        if self.manual_dialog_latched or (time.monotonic() - self.last_manual_click_at) < 1.4:
-            return False
-
         self.ctrl.release_r()
         t_wait = time.monotonic() + 0.5
         while self.ctrl.is_lbutton_pressed() and time.monotonic() < t_wait:
@@ -378,7 +406,6 @@ class AutopilotActionsMixin:
         self.scanner.refresh_snapshot()
         if not self.auto_toggle or not self.scanner.is_province_parchment_open() or not self.scanner.is_middle_attack_btn_enabled():
             return False
-
         self.manual_dialog_latched, self.last_manual_click_at = True, time.monotonic()
         self.invalidate_camera_state()
         self._click_attack_button_once()

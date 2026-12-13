@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Hlavni autopilot engine, telemetrie z prohlizece, buzeni Chrome z pozadi a zkratky F9/F8/Ctrl+Esc."""
+"""Hlavni autopilot engine, telemetrie, vstup/kalibrace CB (F7) a zkratky F9/F8/F7/Ctrl+Esc."""
 
 from __future__ import annotations
 
@@ -13,17 +13,30 @@ import threading
 import time
 from typing import Any
 
-from src.autopilot_actions import AutopilotActionsMixin, FIGHT_X1, FIGHT_X2, FIGHT_Y1, FIGHT_Y2
+from src.autopilot_actions import (
+    AutopilotActionsMixin,
+    DEFAULT_CB_ENTRY_X,
+    DEFAULT_CB_ENTRY_Y,
+    FIGHT_X1,
+    FIGHT_X2,
+    FIGHT_Y1,
+    FIGHT_Y2,
+)
 from src.win32_input import IS_WIN, Win32Controller
 from src.win32_pixels import ScreenScanner
 
 MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, WM_HOTKEY = 0x0002, 0x0004, 0x4000, 0x0312
-VK_ESCAPE, VK_CONTROL, VK_SHIFT, VK_F8, VK_F9 = 0x1B, 0x11, 0x10, 0x77, 0x78
-HK_ID_F9, HK_ID_SHIFT_F9, HK_ID_F8, HK_ID_CTRL_ESC = 101, 102, 103, 104
+VK_ESCAPE, VK_SPACE, VK_CONTROL, VK_SHIFT = 0x1B, 0x20, 0x11, 0x10
+VK_F7, VK_F8, VK_F9 = 0x76, 0x77, 0x78
+HK_ID_F9, HK_ID_SHIFT_F9, HK_ID_F8, HK_ID_CTRL_ESC, HK_ID_F7 = 101, 102, 103, 104, 105
 
 OPEN_RE = re.compile(r"^OPEN:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 PREP_RE = re.compile(r"^PREP:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 BUILD_RE = re.compile(r"^BUILD:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+):(\d+)$")
+
+
+class _CURSOR_PT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
 
 
 def get_config_path() -> str:
@@ -34,7 +47,7 @@ def get_config_path() -> str:
 
 
 class AutopilotEngine(AutopilotActionsMixin):
-    """Spojuje Win32 klikac bez Esc, telemetrii z 05-local-bridge.js a probouzeni Chrome."""
+    """Spojuje Win32 klikac bez Esc, telemetrii z 05-local-bridge.js, probouzeni Chrome a vstup do CB."""
 
     def __init__(self) -> None:
         self.ctrl = Win32Controller()
@@ -47,6 +60,8 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.manual_toggle = False
         self.was_in_fight = False
         self.manual_dialog_latched = False
+        self._cb_nav_busy = False
+        self._cb_calib_busy = False
         self.last_helper_cmd = ""
         self.last_open_sig, self.last_open_attempt_at = "", 0.0
         self.last_build_sig, self.last_build_attempt_at = "", 0.0
@@ -80,6 +95,8 @@ class AutopilotEngine(AutopilotActionsMixin):
             "auto_wake_browser": True,
             "auto_minimize_after_fight": False,
             "theme_mode": "auto",
+            "cb_entry_x": DEFAULT_CB_ENTRY_X,
+            "cb_entry_y": DEFAULT_CB_ENTRY_Y,
         }
         path = get_config_path()
         if os.path.isfile(path):
@@ -110,7 +127,7 @@ class AutopilotEngine(AutopilotActionsMixin):
     def start(self) -> None:
         self._worker_thread.start()
         self._hotkey_thread.start()
-        self.log("Server i klavesove zkratky aktivni (F9 / Shift+F9 / F8 / Ctrl+Esc)")
+        self.log("Server i klavesove zkratky aktivni (F9 / Shift+F9 / F8 / F7 / Ctrl+Esc)")
 
     def shutdown(self) -> None:
         self._running = False
@@ -145,10 +162,12 @@ class AutopilotEngine(AutopilotActionsMixin):
             tel_age = (time.time() - self.telemetry_at) if self.telemetry_at > 0 else 9999.0
             bridge_online = tel_age < 4.5
             cmd = (str(tel.get("cmd") or "") if bridge_online else "") or title_cmd or self.last_cmd_seen or "IDLE"
+            in_cb = (str(tel.get("activeMap") or "") == "gg") if bridge_online else bool(cmd not in ("WAIT:MIMO_CB", "IDLE"))
             return {
                 "autoToggle": self.auto_toggle,
                 "manualToggle": self.manual_toggle,
                 "bridgeOnline": bridge_online,
+                "inCbMap": in_cb,
                 "telemetryAgeSec": round(tel_age, 1),
                 "foeWindowFound": bool(hwnd),
                 "foeForeground": self.ctrl.is_foe_foreground(hwnd) if hwnd else False,
@@ -185,9 +204,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         if not self.auto_toggle:
             self.ctrl.release_r()
             self.reset_prep_state()
-            self.was_in_fight = False
-            self.manual_dialog_latched = False
-            self.woke_from_background = False
+            self.was_in_fight, self.manual_dialog_latched, self.woke_from_background = False, False, False
             self.sync_wake_lock()
             if from_remote:
                 self.queue_browser_patch({"armed": False})
@@ -260,6 +277,59 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.log(f"Spoustim Chrome na {url}")
         return "launched"
 
+    def calibrate_cb_building(self) -> None:
+        """Jednorazova kalibrace pozice budovy CB ve meste (F7 -> najet mysi -> Mezernik)."""
+        if self._cb_calib_busy:
+            return
+        self._cb_calib_busy = True
+        try:
+            if self.auto_toggle:
+                self.set_auto_toggle(False)
+            hwnd, _, _ = self.ctrl.find_foe_window()
+            if not hwnd:
+                self.log("Kalibrace CB (F7): Nejprve otevri FoE ve meste")
+                self.ctrl.beep(360, 140)
+                return
+            mx, my, _, _ = self._sync_monitor_for_hwnd(hwnd)
+            self.ctrl.bring_to_foreground(hwnd)
+            time.sleep(0.22)
+            if self._is_already_in_cb(self._get_current_command()[1]):
+                self.log("Kalibrace CB (F7): Prepni hru do mesta (mimo CB) a stiskni F7 znovu")
+                self.ctrl.beep(380, 140)
+                return
+            self._align_city_to_rt_for_cb(hwnd)
+            self._move_local(
+                int(self.config.get("cb_entry_x") or DEFAULT_CB_ENTRY_X),
+                int(self.config.get("cb_entry_y") or DEFAULT_CB_ENTRY_Y),
+            )
+            self.ctrl.beep(780, 80)
+            self.log("Kalibrace CB (F7): Najed mysi na budovu Cechovnich bitev a stiskni MEZERNIK")
+            if not IS_WIN:
+                return
+            u32 = ctypes.windll.user32
+            while u32.GetAsyncKeyState(VK_SPACE) & 0x8000:
+                time.sleep(0.03)
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline and self._running:
+                if u32.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
+                    self.ctrl.beep(360, 120)
+                    self.log("Kalibrace budovy CB zrusena")
+                    return
+                if u32.GetAsyncKeyState(VK_SPACE) & 0x8000:
+                    pt = _CURSOR_PT()
+                    u32.GetCursorPos(ctypes.byref(pt))
+                    lx, ly = int(pt.x) - mx, int(pt.y) - my
+                    self.config["cb_entry_x"], self.config["cb_entry_y"] = lx, ly
+                    self.save_config()
+                    self.ctrl.beep(880, 80)
+                    self.ctrl.beep(1160, 110)
+                    self.log(f"Pozice budovy CB ulozena: X={lx}, Y={ly}")
+                    return
+                time.sleep(0.03)
+            self.log("Kalibrace budovy CB vyprsela (25 s bez stisku Mezerniku)")
+        finally:
+            self._cb_calib_busy = False
+
     def _get_current_command(self) -> tuple[int, str]:
         hwnd, _, title_cmd = self.ctrl.find_foe_window()
         with self._lock:
@@ -301,6 +371,9 @@ class AutopilotEngine(AutopilotActionsMixin):
     def _autopilot_loop(self) -> None:
         while self._running:
             try:
+                if self._cb_nav_busy or self._cb_calib_busy:
+                    time.sleep(0.12)
+                    continue
                 self.sync_wake_lock()
                 if self.manual_toggle:
                     hwnd, _, _ = self.ctrl.find_foe_window()
@@ -316,7 +389,6 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self.ctrl.release_r()
                     time.sleep(0.14)
                     continue
-
                 if cmd.startswith(("CALIB:", "TEST:")):
                     if self.auto_toggle:
                         self.auto_toggle = False
@@ -326,18 +398,15 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self._execute_calib_or_test(hwnd, cmd)
                     time.sleep(0.12)
                     continue
-
                 if not self.auto_toggle:
                     self.last_helper_cmd = cmd
                     time.sleep(0.14)
                     continue
-
                 if cmd == "WAIT:MIMO_CB":
                     self.ctrl.release_r()
                     self.invalidate_camera_state()
                     time.sleep(0.15)
                     continue
-
                 if not cmd.startswith("NEXT:"):
                     self.last_handled_next = ""
 
@@ -355,11 +424,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                         time.sleep(0.08)
                         continue
                     self.ctrl.ensure_r_down()
-                    self._click_local(
-                        random.randint(FIGHT_X1, FIGHT_X2),
-                        random.randint(FIGHT_Y1, FIGHT_Y2),
-                        hold_ms=random.randint(11, 21),
-                    )
+                    self._click_local(random.randint(FIGHT_X1, FIGHT_X2), random.randint(FIGHT_Y1, FIGHT_Y2), hold_ms=random.randint(11, 21))
                     time.sleep(random.uniform(0.052, 0.080))
                     continue
 
@@ -470,7 +535,6 @@ class AutopilotEngine(AutopilotActionsMixin):
                 if self.was_in_fight and hwnd and self.ctrl.is_foe_foreground(hwnd):
                     self._sync_monitor_for_hwnd(hwnd)
                     self.close_after_fight()
-
                 if self.ctrl.is_lbutton_pressed():
                     self.known_camera_stop = ""
 
@@ -478,16 +542,11 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self._sync_monitor_for_hwnd(hwnd)
                     if self._try_click_manual_province_attack(hwnd):
                         continue
-                    if (
-                        self.woke_from_background
-                        and self.config.get("auto_minimize_after_fight", False)
-                        and (time.monotonic() - self.last_auto_action_at) > 4.0
-                    ):
+                    if self.woke_from_background and self.config.get("auto_minimize_after_fight", False) and (time.monotonic() - self.last_auto_action_at) > 4.0:
                         self.woke_from_background = False
                         self.ctrl.minimize_window(hwnd)
                 else:
                     self.manual_dialog_latched = False
-
                 time.sleep(0.065)
             except Exception as exc:
                 self.ctrl.release_r()
@@ -501,10 +560,11 @@ class AutopilotEngine(AutopilotActionsMixin):
         reg_f9 = bool(u32.RegisterHotKey(None, HK_ID_F9, MOD_NOREPEAT, VK_F9))
         reg_sf9 = bool(u32.RegisterHotKey(None, HK_ID_SHIFT_F9, MOD_SHIFT | MOD_NOREPEAT, VK_F9))
         reg_f8 = bool(u32.RegisterHotKey(None, HK_ID_F8, MOD_NOREPEAT, VK_F8))
+        reg_f7 = bool(u32.RegisterHotKey(None, HK_ID_F7, MOD_NOREPEAT, VK_F7))
         reg_ce = bool(u32.RegisterHotKey(None, HK_ID_CTRL_ESC, MOD_CONTROL | MOD_NOREPEAT, VK_ESCAPE))
 
         msg = wintypes.MSG()
-        prev_ce, prev_f9, prev_f8 = False, False, False
+        prev_ce, prev_f9, prev_f8, prev_f7 = False, False, False, False
         try:
             while self._running:
                 while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
@@ -516,6 +576,8 @@ class AutopilotEngine(AutopilotActionsMixin):
                             self.toggle_manual_clicker()
                         elif hk_id == HK_ID_F8:
                             threading.Thread(target=self.align_map_lt_manual, daemon=True).start()
+                        elif hk_id == HK_ID_F7:
+                            threading.Thread(target=self.calibrate_cb_building, daemon=True).start()
                         elif hk_id == HK_ID_CTRL_ESC:
                             self.emergency_stop("Ctrl+Esc")
 
@@ -537,8 +599,13 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if f8_down and not prev_f8:
                         threading.Thread(target=self.align_map_lt_manual, daemon=True).start()
                     prev_f8 = f8_down
+                if not reg_f7:
+                    f7_down = bool(u32.GetAsyncKeyState(VK_F7) & 0x8000)
+                    if f7_down and not prev_f7:
+                        threading.Thread(target=self.calibrate_cb_building, daemon=True).start()
+                    prev_f7 = f7_down
                 time.sleep(0.035)
         finally:
-            for hid, ok in ((HK_ID_F9, reg_f9), (HK_ID_SHIFT_F9, reg_sf9), (HK_ID_F8, reg_f8), (HK_ID_CTRL_ESC, reg_ce)):
+            for hid, ok in ((HK_ID_F9, reg_f9), (HK_ID_SHIFT_F9, reg_sf9), (HK_ID_F8, reg_f8), (HK_ID_F7, reg_f7), (HK_ID_CTRL_ESC, reg_ce)):
                 if ok:
                     u32.UnregisterHotKey(None, hid)

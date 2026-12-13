@@ -79,6 +79,7 @@ def build_stylesheet(dark: bool) -> str:
     QPushButton#btnPrimary {{ background-color: #059669; color: #ffffff; border-color: #059669; font-size: 14px; font-weight: 700; padding: 10px 14px; }}
     QPushButton#btnPrimary[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
     QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; padding: 10px 14px; }}
+    QPushButton#btnEnterCb {{ background-color: #0284c7; color: #ffffff; border-color: #0284c7; font-weight: 700; }}
     QPushButton[activeMode="true"] {{ border: 2px solid {acc}; }}
     QLineEdit, QSpinBox, QPlainTextEdit {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 8px; padding: 5px 8px; }}
     QCheckBox {{ color: {txt}; spacing: 8px; font-weight: 600; }}
@@ -86,7 +87,7 @@ def build_stylesheet(dark: bool) -> str:
 
 
 class DispecerMainWindow(QMainWindow):
-    """Hlavni okno PM CB Dispecera s podporou Light/Dark motivu, VPN adresy a System Tray."""
+    """Hlavni okno PM CB Dispecera s podporou Light/Dark motivu, vstupu do CB, VPN adresy a System Tray."""
 
     def __init__(self, engine: Any, server: Any, app_icon: QIcon) -> None:
         super().__init__()
@@ -98,8 +99,8 @@ class DispecerMainWindow(QMainWindow):
 
         self.setWindowTitle("PM CB Dispečer — FoE Autopilot & VPN Server")
         self.setWindowIcon(app_icon)
-        self.setMinimumSize(620, 700)
-        self.resize(650, 740)
+        self.setMinimumSize(620, 730)
+        self.resize(655, 765)
 
         self._build_ui()
         self._setup_tray()
@@ -121,8 +122,8 @@ class DispecerMainWindow(QMainWindow):
         card = QFrame()
         card.setProperty("class", "card")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(14, 11, 14, 11)
+        lay.setSpacing(7)
         return card, lay
 
     def _build_ui(self) -> None:
@@ -130,8 +131,8 @@ class DispecerMainWindow(QMainWindow):
         root.setObjectName("rootWidget")
         self.setCentralWidget(root)
         main = QVBoxLayout(root)
-        main.setContentsMargins(14, 14, 14, 12)
-        main.setSpacing(10)
+        main.setContentsMargins(14, 12, 14, 10)
+        main.setSpacing(9)
 
         hdr_card, hdr_lay = self._make_card()
         hdr_row = QHBoxLayout()
@@ -166,7 +167,7 @@ class DispecerMainWindow(QMainWindow):
         self.lbl_status.setFont(f_bold)
         hdr_lay.addWidget(self.lbl_status)
 
-        self.lbl_sub = QLabel("Zkratky: F9 Start/Pauza • Shift+F9 Ruční klikáč • F8 Doraz LT • Ctrl+Esc STOP")
+        self.lbl_sub = QLabel("Zkratky: F9 Start/Pauza • F8 Doraz LT • F7 Kalibrace CB • Ctrl+Esc STOP")
         self.lbl_sub.setProperty("class", "sub")
         hdr_lay.addWidget(self.lbl_sub)
         main.addWidget(hdr_card)
@@ -182,6 +183,16 @@ class DispecerMainWindow(QMainWindow):
         r1.addWidget(self.btn_f9, 1)
         r1.addWidget(self.btn_stop, 1)
         act_lay.addLayout(r1)
+
+        r_cb = QHBoxLayout()
+        self.btn_enter_cb = QPushButton("⚔️ Vstoupit do CB z města")
+        self.btn_enter_cb.setObjectName("btnEnterCb")
+        self.btn_enter_cb.clicked.connect(lambda: threading.Thread(target=self.engine.enter_cb_from_city, daemon=True).start())
+        self.btn_calib_cb = QPushButton("🎯 Kalibrovat budovu CB (F7)")
+        self.btn_calib_cb.clicked.connect(lambda: threading.Thread(target=self.engine.calibrate_cb_building, daemon=True).start())
+        r_cb.addWidget(self.btn_enter_cb, 1)
+        r_cb.addWidget(self.btn_calib_cb, 1)
+        act_lay.addLayout(r_cb)
 
         r2 = QHBoxLayout()
         self.btn_wake = QPushButton("🌐 Probudit / Spustit Chrome s FoE")
@@ -205,7 +216,7 @@ class DispecerMainWindow(QMainWindow):
         main.addWidget(act_card)
 
         cfg_card, cfg_lay = self._make_card()
-        lbl_vpn_t = QLabel("📱 Mobilní dispečink přes domácí VPN & Chování na pozadí")
+        lbl_vpn_t = QLabel("📱 Mobilní dispečink (Android APK & VPN) & Chování na pozadí")
         lbl_vpn_t.setProperty("class", "secTitle")
         cfg_lay.addWidget(lbl_vpn_t)
 
@@ -286,6 +297,9 @@ class DispecerMainWindow(QMainWindow):
         act_f9 = QAction("▶ Zapnout / Pozastavit F9", self)
         act_f9.triggered.connect(lambda: self.engine.set_auto_toggle(None, from_remote=True))
         menu.addAction(act_f9)
+        act_enter = QAction("⚔️ Vstoupit do CB z města", self)
+        act_enter.triggered.connect(lambda: threading.Thread(target=self.engine.enter_cb_from_city, daemon=True).start())
+        menu.addAction(act_enter)
         act_stop = QAction("🛑 Nouzový STOP", self)
         act_stop.triggered.connect(lambda: self.engine.emergency_stop("Tray menu"))
         menu.addAction(act_stop)
@@ -358,6 +372,7 @@ class DispecerMainWindow(QMainWindow):
         s = self.engine.get_status_snapshot()
         t = s.get("telemetry") or {}
         on = bool(s.get("autoToggle"))
+        cfg = s.get("config") or {}
 
         self.b_f9.setText("🟢 F9: ZAPNUTO" if on else "⏸ F9: VYPNUTO")
         if s.get("bridgeOnline"):
@@ -377,7 +392,8 @@ class DispecerMainWindow(QMainWindow):
         self.lbl_status.setText(str(t.get("statusText") or s.get("engineNote") or s.get("cmd")))
         mon = s.get("monitor") or {}
         fg_txt = "v popředí" if s.get("foeForeground") else ("na pozadí" if s.get("foeWindowFound") else "neběží")
-        self.lbl_sub.setText(f"Chrome: {fg_txt} • Monitor ({mon.get('x', 0)}, {mon.get('y', 0)}) • Povel: {s.get('cmd')}")
+        cb_xy = f"{cfg.get('cb_entry_x', 1155)},{cfg.get('cb_entry_y', 505)}"
+        self.lbl_sub.setText(f"Chrome: {fg_txt} • CB bod ({cb_xy}) • Monitor ({mon.get('x', 0)},{mon.get('y', 0)}) • Povel: {s.get('cmd')}")
 
         if (self.btn_f9.property("armed") == "true") != on:
             self.btn_f9.setProperty("armed", "true" if on else "false")
@@ -385,6 +401,8 @@ class DispecerMainWindow(QMainWindow):
             self.btn_f9.style().unpolish(self.btn_f9)
             self.btn_f9.style().polish(self.btn_f9)
 
+        in_cb = bool(s.get("inCbMap"))
+        self.btn_enter_cb.setText("✅ Mapa CB je otevřená" if in_cb else "⚔️ Vstoupit do CB z města")
         self.btn_mode.setText("🗺️ Cíl: VŠECHNY OTEVŘENÉ" if t.get("fightUnmarked") else "🎯 Cíl: JEN TERČE")
         self.btn_unl.setText("♾️ Bez limitů: ZAP" if t.get("ignoreLimits") else "♾️ Bez limitů: VYP")
         self.btn_camps.setText("🏰 Oblehy: ZAP" if t.get("autoBuildCamps") else "🏰 Oblehy: VYP")
@@ -410,7 +428,7 @@ class DispecerMainWindow(QMainWindow):
         self.hide()
         self.tray.showMessage(
             "PM CB Dispečer běží na pozadí",
-            "Server pro VPN i klávesa F9 zůstávají aktivní v liště u hodin.",
+            "Server pro mobilní APK i klávesy F9/F7 zůstávají aktivní v liště u hodin.",
             QSystemTrayIcon.MessageIcon.Information,
             2200,
         )
