@@ -18,7 +18,7 @@ MID_STOP_RE = re.compile(r"^(LM|RM)_(\d+)$")
 
 
 class AutopilotActionsMixin:
-    """Obsahuje akce kamery, zavirani oken klikem do mapy, utok i stavbu Polnich taboru."""
+    """Obsahuje akce kamery, zavirani oken krizkem [X] / klikem do mapy, utok i stavbu Polnich taboru."""
 
     def _sync_monitor_for_hwnd(self, hwnd: int) -> tuple[int, int, int, int]:
         mx, my, mw, mh = self.ctrl.get_monitor_rect(hwnd)
@@ -55,8 +55,8 @@ class AutopilotActionsMixin:
         time.sleep(0.26 if kind == 3 else 0.135)
         return kind
 
-    def close_any_center_dialogs(self, max_attempts: int = 6) -> None:
-        """Zavira okna VYHRADNE tlacitky nebo klikem do volne mapy (435, 560) — NIKDY neposila Esc!"""
+    def close_any_center_dialogs(self, max_attempts: int = 7) -> None:
+        """Zavira modalni okna, Spravu armady / Provincni budovy krizkem [X] a Provincii klikem do mapy — BEZ Esc!"""
         self.ctrl.release_r()
         for _ in range(max(1, max_attempts)):
             cmd = self._get_current_command()[1]
@@ -67,27 +67,36 @@ class AutopilotActionsMixin:
                 continue
             if self.scanner.is_battle_result_ok_open():
                 self._click_local(random.randint(935, 985), random.randint(821, 827), hold_ms=16)
-                time.sleep(0.13)
+                time.sleep(0.145)
+                continue
+            close_x, close_y = self.scanner.find_top_right_close_btn()
+            if close_x > 0 and close_y > 0:
+                self._click_local(
+                    close_x + random.randint(-4, 4),
+                    close_y + random.randint(-3, 3),
+                    hold_ms=16,
+                )
+                time.sleep(0.155)
                 continue
             if not self.scanner.is_center_dialog_open():
                 return
             self._click_local(SAFE_MAP_X + random.randint(-8, 8), SAFE_MAP_Y + random.randint(-12, 12), hold_ms=16)
-            time.sleep(0.135)
+            time.sleep(0.14)
 
     def close_after_fight(self) -> None:
         self.ctrl.release_r()
         self.reset_prep_state()
         self.last_auto_action_at = time.monotonic()
         if not self.was_in_fight:
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
             return
         self.was_in_fight = False
-        time.sleep(0.13)
-        self.close_any_center_dialogs(6)
-        time.sleep(0.13)
+        time.sleep(0.14)
+        self.close_any_center_dialogs(7)
+        time.sleep(0.14)
         self.scanner.refresh_snapshot()
         if self.scanner.is_center_dialog_open():
-            self.close_any_center_dialogs(4)
+            self.close_any_center_dialogs(5)
         self.last_auto_action_at = time.monotonic()
 
     def zoom_out_map(self) -> None:
@@ -165,7 +174,7 @@ class AutopilotActionsMixin:
         gx, gy = self._resolve_target_xy(tx, ty, hwnd)
         self.scanner.refresh_snapshot()
         if self.scanner.is_center_dialog_open():
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
         now = time.monotonic()
         same_stop = self.known_camera_stop == stop_code and self.map_zoomed_out and (now - self.known_camera_at) < 35.0
         if not same_stop and (self.prepped_stop != stop_code or (now - self.prepped_at) >= 12.0):
@@ -185,17 +194,17 @@ class AutopilotActionsMixin:
         first_pop = self.dismiss_modal_popup_if_open(False)
         if first_pop == 2:
             self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 45.0
-            self.close_any_center_dialogs(4)
+            self.close_any_center_dialogs(5)
             return False
         if first_pop == 3:
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
 
         now = time.monotonic()
         self.scanner.refresh_snapshot()
         was_prepped = self.prepped_stop == stop_code and (now - self.prepped_at) < 14.0 and not self.scanner.is_center_dialog_open()
         self.reset_prep_state()
         if not was_prepped and self.scanner.is_center_dialog_open():
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
 
         can_reuse = was_prepped or (self.known_camera_stop == stop_code and self.map_zoomed_out and (now - self.known_camera_at) < 45.0)
         if not can_reuse:
@@ -205,7 +214,7 @@ class AutopilotActionsMixin:
         opened = self._click_sector_and_wait_dialog(gx, gy, 0.46 if can_reuse else 0.64)
         if not opened and can_reuse and self.auto_toggle:
             self.invalidate_camera_state()
-            self.close_any_center_dialogs(4)
+            self.close_any_center_dialogs(5)
             self.ensure_zoomed_out(True)
             self.move_camera_to_stop(stop_code)
             opened = self._click_sector_and_wait_dialog(gx, gy, 0.64)
@@ -229,17 +238,17 @@ class AutopilotActionsMixin:
                 if pk == 2:
                     self.log("Stopka na sektoru — odkliknuto Zrusit")
                     self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 45.0
-                    self.close_any_center_dialogs(4)
+                    self.close_any_center_dialogs(5)
                     return False
                 if pk in (1, 3):
-                    self.close_any_center_dialogs(4)
+                    self.close_any_center_dialogs(5)
                     self.last_open_attempt_at = time.monotonic() - 1.45
                     return False
                 if extra_clicks < 2 and (time.monotonic() - attack_clicked_at) >= 0.21 and self.scanner.is_province_parchment_open():
                     self._click_attack_button_once()
                     attack_clicked_at, extra_clicks = time.monotonic(), extra_clicks + 1
             time.sleep(0.024)
-        self.close_any_center_dialogs(4)
+        self.close_any_center_dialogs(5)
         self.last_auto_action_at = time.monotonic()
         return False
 
@@ -250,7 +259,7 @@ class AutopilotActionsMixin:
         gx, gy = self._resolve_target_xy(tx, ty, hwnd)
         self.scanner.refresh_snapshot()
         if self.scanner.is_center_dialog_open():
-            self.close_any_center_dialogs(4)
+            self.close_any_center_dialogs(5)
         if not self.auto_toggle or not self._get_current_command()[1].startswith("BUILD:"):
             return False
 
@@ -263,7 +272,7 @@ class AutopilotActionsMixin:
         opened = self._click_sector_and_wait_dialog(gx, gy, 0.48 if can_reuse else 0.66)
         if not opened and can_reuse and self.auto_toggle:
             self.invalidate_camera_state()
-            self.close_any_center_dialogs(4)
+            self.close_any_center_dialogs(5)
             self.ensure_zoomed_out(True)
             self.move_camera_to_stop(stop_code)
             opened = self._click_sector_and_wait_dialog(gx, gy, 0.66)
@@ -277,7 +286,7 @@ class AutopilotActionsMixin:
         self.scanner.refresh_snapshot()
         bud_y = self.scanner.find_own_budova_btn_y()
         if bud_y <= 0:
-            self.close_any_center_dialogs(4)
+            self.close_any_center_dialogs(5)
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
             return False
 
@@ -286,11 +295,11 @@ class AutopilotActionsMixin:
         time.sleep(0.085)
         while time.monotonic() < wait_deadline and self.auto_toggle:
             if not self._get_current_command()[1].startswith("BUILD:"):
-                self.close_any_center_dialogs(4)
+                self.close_any_center_dialogs(5)
                 return False
             self.scanner.refresh_snapshot()
             if self.dismiss_modal_popup_if_open(False) > 0:
-                self.close_any_center_dialogs(4)
+                self.close_any_center_dialogs(5)
                 self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
                 return False
             if self.scanner.is_provincni_budovy_open():
@@ -299,7 +308,7 @@ class AutopilotActionsMixin:
             time.sleep(0.028)
 
         if not bld_opened:
-            self.close_any_center_dialogs(4)
+            self.close_any_center_dialogs(5)
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
             return False
 
@@ -324,7 +333,7 @@ class AutopilotActionsMixin:
                 break
 
         self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
-        self.close_any_center_dialogs(4)
+        self.close_any_center_dialogs(5)
         self.last_auto_action_at = time.monotonic()
         return built_now > 0
 
@@ -333,17 +342,27 @@ class AutopilotActionsMixin:
             return False
         self.scanner.refresh_snapshot()
         if self.dismiss_modal_popup_if_open(False) > 0:
-            self.close_any_center_dialogs(4)
+            self.close_any_center_dialogs(5)
             self.manual_dialog_latched = False
             return False
         if (time.monotonic() - self.last_auto_action_at) < 1.9:
             if self.scanner.is_center_dialog_open():
-                self.close_any_center_dialogs(5)
+                self.close_any_center_dialogs(6)
             self.manual_dialog_latched = False
             return False
-        if self.scanner.is_provincni_budovy_open() or not self.scanner.is_province_parchment_open():
-            if self.scanner.is_battle_result_ok_open():
-                self.close_any_center_dialogs(4)
+        if (
+            self.scanner.is_provincni_budovy_open()
+            or self.scanner.is_army_management_open()
+            or not self.scanner.is_province_parchment_open()
+        ):
+            if (
+                self.scanner.is_battle_result_ok_open()
+                or (
+                    self.scanner.is_army_management_open()
+                    and (time.monotonic() - self.last_manual_click_at) > 1.8
+                )
+            ):
+                self.close_any_center_dialogs(6)
             self.manual_dialog_latched = False
             return False
         if not self.scanner.is_middle_attack_btn_enabled():
@@ -370,10 +389,10 @@ class AutopilotActionsMixin:
                 return True
             tick += 1
             if tick % 2 == 0 and self.dismiss_modal_popup_if_open(True) > 0:
-                self.close_any_center_dialogs(4)
+                self.close_any_center_dialogs(5)
                 return False
             time.sleep(0.026)
-        self.close_any_center_dialogs(4)
+        self.close_any_center_dialogs(5)
         return False
 
     def _execute_calib_or_test(self, hwnd: int, cmd: str) -> None:
@@ -387,7 +406,7 @@ class AutopilotActionsMixin:
             self.ctrl.bring_to_foreground(hwnd)
         calib_stops = {"CALIB:1:LT": "LT", "CALIB:3:RT": "RT", "CALIB:4:RB": "RB", "CALIB:3:RB": "RB", "CALIB:6:LB": "LB"}
         if cmd in calib_stops:
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
             if cmd == "CALIB:1:LT":
                 self.zoom_out_map()
             self.move_camera_to_stop(calib_stops[cmd])
@@ -397,7 +416,7 @@ class AutopilotActionsMixin:
         if cmd in ("CALIB:2:ESC", "CALIB:5:ESC", "CALIB:DONE"):
             self.scanner.refresh_snapshot()
             if self.scanner.is_center_dialog_open():
-                self.close_any_center_dialogs(4)
+                self.close_any_center_dialogs(5)
             if cmd == "CALIB:DONE":
                 self.ctrl.beep(880, 80)
                 self.ctrl.beep(1120, 110)
@@ -407,7 +426,7 @@ class AutopilotActionsMixin:
         if tm:
             stop_code, tx, ty = tm.group(2), int(tm.group(3)), int(tm.group(4))
             gx, gy = self._resolve_target_xy(tx, ty, hwnd)
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
             self.zoom_out_map()
             self.move_camera_to_stop(stop_code)
             self.ctrl.move_mouse(gx, gy)

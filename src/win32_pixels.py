@@ -12,11 +12,11 @@ from PIL import Image
 IS_WIN = sys.platform == "win32"
 SRCCOPY = 0x00CC0020
 
-# Stredovy vyrez pro rychlou detekci dialogu na 1920x1080 monitoru (X=560..1359, Y=235..869)
-CAP_X = 560
-CAP_Y = 235
-CAP_W = 800
-CAP_H = 635
+# Stredovy vyrez pro 1920x1080 (X=520..1399, Y=225..879) — pokryva i sirokou Spravu armady a krizek [X]
+CAP_X = 520
+CAP_Y = 225
+CAP_W = 880
+CAP_H = 655
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -36,7 +36,7 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 
 class ScreenScanner:
-    """Drzi predalokovany GDI DIB buffer v RAM (~1.2 ms BitBlt) pro libovolny monitor."""
+    """Drzi predalokovany GDI DIB buffer v RAM (~1.3 ms BitBlt) pro libovolny monitor."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -56,6 +56,8 @@ class ScreenScanner:
         self.modal_click_y = 0
         self.postavit_click_x = 1265
         self.postavit_click_y = 691
+        self.army_hdr_y = 305
+        self.budovy_hdr_y = 338
 
         if IS_WIN:
             self._user32 = ctypes.windll.user32
@@ -237,7 +239,15 @@ class ScreenScanner:
 
     def is_crimson_header(self, sx: int, sy: int) -> bool:
         r, g, b = self.get_rgb(sx, sy)
-        return 65 <= r <= 148 and 15 <= g <= 62 and 6 <= b <= 50 and (r - g) >= 34 and (r - b) >= 42
+        return 58 <= r <= 162 and 14 <= g <= 68 and 6 <= b <= 58 and (r - g) >= 32 and (r - b) >= 38
+
+    def is_cyan_close_btn(self, sx: int, sy: int) -> bool:
+        r, g, b = self.get_rgb(sx, sy)
+        return 55 <= r <= 205 and 128 <= g <= 245 and 148 <= b <= 255 and (b - r) >= 22 and (g - r) >= 12
+
+    def is_grey_action_btn(self, sx: int, sy: int) -> bool:
+        r, g, b = self.get_rgb(sx, sy)
+        return 72 <= r <= 168 and 70 <= g <= 165 and 65 <= b <= 160 and abs(r - g) <= 14 and abs(r - b) <= 22
 
     def is_orange_modal_btn(self, sx: int, sy: int) -> bool:
         r, g, b = self.get_rgb(sx, sy)
@@ -254,8 +264,9 @@ class ScreenScanner:
     def is_provincni_budovy_open(self) -> bool:
         hdr_ok = False
         for sy in range(305, 376, 6):
-            if self.is_crimson_header(620, sy) and self.is_crimson_header(1300, sy):
-                if abs(self.get_rgb(620, sy)[0] - self.get_rgb(1300, sy)[0]) <= 18:
+            if self.is_crimson_header(620, sy) and self.is_crimson_header(1280, sy):
+                if abs(self.get_rgb(620, sy)[0] - self.get_rgb(1280, sy)[0]) <= 20:
+                    self.budovy_hdr_y = sy
                     hdr_ok = True
                     break
         if not hdr_ok:
@@ -264,6 +275,68 @@ class ScreenScanner:
             if self.is_parchment(585, py) and self.is_parchment(960, py) and self.is_parchment(1265, py):
                 return True
         return False
+
+    def is_army_management_open(self) -> bool:
+        """Detekuje okno Sprava armady (tmave drevo bez pergamenu, vinova lista + 3 spodni tlacitka / modry krizek)."""
+        if self.is_provincni_budovy_open() or self.is_parchment(960, 520) or self.is_parchment(960, 690):
+            return False
+
+        hdr_y = 0
+        for sy in range(268, 342, 4):
+            if self.is_crimson_header(655, sy) and self.is_crimson_header(765, sy):
+                if abs(self.get_rgb(655, sy)[0] - self.get_rgb(765, sy)[0]) <= 22:
+                    if not self.is_crimson_header(700, sy - 28):
+                        hdr_y = sy
+                        self.army_hdr_y = sy
+                        break
+        if hdr_y <= 0:
+            return False
+
+        btn_rows = 0
+        for sy in range(804, 829, 4):
+            left_ok = (
+                (self.is_orange_modal_btn(755, sy) and self.is_orange_modal_btn(850, sy))
+                or (self.is_green_modal_btn(755, sy) and self.is_green_modal_btn(850, sy))
+                or (self.is_grey_action_btn(755, sy) and self.is_grey_action_btn(850, sy))
+            )
+            right_ok = (
+                (self.is_orange_modal_btn(1080, sy) and self.is_orange_modal_btn(1195, sy))
+                or (self.is_grey_action_btn(1080, sy) and self.is_grey_action_btn(1195, sy))
+            )
+            mid_ok = (
+                self.is_orange_modal_btn(908, sy)
+                or self.is_orange_modal_btn(1035, sy)
+                or self.is_grey_action_btn(908, sy)
+                or self.is_grey_action_btn(1035, sy)
+            )
+            if left_ok and right_ok and mid_ok:
+                btn_rows += 1
+                if btn_rows >= 2:
+                    return True
+
+        cyan_xs = [sx for sx in range(1255, 1358, 4) if self.is_cyan_close_btn(sx, hdr_y)]
+        if 3 <= len(cyan_xs) <= 13 and not self.is_cyan_close_btn(cyan_xs[0], hdr_y - 26):
+            return True
+        return False
+
+    def find_top_right_close_btn(self) -> tuple[int, int]:
+        """Vrati (x, y) modreho zaviraciho krizku [X] pro Spravu armady nebo Provincni budovy."""
+        is_bud = self.is_provincni_budovy_open()
+        is_arm = False if is_bud else self.is_army_management_open()
+        if not is_bud and not is_arm:
+            return (0, 0)
+
+        base_y = self.budovy_hdr_y if is_bud else self.army_hdr_y
+        xs_acc: list[int] = []
+        ys_acc: list[int] = []
+        for sy in range(max(255, base_y - 16), min(385, base_y + 18), 3):
+            for sx in range(1250, 1368, 3):
+                if self.is_cyan_close_btn(sx, sy):
+                    xs_acc.append(sx)
+                    ys_acc.append(sy)
+        if len(xs_acc) >= 4:
+            return (int(round(sum(xs_acc) / len(xs_acc))), int(round(sum(ys_acc) / len(ys_acc))))
+        return (1332, base_y) if is_bud else (1292, base_y)
 
     def count_occupied_camp_slots(self) -> int:
         count = 0
@@ -300,12 +373,10 @@ class ScreenScanner:
                     gry_sum += sy
                     gry_cnt += 1
         if ora_cnt >= 3:
-            self.postavit_click_x = 1265
-            self.postavit_click_y = int(round(ora_sum / ora_cnt))
+            self.postavit_click_x, self.postavit_click_y = 1265, int(round(ora_sum / ora_cnt))
             return 1
         if gry_cnt >= 3:
-            self.postavit_click_x = 1265
-            self.postavit_click_y = int(round(gry_sum / gry_cnt))
+            self.postavit_click_x, self.postavit_click_y = 1265, int(round(gry_sum / gry_cnt))
             return -1
         return 0
 
@@ -325,9 +396,7 @@ class ScreenScanner:
 
     def find_modal_popup(self) -> int:
         """Rozpozna 1=Chyba OK (960), 2=Stopka Zrusit (853), 3=Vzdat se (1075) mimo bily text."""
-        self.modal_kind = 0
-        self.modal_click_x = 0
-        self.modal_click_y = 0
+        self.modal_kind, self.modal_click_x, self.modal_click_y = 0, 0, 0
         if self.is_provincni_budovy_open() or self.is_parchment(960, 350) or self.is_parchment(960, 780):
             return 0
 
@@ -372,7 +441,7 @@ class ScreenScanner:
         return hits >= 3
 
     def is_province_parchment_open(self) -> bool:
-        if self.is_provincni_budovy_open() or self.is_parchment(600, 625):
+        if self.is_provincni_budovy_open() or self.is_army_management_open() or self.is_parchment(600, 625):
             return False
         if self.find_modal_popup() > 0 or self.is_battle_result_ok_open():
             return False
@@ -417,8 +486,13 @@ class ScreenScanner:
         return False
 
     def is_center_dialog_open(self) -> bool:
-        """Vyzaduje skutecny pergamen nebo tlacitko okna (odolne proti cervene lave na mape Sopka)."""
-        if self.is_provincni_budovy_open() or self.find_modal_popup() > 0 or self.is_battle_result_ok_open():
+        """Detekuje Provincie, Spravu armady, Provincni budovy, Vysledek bitvy i modalni hlasky (imunni vuci lave)."""
+        if (
+            self.is_provincni_budovy_open()
+            or self.is_army_management_open()
+            or self.find_modal_popup() > 0
+            or self.is_battle_result_ok_open()
+        ):
             return True
         hits = 0
         for sy in (410, 520, 660, 720):

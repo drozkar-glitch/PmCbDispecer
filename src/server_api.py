@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Lokalni HTTP dispecer pro most 127.0.0.1 i mobilni ovladani pres domaci VPN."""
+"""Lokalni HTTP dispecer a Chrome PWA server pro most 127.0.0.1 i mobilni ovladani pres VPN."""
 
 from __future__ import annotations
 
@@ -7,13 +7,17 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 import socket
+import sys
 import threading
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 from PIL import Image, ImageDraw
 
-from src.mobile_web_html import FAVICON_SVG, MOBILE_WEB_HTML
+from src.mobile_web_html import FAVICON_SVG, MOBILE_WEB_HTML, PWA_SW_JS
+
+_ICON_CACHE: dict[int, bytes] = {}
 
 
 def get_lan_ipv4_list() -> list[str]:
@@ -46,8 +50,96 @@ def _make_placeholder_jpeg(text: str) -> bytes:
     return out.getvalue()
 
 
+def _get_pwa_icon_png(size: int) -> bytes:
+    """Vrati 3D PNG ikonu (192 nebo 512 px) pro instalaci Chrome PWA do telefonu."""
+    sz = 512 if size >= 512 else 192
+    if sz in _ICON_CACHE:
+        return _ICON_CACHE[sz]
+
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    src_img: Image.Image | None = None
+    for cand in (
+        os.path.join(base_dir, "assets", "icon.png"),
+        os.path.join(base_dir, "assets", "app.ico"),
+    ):
+        if os.path.isfile(cand):
+            try:
+                src_img = Image.open(cand).convert("RGBA")
+                break
+            except Exception:
+                src_img = None
+
+    canvas = Image.new("RGBA", (sz, sz), (11, 17, 32, 255))
+    if src_img is not None:
+        pad = int(round(sz * 0.06))
+        inner = sz - 2 * pad
+        resized = src_img.resize((inner, inner), Image.Resampling.LANCZOS)
+        canvas.alpha_composite(resized, (pad, pad))
+    else:
+        dr = ImageDraw.Draw(canvas)
+        m = int(round(sz * 0.08))
+        dr.rounded_rectangle(
+            (m, m, sz - m, sz - m),
+            radius=int(round(sz * 0.22)),
+            fill=(21, 36, 64, 255),
+            outline=(56, 189, 248, 255),
+            width=max(2, sz // 32),
+        )
+        cx = sz // 2
+        sh_out = [
+            (cx, int(sz * 0.19)),
+            (int(sz * 0.75), int(sz * 0.28)),
+            (int(sz * 0.72), int(sz * 0.56)),
+            (cx, int(sz * 0.81)),
+            (int(sz * 0.28), int(sz * 0.56)),
+            (int(sz * 0.25), int(sz * 0.28)),
+        ]
+        sh_in = [
+            (cx, int(sz * 0.25)),
+            (int(sz * 0.68), int(sz * 0.32)),
+            (int(sz * 0.66), int(sz * 0.54)),
+            (cx, int(sz * 0.74)),
+            (int(sz * 0.34), int(sz * 0.54)),
+            (int(sz * 0.32), int(sz * 0.32)),
+        ]
+        dr.polygon(sh_out, fill=(245, 158, 11, 255))
+        dr.polygon(sh_in, fill=(14, 116, 144, 255))
+        r_gem = int(round(sz * 0.11))
+        cy = int(round(sz * 0.49))
+        dr.ellipse((cx - r_gem, cy - r_gem, cx + r_gem, cy + r_gem), fill=(16, 185, 129, 255))
+
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, format="PNG", optimize=True)
+    raw = out.getvalue()
+    _ICON_CACHE[sz] = raw
+    return raw
+
+
+def _build_pwa_manifest() -> dict[str, Any]:
+    return {
+        "id": "/",
+        "name": "PM CB Dispečer",
+        "short_name": "CB Dispečer",
+        "description": "Dálkový dispečink a živý náhled FoE Cechovních bitev přes domácí VPN.",
+        "lang": "cs",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "orientation": "portrait",
+        "background_color": "#0b1120",
+        "theme_color": "#0b1120",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+            {"src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+        ],
+    }
+
+
 class LocalDispatchServer:
-    """Threadovany HTTP server pro prohlizecovy most 127.0.0.1 i mobilni dispecink pres VPN."""
+    """Threadovany HTTP server pro prohlizecovy most 127.0.0.1 i Chrome PWA dispecink pres VPN."""
 
     def __init__(self, engine: Any, host: str = "0.0.0.0", port: int = 17580) -> None:
         self.engine = engine
@@ -76,6 +168,17 @@ class LocalDispatchServer:
                 self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Cache-Control", "no-store")
 
+            def _reply_bytes(self, raw: bytes, ctype: str, extra_headers: dict[str, str] | None = None) -> None:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", ctype)
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
             def _reply_json(self, obj: dict[str, Any], code: int = 200) -> None:
                 raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
@@ -95,22 +198,32 @@ class LocalDispatchServer:
                 path = parsed.path
 
                 if path in ("/", "/index.html"):
-                    raw = MOBILE_WEB_HTML.encode("utf-8")
-                    self.send_response(200)
-                    self._send_cors()
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+                    self._reply_bytes(MOBILE_WEB_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+
+                if path in ("/manifest.webmanifest", "/manifest.json"):
+                    raw = json.dumps(_build_pwa_manifest(), ensure_ascii=False).encode("utf-8")
+                    self._reply_bytes(raw, "application/manifest+json; charset=utf-8")
+                    return
+
+                if path == "/sw.js":
+                    self._reply_bytes(
+                        PWA_SW_JS.encode("utf-8"),
+                        "application/javascript; charset=utf-8",
+                        {"Service-Worker-Allowed": "/"},
+                    )
+                    return
+
+                if path in ("/icon-192.png", "/apple-touch-icon.png"):
+                    self._reply_bytes(_get_pwa_icon_png(192), "image/png")
+                    return
+
+                if path == "/icon-512.png":
+                    self._reply_bytes(_get_pwa_icon_png(512), "image/png")
                     return
 
                 if path == "/favicon.svg":
-                    raw = FAVICON_SVG.encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/svg+xml")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+                    self._reply_bytes(FAVICON_SVG.encode("utf-8"), "image/svg+xml")
                     return
 
                 if path == "/api/status":
@@ -134,12 +247,7 @@ class LocalDispatchServer:
                             pass
                     if cb_name and cb_name.isidentifier():
                         js = f"window.{cb_name} && window.{cb_name}({json.dumps(res, ensure_ascii=False)});".encode("utf-8")
-                        self.send_response(200)
-                        self._send_cors()
-                        self.send_header("Content-Type", "application/javascript; charset=utf-8")
-                        self.send_header("Content-Length", str(len(js)))
-                        self.end_headers()
-                        self.wfile.write(js)
+                        self._reply_bytes(js, "application/javascript; charset=utf-8")
                         return
                     self._reply_json(res)
                     return
@@ -148,12 +256,7 @@ class LocalDispatchServer:
                     jpg = engine_ref.capture_preview_jpeg()
                     if not jpg:
                         jpg = _make_placeholder_jpeg("PM CB Dispecer — nahled obrazovky PC")
-                    self.send_response(200)
-                    self._send_cors()
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Content-Length", str(len(jpg)))
-                    self.end_headers()
-                    self.wfile.write(jpg)
+                    self._reply_bytes(jpg, "image/jpeg")
                     return
 
                 self._reply_json({"ok": False, "error": "Not found"}, code=404)
