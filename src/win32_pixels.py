@@ -1,0 +1,430 @@
+# STAVITEL_WIN_APP: PmCbDispecer
+"""Bleskovy GDI BitBlt skener obrazovky FoE a detekce dialogu / tlacitek v RAM."""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import sys
+import threading
+from PIL import Image
+
+IS_WIN = sys.platform == "win32"
+SRCCOPY = 0x00CC0020
+
+# Stredovy vyrez pro rychlou detekci dialogu na 1920x1080 monitoru (X=560..1359, Y=235..869)
+CAP_X = 560
+CAP_Y = 235
+CAP_W = 800
+CAP_H = 635
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
+class ScreenScanner:
+    """Drzi predalokovany GDI DIB buffer v RAM (~1.2 ms BitBlt) pro libovolny monitor."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ready = False
+        self._valid = False
+        self._mem_dc = 0
+        self._dib = 0
+        self._old_bmp = 0
+        self._bits_ptr = 0
+        self._buf_type = ctypes.c_uint32 * (CAP_W * CAP_H)
+        self._mon_x = 0
+        self._mon_y = 0
+        self._test_getter = None
+
+        self.modal_kind = 0
+        self.modal_click_x = 0
+        self.modal_click_y = 0
+        self.postavit_click_x = 1265
+        self.postavit_click_y = 691
+
+        if IS_WIN:
+            self._user32 = ctypes.windll.user32
+            self._gdi32 = ctypes.windll.gdi32
+            self._user32.GetDC.argtypes = [ctypes.c_void_p]
+            self._user32.GetDC.restype = ctypes.c_void_p
+            self._user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._user32.ReleaseDC.restype = ctypes.c_int
+            self._gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+            self._gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+            self._gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+            self._gdi32.DeleteDC.restype = ctypes.c_int
+            self._gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._gdi32.SelectObject.restype = ctypes.c_void_p
+            self._gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+            self._gdi32.DeleteObject.restype = ctypes.c_int
+            self._gdi32.CreateDIBSection.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(BITMAPINFOHEADER), ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint32,
+            ]
+            self._gdi32.CreateDIBSection.restype = ctypes.c_void_p
+            self._gdi32.BitBlt.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint32,
+            ]
+            self._gdi32.BitBlt.restype = ctypes.c_int
+
+    def set_monitor_origin(self, mon_x: int, mon_y: int) -> None:
+        self._mon_x = int(mon_x)
+        self._mon_y = int(mon_y)
+
+    def to_global(self, local_x: int, local_y: int) -> tuple[int, int]:
+        return self._mon_x + int(local_x), self._mon_y + int(local_y)
+
+    def _init_buffer_locked(self) -> bool:
+        if not IS_WIN:
+            return False
+        if self._ready and self._mem_dc and self._bits_ptr:
+            return True
+        self._free_buffer_locked()
+
+        hdc_screen = self._user32.GetDC(None)
+        if not hdc_screen:
+            return False
+        mem_dc = self._gdi32.CreateCompatibleDC(hdc_screen)
+        self._user32.ReleaseDC(None, hdc_screen)
+        if not mem_dc:
+            return False
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = CAP_W
+        bmi.biHeight = -CAP_H
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+
+        ppv = ctypes.c_void_p()
+        dib = self._gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(ppv), None, 0)
+        if not dib or not ppv.value:
+            if dib:
+                self._gdi32.DeleteObject(dib)
+            self._gdi32.DeleteDC(mem_dc)
+            return False
+
+        self._old_bmp = self._gdi32.SelectObject(mem_dc, dib)
+        self._mem_dc = mem_dc
+        self._dib = dib
+        self._bits_ptr = ppv.value
+        self._ready = True
+        self._valid = False
+        return True
+
+    def _free_buffer_locked(self) -> None:
+        if IS_WIN and self._mem_dc:
+            if self._old_bmp:
+                self._gdi32.SelectObject(self._mem_dc, self._old_bmp)
+            if self._dib:
+                self._gdi32.DeleteObject(self._dib)
+            self._gdi32.DeleteDC(self._mem_dc)
+        self._mem_dc = 0
+        self._dib = 0
+        self._old_bmp = 0
+        self._bits_ptr = 0
+        self._ready = False
+        self._valid = False
+
+    def cleanup(self) -> None:
+        with self._lock:
+            self._free_buffer_locked()
+
+    def refresh_snapshot(self) -> bool:
+        if self._test_getter is not None:
+            self._valid = True
+            return True
+        if not IS_WIN:
+            return False
+        with self._lock:
+            if not self._ready and not self._init_buffer_locked():
+                self._valid = False
+                return False
+            hdc_screen = self._user32.GetDC(None)
+            if not hdc_screen:
+                self._valid = False
+                return False
+            ok = self._gdi32.BitBlt(
+                self._mem_dc, 0, 0, CAP_W, CAP_H,
+                hdc_screen, self._mon_x + CAP_X, self._mon_y + CAP_Y, SRCCOPY,
+            )
+            self._user32.ReleaseDC(None, hdc_screen)
+            self._valid = bool(ok and self._bits_ptr)
+            return self._valid
+
+    def get_rgb(self, sx: int, sy: int) -> tuple[int, int, int]:
+        if self._test_getter is not None:
+            return self._test_getter(sx, sy)
+        if not self._valid or not self._bits_ptr:
+            return (0, 0, 0)
+        if CAP_X <= sx < (CAP_X + CAP_W) and CAP_Y <= sy < (CAP_Y + CAP_H):
+            idx = ((sy - CAP_Y) * CAP_W) + (sx - CAP_X)
+            val = self._buf_type.from_address(self._bits_ptr)[idx] & 0xFFFFFF
+            return ((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF)
+        return (0, 0, 0)
+
+    def capture_monitor_jpeg(
+        self, mon_x: int, mon_y: int, mon_w: int = 1920, mon_h: int = 1080, max_w: int = 960
+    ) -> bytes:
+        """Zachyti aktualni obrazovku monitoru s FoE jako kompaktni JPEG pro VPN nahled v mobilu."""
+        if not IS_WIN:
+            return b""
+        w = max(320, min(3840, int(mon_w)))
+        h = max(240, min(2160, int(mon_h)))
+        with self._lock:
+            hdc_screen = self._user32.GetDC(None)
+            if not hdc_screen:
+                return b""
+            mem_dc = self._gdi32.CreateCompatibleDC(hdc_screen)
+            if not mem_dc:
+                self._user32.ReleaseDC(None, hdc_screen)
+                return b""
+            bmi = BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.biWidth = w
+            bmi.biHeight = -h
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0
+            ppv = ctypes.c_void_p()
+            dib = self._gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(ppv), None, 0)
+            if not dib or not ppv.value:
+                if dib:
+                    self._gdi32.DeleteObject(dib)
+                self._gdi32.DeleteDC(mem_dc)
+                self._user32.ReleaseDC(None, hdc_screen)
+                return b""
+            old_bmp = self._gdi32.SelectObject(mem_dc, dib)
+            ok = self._gdi32.BitBlt(mem_dc, 0, 0, w, h, hdc_screen, int(mon_x), int(mon_y), SRCCOPY)
+            raw_bytes = ctypes.string_at(ppv.value, w * h * 4) if ok else b""
+            self._gdi32.SelectObject(mem_dc, old_bmp)
+            self._gdi32.DeleteObject(dib)
+            self._gdi32.DeleteDC(mem_dc)
+            self._user32.ReleaseDC(None, hdc_screen)
+
+        if not raw_bytes:
+            return b""
+        im = Image.frombuffer("RGBA", (w, h), raw_bytes, "raw", "BGRA", 0, 1).convert("RGB")
+        if w > max_w:
+            nh = max(180, int(round(h * (max_w / float(w)))))
+            im = im.resize((max_w, nh), Image.Resampling.BILINEAR)
+        out = io.BytesIO()
+        im.save(out, format="JPEG", quality=68, optimize=True)
+        return out.getvalue()
+
+    # --- Overene pixelove detektory oken a tlacitek FoE Cechovnich bitev ---
+
+    def is_parchment(self, sx: int, sy: int) -> bool:
+        r, g, b = self.get_rgb(sx, sy)
+        return r >= 190 and g >= 165 and b >= 118 and (r - b) >= 22 and (r - g) >= 8
+
+    def is_crimson_header(self, sx: int, sy: int) -> bool:
+        r, g, b = self.get_rgb(sx, sy)
+        return 65 <= r <= 148 and 15 <= g <= 62 and 6 <= b <= 50 and (r - g) >= 34 and (r - b) >= 42
+
+    def is_orange_modal_btn(self, sx: int, sy: int) -> bool:
+        r, g, b = self.get_rgb(sx, sy)
+        return 115 <= r <= 245 and 55 <= g <= 185 and 12 <= b <= 92 and (r - b) >= 85 and (r - g) >= 38 and (g - b) >= 20
+
+    def is_green_modal_btn(self, sx: int, sy: int) -> bool:
+        r, g, b = self.get_rgb(sx, sy)
+        return 80 <= g <= 245 and r <= 180 and b <= 105 and (g - b) >= 45 and (g - r) >= 20
+
+    def is_red_modal_btn(self, sx: int, sy: int) -> bool:
+        r, g, b = self.get_rgb(sx, sy)
+        return 100 <= r <= 220 and 15 <= g <= 75 and 8 <= b <= 58 and (r - g) >= 60 and (r - b) >= 68 and (g - b) <= 28
+
+    def is_provincni_budovy_open(self) -> bool:
+        hdr_ok = False
+        for sy in range(305, 376, 6):
+            if self.is_crimson_header(620, sy) and self.is_crimson_header(1300, sy):
+                if abs(self.get_rgb(620, sy)[0] - self.get_rgb(1300, sy)[0]) <= 18:
+                    hdr_ok = True
+                    break
+        if not hdr_ok:
+            return False
+        for py in range(600, 656, 6):
+            if self.is_parchment(585, py) and self.is_parchment(960, py) and self.is_parchment(1265, py):
+                return True
+        return False
+
+    def count_occupied_camp_slots(self) -> int:
+        count = 0
+        last_hit_x = -999
+        for sx in range(650, 1311, 4):
+            if (sx - last_hit_x) >= 120:
+                col_hits = 0
+                for sy in range(368, 397, 4):
+                    r, g, b = self.get_rgb(sx, sy)
+                    if r >= 120 and g <= 58 and b <= 58 and (r - g) >= 70 and (r - b) >= 70:
+                        col_hits += 1
+                if col_hits >= 2:
+                    count += 1
+                    last_hit_x = sx
+        return count
+
+    def find_polni_tabor_postavit(self) -> int:
+        if not self.is_provincni_budovy_open():
+            return 0
+        ora_sum, ora_cnt = 0, 0
+        gry_sum, gry_cnt = 0, 0
+        for sy in range(660, 727, 3):
+            r1, g1, b1 = self.get_rgb(1225, sy)
+            r2, g2, b2 = self.get_rgb(1300, sy)
+            ora1 = 125 <= r1 <= 220 and 70 <= g1 <= 165 and 12 <= b1 <= 78 and (r1 - b1) >= 72 and (r1 - g1) >= 32
+            ora2 = 125 <= r2 <= 220 and 70 <= g2 <= 165 and 12 <= b2 <= 78 and (r2 - b2) >= 72 and (r2 - g2) >= 32
+            if ora1 and ora2:
+                ora_sum += sy
+                ora_cnt += 1
+            else:
+                gry1 = 90 <= r1 <= 168 and 85 <= g1 <= 165 and 75 <= b1 <= 155 and abs(r1 - g1) <= 12 and 4 <= (r1 - b1) <= 24
+                gry2 = 90 <= r2 <= 168 and 85 <= g2 <= 165 and 75 <= b2 <= 155 and abs(r2 - g2) <= 12 and 4 <= (r2 - b2) <= 24
+                if gry1 and gry2:
+                    gry_sum += sy
+                    gry_cnt += 1
+        if ora_cnt >= 3:
+            self.postavit_click_x = 1265
+            self.postavit_click_y = int(round(ora_sum / ora_cnt))
+            return 1
+        if gry_cnt >= 3:
+            self.postavit_click_x = 1265
+            self.postavit_click_y = int(round(gry_sum / gry_cnt))
+            return -1
+        return 0
+
+    def has_wide_modal_parchment(self, sy: int) -> bool:
+        if self.is_parchment(600, sy - 35):
+            return False
+        py85 = sy - 85
+        if self.is_parchment(785, py85) and self.is_parchment(960, py85) and self.is_parchment(1135, py85):
+            return True
+        py38, py82 = sy - 38, sy - 82
+        return (
+            self.is_parchment(795, py38)
+            and self.is_parchment(960, py38)
+            and self.is_parchment(1125, py38)
+            and (self.is_parchment(1045, py82) or self.is_parchment(1120, py82))
+        )
+
+    def find_modal_popup(self) -> int:
+        """Rozpozna 1=Chyba OK (960), 2=Stopka Zrusit (853), 3=Vzdat se (1075) mimo bily text."""
+        self.modal_kind = 0
+        self.modal_click_x = 0
+        self.modal_click_y = 0
+        if self.is_provincni_budovy_open() or self.is_parchment(960, 350) or self.is_parchment(960, 780):
+            return 0
+
+        k1_sum, k1_cnt = 0, 0
+        k2_sum, k2_cnt = 0, 0
+        k3_sum, k3_cnt = 0, 0
+        for sy in range(610, 734, 3):
+            if not self.has_wide_modal_parchment(sy):
+                continue
+            left_ora = self.is_orange_modal_btn(780, sy) and self.is_orange_modal_btn(925, sy)
+            if left_ora:
+                if self.is_green_modal_btn(995, sy) and self.is_green_modal_btn(1150, sy):
+                    k2_sum += sy
+                    k2_cnt += 1
+                    continue
+                if self.is_red_modal_btn(995, sy) and self.is_red_modal_btn(1150, sy):
+                    k3_sum += sy
+                    k3_cnt += 1
+                    continue
+            if not left_ora and not self.is_orange_modal_btn(780, sy) and self.is_orange_modal_btn(898, sy) and self.is_orange_modal_btn(1022, sy):
+                if abs(self.get_rgb(898, sy)[0] - self.get_rgb(1022, sy)[0]) <= 22:
+                    k1_sum += sy
+                    k1_cnt += 1
+
+        if k2_cnt >= 2:
+            self.modal_kind, self.modal_click_x, self.modal_click_y = 2, 853, int(round(k2_sum / k2_cnt))
+            return 2
+        if k3_cnt >= 2:
+            self.modal_kind, self.modal_click_x, self.modal_click_y = 3, 1075, int(round(k3_sum / k3_cnt))
+            return 3
+        if k1_cnt >= 2:
+            self.modal_kind, self.modal_click_x, self.modal_click_y = 1, 960, int(round(k1_sum / k1_cnt))
+            return 1
+        return 0
+
+    def is_battle_result_ok_open(self) -> bool:
+        hits = 0
+        for sx in (900, 935, 985, 1020):
+            r, g, b = self.get_rgb(sx, 824)
+            if g >= 145 and r <= 160 and b <= 75 and (g - b) >= 80 and (g - r) >= 25:
+                hits += 1
+        return hits >= 3
+
+    def is_province_parchment_open(self) -> bool:
+        if self.is_provincni_budovy_open() or self.is_parchment(600, 625):
+            return False
+        if self.find_modal_popup() > 0 or self.is_battle_result_ok_open():
+            return False
+        upper_hits, lower_hits = 0, 0
+        for sx in (840, 900, 960, 1020, 1080):
+            if self.is_parchment(sx, 510) or self.is_parchment(sx, 570):
+                upper_hits += 1
+            if self.is_parchment(sx, 690) or self.is_parchment(sx, 720):
+                lower_hits += 1
+        return upper_hits >= 3 and lower_hits >= 3
+
+    def find_own_budova_btn_y(self) -> int:
+        """Plati pro cerveny (Utok) i modry (Branit) vlastni sektor: stred je sedy a Budova vpravo oranzova."""
+        if not self.is_province_parchment_open():
+            return 0
+        sum_y, cnt = 0, 0
+        for sy in range(720, 863, 4):
+            mr1, _, mb1 = self.get_rgb(932, sy)
+            mr2, _, mb2 = self.get_rgb(988, sy)
+            if not (65 <= mr1 <= 138 and abs(mr1 - mb1) <= 18 and 65 <= mr2 <= 138 and abs(mr2 - mb2) <= 18):
+                continue
+            r1, g1, b1 = self.get_rgb(1028, sy)
+            r2, g2, b2 = self.get_rgb(1090, sy)
+            ok1 = 120 <= r1 <= 220 and 50 <= g1 <= 150 and b1 <= 55 and (r1 - b1) >= 85 and (r1 - g1) >= 35
+            ok2 = 120 <= r2 <= 220 and 50 <= g2 <= 150 and b2 <= 55 and (r2 - b2) >= 85 and (r2 - g2) >= 35
+            if ok1 and ok2:
+                sum_y += sy
+                cnt += 1
+        return (int(round(sum_y / cnt)) - 12) if cnt >= 2 else 0
+
+    def is_middle_attack_btn_enabled(self) -> bool:
+        hits = 0
+        for sy in range(792, 849, 4):
+            r1, g1, b1 = self.get_rgb(932, sy)
+            r2, g2, b2 = self.get_rgb(988, sy)
+            ok1 = 120 <= r1 <= 230 and 50 <= g1 <= 155 and b1 <= 62 and (r1 - b1) >= 85 and (r1 - g1) >= 35
+            ok2 = 120 <= r2 <= 230 and 50 <= g2 <= 155 and b2 <= 62 and (r2 - b2) >= 85 and (r2 - g2) >= 35
+            if ok1 and ok2:
+                hits += 1
+                if hits >= 2:
+                    return True
+        return False
+
+    def is_center_dialog_open(self) -> bool:
+        """Vyzaduje skutecny pergamen nebo tlacitko okna (odolne proti cervene lave na mape Sopka)."""
+        if self.is_provincni_budovy_open() or self.find_modal_popup() > 0 or self.is_battle_result_ok_open():
+            return True
+        hits = 0
+        for sy in (410, 520, 660, 720):
+            for sx in (830, 895, 960, 1025, 1090):
+                if self.is_parchment(sx, sy):
+                    hits += 1
+                    if hits >= 4:
+                        return True
+        return False

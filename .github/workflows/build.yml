@@ -1,0 +1,806 @@
+name: Build Windows 11 (Fluent Setup.exe)
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+env:
+  APP_NAME: "PmCbDispecer"
+  APP_VERSION: "1.0"
+  PLATFORM_TARGET: "windows_exe"
+  WIN_PACKAGE_TYPE: "installer"
+  PYTHONIOENCODING: "utf-8"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+jobs:
+  build-windows:
+    name: Windows 11 (Fluent WPF Setup.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Cache pip packages
+        uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\pip\Cache
+          key: win-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            win-pip-
+      - name: Build Application & Native Windows 11 Fluent Setup.exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_FULL: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller pillow
+          if (Test-Path 'requirements.txt') { pip install -r requirements.txt }
+          New-Item -ItemType Directory -Force -Path 'build_win' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'out_exe' | Out-Null
+          @'
+          using System;
+          using System.Diagnostics;
+          using System.IO;
+          using System.IO.Compression;
+          using System.Reflection;
+          using System.Runtime.InteropServices;
+          using System.Threading;
+          using System.Windows;
+          using System.Windows.Controls;
+          using System.Windows.Input;
+          using System.Windows.Media;
+          using System.Windows.Media.Animation;
+          using System.Windows.Media.Effects;
+          using System.Windows.Media.Imaging;
+          using Microsoft.Win32;
+
+          internal static class FluentBootstrap {
+              [DllImport("shell32.dll")]
+              private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+
+              private static bool IsDarkTheme() {
+                  try {
+                      using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) {
+                          if (k != null) {
+                              object v = k.GetValue("AppsUseLightTheme");
+                              if (v != null) return Convert.ToInt32(v) == 0;
+                          }
+                      }
+                  } catch { }
+                  return true;
+              }
+
+              private static SolidColorBrush BrushOf(string hex) {
+                  SolidColorBrush b = (SolidColorBrush)(new BrushConverter().ConvertFromString(hex));
+                  b.Freeze();
+                  return b;
+              }
+
+              private static ImageSource LoadIconPng() {
+                  try {
+                      Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.png");
+                      if (s == null) return null;
+                      BitmapImage bmp = new BitmapImage();
+                      bmp.BeginInit();
+                      bmp.CacheOption = BitmapCacheOption.OnLoad;
+                      bmp.StreamSource = s;
+                      bmp.EndInit();
+                      bmp.Freeze();
+                      s.Close();
+                      return bmp;
+                  } catch { return null; }
+              }
+
+              private static Button MakeButton(string text, string bg, string hover, string fg, string border, double radius, double h, double minW, bool bold) {
+                  Button btn = new Button();
+                  btn.Content = text;
+                  btn.Height = h;
+                  if (minW > 0) btn.MinWidth = minW;
+                  btn.Padding = new Thickness(16, 0, 16, 0);
+                  btn.Foreground = BrushOf(fg);
+                  btn.FontSize = 13.0;
+                  btn.FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal;
+                  btn.Cursor = Cursors.Hand;
+                  SolidColorBrush nb = BrushOf(bg);
+                  SolidColorBrush hb = BrushOf(hover);
+                  btn.Background = nb;
+                  btn.BorderBrush = BrushOf(border);
+                  btn.BorderThickness = new Thickness(1);
+                  btn.Tag = new SolidColorBrush[] { nb, hb };
+                  ControlTemplate tpl = new ControlTemplate(typeof(Button));
+                  FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
+                  bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
+                  bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+                  bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+                  bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+                  bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+                  FrameworkElementFactory cp = new FrameworkElementFactory(typeof(ContentPresenter));
+                  cp.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                  cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+                  bd.AppendChild(cp);
+                  tpl.VisualTree = bd;
+                  btn.Template = tpl;
+                  btn.MouseEnter += delegate { SolidColorBrush[] p = btn.Tag as SolidColorBrush[]; if (btn.IsEnabled && p != null) btn.Background = p[1]; };
+                  btn.MouseLeave += delegate { SolidColorBrush[] p = btn.Tag as SolidColorBrush[]; if (btn.IsEnabled && p != null) btn.Background = p[0]; };
+                  return btn;
+              }
+
+              private static Border MakeToggleRow(string title, string sub, bool initVal, bool dark, Action<bool> onFlip) {
+                  bool state = initVal;
+                  Border row = new Border();
+                  row.Background = Brushes.Transparent;
+                  row.Cursor = Cursors.Hand;
+                  row.Padding = new Thickness(2, 8, 2, 8);
+                  Grid g = new Grid();
+                  g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                  g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                  StackPanel sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+                  sp.Children.Add(new TextBlock { Text = title, FontSize = 13.0, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(dark ? "#F8FAFC" : "#0F172A") });
+                  sp.Children.Add(new TextBlock { Text = sub, FontSize = 11.5, Foreground = BrushOf(dark ? "#94A3B8" : "#64748B"), Margin = new Thickness(0, 2, 0, 0) });
+                  Grid.SetColumn(sp, 0);
+                  g.Children.Add(sp);
+                  Border pill = new Border { Width = 44, Height = 22, CornerRadius = new CornerRadius(11), BorderThickness = new Thickness(1.2), VerticalAlignment = VerticalAlignment.Center };
+                  Border thumb = new Border { Width = 14, Height = 14, CornerRadius = new CornerRadius(7), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
+                  TranslateTransform tt = new TranslateTransform(state ? 23.5 : 4.0, 0);
+                  thumb.RenderTransform = tt;
+                  pill.Child = thumb;
+                  Action syncVisual = delegate {
+                      pill.Background = BrushOf(state ? "#0284C7" : (dark ? "#181E29" : "#E2E8F0"));
+                      pill.BorderBrush = BrushOf(state ? "#38BDF8" : (dark ? "#475569" : "#94A3B8"));
+                      thumb.Background = BrushOf(state ? "#FFFFFF" : (dark ? "#CBD5E1" : "#475569"));
+                  };
+                  syncVisual();
+                  Grid.SetColumn(pill, 1);
+                  g.Children.Add(pill);
+                  row.Child = g;
+                  row.MouseLeftButtonUp += delegate {
+                      state = !state;
+                      syncVisual();
+                      tt.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(state ? 23.5 : 4.0, TimeSpan.FromMilliseconds(140)));
+                      if (onFlip != null) onFlip(state);
+                  };
+                  return row;
+              }
+
+              private static void StopRunningApp() {
+                  try {
+                      Process[] ps = Process.GetProcessesByName(AppMeta.AppName);
+                      int myId = Process.GetCurrentProcess().Id;
+                      for (int i = 0; i < ps.Length; i++) {
+                          try { if (ps[i].Id != myId) { ps[i].Kill(); ps[i].WaitForExit(3000); } } catch { }
+                      }
+                  } catch { }
+              }
+
+              private static void MakeLnk(string lnkPath, string targetExe, string workDir) {
+                  try {
+                      string d = Path.GetDirectoryName(lnkPath);
+                      if (!string.IsNullOrEmpty(d) && !Directory.Exists(d)) Directory.CreateDirectory(d);
+                      Type t = Type.GetTypeFromProgID("WScript.Shell");
+                      if (t == null) return;
+                      object sh = Activator.CreateInstance(t);
+                      object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh, new object[] { lnkPath });
+                      Type st = sc.GetType();
+                      st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { targetExe });
+                      st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
+                      st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { AppMeta.AppName });
+                      st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { targetExe + ",0" });
+                      st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                  } catch { }
+              }
+
+#if INSTALLER
+              private static void PerformInstall(string installDir, bool makeDesktop, bool makeAssoc, Action<int, string, string> onProg) {
+                  onProg(5, "Připravuji instalaci…", "Kontrola běžících procesů");
+                  StopRunningApp();
+                  string fullRoot = Path.GetFullPath(installDir);
+                  if (!Directory.Exists(fullRoot)) Directory.CreateDirectory(fullRoot);
+                  long totalBytes = 0;
+                  Stream zs = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip");
+                  if (zs == null) throw new InvalidOperationException("Chybí instalační balíček payload.zip.");
+                  using (ZipArchive arc = new ZipArchive(zs, ZipArchiveMode.Read)) {
+                      int count = arc.Entries.Count;
+                      int idx = 0;
+                      foreach (ZipArchiveEntry e in arc.Entries) {
+                          idx++;
+                          string rel = e.FullName.Replace('/', Path.DirectorySeparatorChar);
+                          string dst = Path.GetFullPath(Path.Combine(fullRoot, rel));
+                          if (!dst.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                          if (string.IsNullOrEmpty(e.Name)) { Directory.CreateDirectory(dst); continue; }
+                          string pd = Path.GetDirectoryName(dst);
+                          if (!string.IsNullOrEmpty(pd) && !Directory.Exists(pd)) Directory.CreateDirectory(pd);
+                          using (Stream es = e.Open())
+                          using (FileStream fs = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None)) {
+                              es.CopyTo(fs);
+                          }
+                          totalBytes += e.Length;
+                          if (idx % 6 == 0 || idx == count) {
+                              int pct = 8 + (int)((idx * 80.0) / Math.Max(1, count));
+                              onProg(pct, "Instalují se soubory aplikace…", e.Name);
+                          }
+                      }
+                  }
+                  onProg(92, "Dokončuji integraci do Windows 11…", "Zástupci a registrace aplikace");
+                  string exePath = Path.Combine(fullRoot, AppMeta.AppName + ".exe");
+                  string uninstPath = Path.Combine(fullRoot, "Uninstall.exe");
+                  string startLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppMeta.AppName + ".lnk");
+                  MakeLnk(startLnk, exePath, fullRoot);
+                  if (makeDesktop) {
+                      string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppMeta.AppName + ".lnk");
+                      MakeLnk(deskLnk, exePath, fullRoot);
+                  }
+                  using (RegistryKey uk = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppMeta.AppGuid)) {
+                      if (uk != null) {
+                          uk.SetValue("DisplayName", AppMeta.AppName);
+                          uk.SetValue("DisplayVersion", AppMeta.FullVersion);
+                          uk.SetValue("Publisher", AppMeta.Publisher);
+                          uk.SetValue("DisplayIcon", exePath + ",0");
+                          uk.SetValue("InstallLocation", fullRoot);
+                          uk.SetValue("InstallDate", DateTime.Now.ToString("yyyyMMdd"));
+                          uk.SetValue("UninstallString", "\"" + uninstPath + "\"");
+                          uk.SetValue("QuietUninstallString", "\"" + uninstPath + "\" --silent");
+                          uk.SetValue("EstimatedSize", (int)Math.Max(1024L, totalBytes / 1024L), RegistryValueKind.DWord);
+                          uk.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                          uk.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                      }
+                  }
+                  if (makeAssoc && !string.IsNullOrEmpty(AppMeta.AssocExt)) {
+                      string ext = AppMeta.AssocExt;
+                      string progId = AppMeta.AppName + ext;
+                      string cmdStr = "\"" + exePath + "\" \"%1\"";
+                      using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + ext + @"\OpenWithProgids")) { if (k != null) k.SetValue(progId, ""); }
+                      using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + progId)) { if (k != null) k.SetValue("", "Soubor " + ext.ToUpperInvariant() + " (" + AppMeta.AppName + ")"); }
+                      using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + progId + @"\DefaultIcon")) { if (k != null) k.SetValue("", "\"" + exePath + "\",0"); }
+                      using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + progId + @"\shell\open\command")) { if (k != null) k.SetValue("", cmdStr); }
+                      using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\Applications\" + AppMeta.AppName + ".exe")) {
+                          if (k != null) k.SetValue("FriendlyAppName", AppMeta.AppName);
+                      }
+                      using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\Applications\" + AppMeta.AppName + @".exe\SupportedTypes")) { if (k != null) k.SetValue(ext, ""); }
+                      using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\Applications\" + AppMeta.AppName + @".exe\shell\open\command")) { if (k != null) k.SetValue("", cmdStr); }
+                      SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+                  }
+                  onProg(100, "Instalace byla úspěšně dokončena!", AppMeta.AppName + " je připraven ke spuštění.");
+              }
+#else
+              private static void PerformUninstall(string appDir, Action<int, string> onProg) {
+                  onProg(20, "Ukončuji běžící aplikaci…");
+                  StopRunningApp();
+                  onProg(50, "Odebírám zástupce a registraci z Windows 11…");
+                  string startLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppMeta.AppName + ".lnk");
+                  string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppMeta.AppName + ".lnk");
+                  try { if (File.Exists(startLnk)) File.Delete(startLnk); } catch { }
+                  try { if (File.Exists(deskLnk)) File.Delete(deskLnk); } catch { }
+                  try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppMeta.AppGuid, false); } catch { }
+                  if (!string.IsNullOrEmpty(AppMeta.AssocExt)) {
+                      string ext = AppMeta.AssocExt;
+                      string progId = AppMeta.AppName + ext;
+                      try { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Classes\" + ext + @"\OpenWithProgids", true)) { if (k != null) k.DeleteValue(progId, false); } } catch { }
+                      try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\" + progId, false); } catch { }
+                      try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\Applications\" + AppMeta.AppName + ".exe", false); } catch { }
+                      SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+                  }
+                  onProg(80, "Mažu soubory aplikace…");
+                  string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+                  if (Directory.Exists(appDir)) {
+                      foreach (string f in Directory.GetFiles(appDir, "*", SearchOption.AllDirectories)) {
+                          if (string.Equals(Path.GetFullPath(f), Path.GetFullPath(selfExe), StringComparison.OrdinalIgnoreCase)) continue;
+                          try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { }
+                      }
+                      string[] dirs = Directory.GetDirectories(appDir, "*", SearchOption.AllDirectories);
+                      Array.Sort(dirs, delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
+                      for (int i = 0; i < dirs.Length; i++) { try { Directory.Delete(dirs[i], true); } catch { } }
+                  }
+                  onProg(100, "Aplikace " + AppMeta.AppName + " byla čistě odinstalována.");
+              }
+#endif
+
+              [STAThread]
+              public static void Main(string[] args) {
+                  bool silent = false;
+                  for (int i = 0; i < args.Length; i++) { if (args[i] == "--silent" || args[i] == "/S") silent = true; }
+                  string defaultDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", AppMeta.AppName);
+#if INSTALLER
+                  if (silent) { PerformInstall(defaultDir, true, true, delegate(int p, string t, string s) { }); return; }
+#else
+                  string uninstDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
+                  if (silent) {
+                      PerformUninstall(uninstDir, delegate(int p, string t) { });
+                      ScheduleSelfDelete(uninstDir);
+                      return;
+                  }
+#endif
+                  bool dark = IsDarkTheme();
+                  string fgHex = dark ? "#F8FAFC" : "#0F172A";
+                  string mutedHex = dark ? "#94A3B8" : "#64748B";
+                  string cardBgHex = dark ? "#222938" : "#FFFFFF";
+                  string cardBdHex = dark ? "#313B4F" : "#E2E8F0";
+
+                  Application app = new Application();
+                  Window win = new Window();
+                  win.Title = AppMeta.AppName;
+                  win.Width = 560;
+                  win.SizeToContent = SizeToContent.Height;
+                  win.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                  win.WindowStyle = WindowStyle.None;
+                  win.AllowsTransparency = true;
+                  win.Background = Brushes.Transparent;
+                  win.ResizeMode = ResizeMode.NoResize;
+                  win.FontFamily = new FontFamily("Segoe UI Variable Display, Segoe UI");
+                  win.UseLayoutRounding = true;
+                  win.SnapsToDevicePixels = true;
+                  ImageSource iconSrc = LoadIconPng();
+                  if (iconSrc != null) win.Icon = iconSrc;
+
+                  Grid outer = new Grid { Margin = new Thickness(20) };
+                  LinearGradientBrush mainBg = new LinearGradientBrush(
+                      (Color)ColorConverter.ConvertFromString(dark ? "#1D2330" : "#F9FBFF"),
+                      (Color)ColorConverter.ConvertFromString(dark ? "#141821" : "#EFF4FA"), 90.0);
+                  Border card = new Border {
+                      CornerRadius = new CornerRadius(14),
+                      Background = mainBg,
+                      BorderBrush = BrushOf(dark ? "#30FFFFFF" : "#22000000"),
+                      BorderThickness = new Thickness(1),
+                      Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 26, ShadowDepth = 7, Direction = 270, Opacity = dark ? 0.58 : 0.20 }
+                  };
+
+                  StackPanel root = new StackPanel();
+                  Grid topBar = new Grid { Margin = new Thickness(20, 12, 12, 0), Background = Brushes.Transparent };
+                  topBar.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { if (e.ButtonState == MouseButtonState.Pressed) win.DragMove(); };
+#if INSTALLER
+                  string topCaption = "Instalátor aplikace  •  Windows 11";
+#else
+                  string topCaption = "Správa aplikací  •  Windows 11";
+#endif
+                  topBar.Children.Add(new TextBlock { Text = topCaption, FontSize = 11.5, Foreground = BrushOf(mutedHex), VerticalAlignment = VerticalAlignment.Center });
+                  Button closeX = MakeButton("✕", "#00000000", "#E11D48", dark ? "#CBD5E1" : "#475569", "#00000000", 7, 28, 34, false);
+                  closeX.HorizontalAlignment = HorizontalAlignment.Right;
+                  closeX.MouseEnter += delegate { closeX.Foreground = Brushes.White; };
+                  closeX.MouseLeave += delegate { closeX.Foreground = BrushOf(dark ? "#CBD5E1" : "#475569"); };
+                  closeX.Click += delegate { win.Close(); };
+                  topBar.Children.Add(closeX);
+                  root.Children.Add(topBar);
+
+                  Grid hero = new Grid { Margin = new Thickness(24, 14, 24, 16) };
+                  hero.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                  hero.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                  Border icoBox = new Border {
+                      Width = 68, Height = 68, CornerRadius = new CornerRadius(16),
+                      Background = BrushOf(dark ? "#252E40" : "#FFFFFF"),
+                      BorderBrush = BrushOf(cardBdHex), BorderThickness = new Thickness(1)
+                  };
+                  if (iconSrc != null) {
+                      Image im = new Image { Source = iconSrc, Width = 56, Height = 56, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                      RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.HighQuality);
+                      icoBox.Child = im;
+                  }
+                  hero.Children.Add(icoBox);
+                  StackPanel hText = new StackPanel { Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                  hText.Children.Add(new TextBlock { Text = AppMeta.AppName, FontSize = 22, FontWeight = FontWeights.Bold, Foreground = BrushOf(fgHex) });
+                  hText.Children.Add(new TextBlock { Text = "Verze " + AppMeta.FullVersion + "  •  " + AppMeta.Publisher, FontSize = 12.5, Foreground = BrushOf(mutedHex), Margin = new Thickness(0, 2, 0, 6) });
+                  Border badge = new Border { HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 2, 8, 3), Background = BrushOf(dark ? "#17324D" : "#E0F2FE") };
+#if INSTALLER
+                  badge.Child = new TextBlock { Text = "✨ Nativní instalace pro Windows 11", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(dark ? "#7DD3FC" : "#0369A1") };
+#else
+                  badge.Child = new TextBlock { Text = "🗑️ Čisté odebrání ze systému", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(dark ? "#FCA5A5" : "#B91C1C") };
+#endif
+                  hText.Children.Add(badge);
+                  Grid.SetColumn(hText, 1);
+                  hero.Children.Add(hText);
+                  root.Children.Add(hero);
+
+                  Grid body = new Grid { Margin = new Thickness(24, 0, 24, 18) };
+#if INSTALLER
+                  string chosenDir = defaultDir;
+                  bool optDesktop = true;
+                  bool optAssoc = true;
+                  bool isDone = false;
+
+                  StackPanel cfgStack = new StackPanel();
+                  Border dirCard = new Border { CornerRadius = new CornerRadius(10), Background = BrushOf(cardBgHex), BorderBrush = BrushOf(cardBdHex), BorderThickness = new Thickness(1), Padding = new Thickness(14, 10, 14, 10), Margin = new Thickness(0, 0, 0, 10) };
+                  StackPanel dirInner = new StackPanel();
+                  dirInner.Children.Add(new TextBlock { Text = "CÍLOVÁ SLOŽKA", FontSize = 10.5, FontWeight = FontWeights.Bold, Foreground = BrushOf(mutedHex), Margin = new Thickness(0, 0, 0, 4) });
+                  Grid dirRow = new Grid();
+                  dirRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                  dirRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                  TextBlock dirLbl = new TextBlock { Text = chosenDir, ToolTip = chosenDir, FontSize = 12.5, Foreground = BrushOf(fgHex), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 10, 0) };
+                  Button chgBtn = MakeButton("Změnit…", dark ? "#2D3748" : "#F1F5F9", dark ? "#3B475E" : "#E2E8F0", fgHex, cardBdHex, 7, 30, 84, false);
+                  chgBtn.Click += delegate {
+                      using (System.Windows.Forms.FolderBrowserDialog fbd = new System.Windows.Forms.FolderBrowserDialog()) {
+                          fbd.Description = "Vyber cílovou složku pro instalaci " + AppMeta.AppName;
+                          fbd.SelectedPath = chosenDir;
+                          if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath)) {
+                              string p = fbd.SelectedPath;
+                              if (!p.EndsWith(AppMeta.AppName, StringComparison.OrdinalIgnoreCase)) p = Path.Combine(p, AppMeta.AppName);
+                              chosenDir = p; dirLbl.Text = p; dirLbl.ToolTip = p;
+                          }
+                      }
+                  };
+                  dirRow.Children.Add(dirLbl);
+                  Grid.SetColumn(chgBtn, 1);
+                  dirRow.Children.Add(chgBtn);
+                  dirInner.Children.Add(dirRow);
+                  dirCard.Child = dirInner;
+                  cfgStack.Children.Add(dirCard);
+
+                  Border optCard = new Border { CornerRadius = new CornerRadius(10), Background = BrushOf(cardBgHex), BorderBrush = BrushOf(cardBdHex), BorderThickness = new Thickness(1), Padding = new Thickness(14, 4, 14, 4) };
+                  StackPanel optInner = new StackPanel();
+                  optInner.Children.Add(MakeToggleRow("Zástupce na Ploše", "Vytvoří ikonu na ploše (v nabídce Start se vytvoří vždy)", true, dark, delegate(bool v) { optDesktop = v; }));
+                  if (!string.IsNullOrEmpty(AppMeta.AssocExt)) {
+                      optInner.Children.Add(new Border { Height = 1, Background = BrushOf(cardBdHex), Margin = new Thickness(0, 2, 0, 2) });
+                      optInner.Children.Add(MakeToggleRow("Otevírat soubory " + AppMeta.AssocExt.ToUpperInvariant(), "Zaregistruje program do nabídky Otevřít v programu ve Windows 11", true, dark, delegate(bool v) { optAssoc = v; }));
+                  }
+                  optCard.Child = optInner;
+                  cfgStack.Children.Add(optCard);
+                  body.Children.Add(cfgStack);
+
+                  Border progCard = new Border { Visibility = Visibility.Collapsed, CornerRadius = new CornerRadius(10), Background = BrushOf(cardBgHex), BorderBrush = BrushOf(cardBdHex), BorderThickness = new Thickness(1), Padding = new Thickness(16, 16, 16, 16) };
+                  StackPanel progInner = new StackPanel();
+                  Grid progHdr = new Grid();
+                  TextBlock pTitle = new TextBlock { Text = "Instalace probíhá…", FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(fgHex) };
+                  TextBlock pPct = new TextBlock { Text = "0 %", FontSize = 13, FontWeight = FontWeights.Bold, Foreground = BrushOf("#38BDF8"), HorizontalAlignment = HorizontalAlignment.Right };
+                  progHdr.Children.Add(pTitle); progHdr.Children.Add(pPct);
+                  progInner.Children.Add(progHdr);
+                  Border track = new Border { Height = 8, CornerRadius = new CornerRadius(4), Background = BrushOf(dark ? "#11151E" : "#E2E8F0"), Margin = new Thickness(0, 12, 0, 10), ClipToBounds = true };
+                  Border fill = new Border { Height = 8, CornerRadius = new CornerRadius(4), HorizontalAlignment = HorizontalAlignment.Left, Width = 0, Background = BrushOf("#0EA5E9") };
+                  track.Child = fill;
+                  progInner.Children.Add(track);
+                  TextBlock pSub = new TextBlock { Text = "Příprava souborů…", FontSize = 12, Foreground = BrushOf(mutedHex), TextTrimming = TextTrimming.CharacterEllipsis };
+                  progInner.Children.Add(pSub);
+                  progCard.Child = progInner;
+                  body.Children.Add(progCard);
+#else
+                  bool uninstDone = false;
+                  Border uCard = new Border { CornerRadius = new CornerRadius(10), Background = BrushOf(cardBgHex), BorderBrush = BrushOf(cardBdHex), BorderThickness = new Thickness(1), Padding = new Thickness(16, 16, 16, 16) };
+                  StackPanel uInner = new StackPanel();
+                  TextBlock uTitle = new TextBlock { Text = "Chceš odinstalovat " + AppMeta.AppName + " z tohoto počítače?", FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(fgHex) };
+                  TextBlock uSub = new TextBlock { Text = "Všechny soubory aplikace, zástupci na Ploše a v nabídce Start i asociace přípon budou čistě odstraněny.", FontSize = 12, Foreground = BrushOf(mutedHex), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+                  Border uTrack = new Border { Visibility = Visibility.Collapsed, Height = 8, CornerRadius = new CornerRadius(4), Background = BrushOf(dark ? "#11151E" : "#E2E8F0"), Margin = new Thickness(0, 12, 0, 4), ClipToBounds = true };
+                  Border uFill = new Border { Height = 8, CornerRadius = new CornerRadius(4), HorizontalAlignment = HorizontalAlignment.Left, Width = 0, Background = BrushOf("#EF4444") };
+                  uTrack.Child = uFill;
+                  uInner.Children.Add(uTitle); uInner.Children.Add(uSub); uInner.Children.Add(uTrack);
+                  uCard.Child = uInner;
+                  body.Children.Add(uCard);
+#endif
+                  root.Children.Add(body);
+
+                  Border footer = new Border {
+                      Background = BrushOf(dark ? "#11151E" : "#E8EEF6"),
+                      BorderBrush = BrushOf(cardBdHex), BorderThickness = new Thickness(0, 1, 0, 0),
+                      CornerRadius = new CornerRadius(0, 0, 13, 13), Padding = new Thickness(24, 13, 24, 13)
+                  };
+                  Grid fGrid = new Grid();
+                  fGrid.Children.Add(new TextBlock { Text = AppMeta.Copyright, FontSize = 11.5, Foreground = BrushOf(mutedHex), VerticalAlignment = VerticalAlignment.Center });
+                  StackPanel fBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+#if INSTALLER
+                  Button secBtn = MakeButton("Zavřít", dark ? "#252E40" : "#FFFFFF", dark ? "#323E54" : "#F1F5F9", fgHex, cardBdHex, 8, 38, 92, false);
+                  secBtn.Visibility = Visibility.Collapsed;
+                  secBtn.Margin = new Thickness(0, 0, 8, 0);
+                  secBtn.Click += delegate { win.Close(); };
+                  Button priBtn = MakeButton("Nainstalovat aplikaci", "#0284C7", "#0369A1", "#FFFFFF", "#38BDF8", 8, 38, 186, true);
+                  priBtn.Click += delegate {
+                      if (isDone) {
+                          string exeToRun = Path.Combine(chosenDir, AppMeta.AppName + ".exe");
+                          if (File.Exists(exeToRun)) Process.Start(new ProcessStartInfo { FileName = exeToRun, WorkingDirectory = chosenDir, UseShellExecute = true });
+                          win.Close();
+                          return;
+                      }
+                      priBtn.IsEnabled = false; closeX.IsEnabled = false; priBtn.Content = "Instalace probíhá…";
+                      cfgStack.Visibility = Visibility.Collapsed; progCard.Visibility = Visibility.Visible;
+                      string targetDir = chosenDir; bool dOpt = optDesktop; bool aOpt = optAssoc;
+                      ThreadPool.QueueUserWorkItem(delegate {
+                          try {
+                              PerformInstall(targetDir, dOpt, aOpt, delegate(int pct, string t, string s) {
+                                  win.Dispatcher.BeginInvoke(new Action(delegate {
+                                      pTitle.Text = t; pSub.Text = s; pPct.Text = pct.ToString() + " %";
+                                      double mw = track.ActualWidth > 20 ? track.ActualWidth : 440;
+                                      fill.BeginAnimation(FrameworkElement.WidthProperty, new DoubleAnimation(mw * (pct / 100.0), TimeSpan.FromMilliseconds(140)));
+                                  }));
+                              });
+                              win.Dispatcher.BeginInvoke(new Action(delegate {
+                                  isDone = true; closeX.IsEnabled = true; priBtn.IsEnabled = true;
+                                  fill.Background = BrushOf("#10B981"); pPct.Foreground = BrushOf("#10B981");
+                                  SolidColorBrush okN = BrushOf("#059669"); SolidColorBrush okH = BrushOf("#047857");
+                                  priBtn.Tag = new SolidColorBrush[] { okN, okH }; priBtn.Background = okN; priBtn.BorderBrush = BrushOf("#34D399");
+                                  priBtn.Content = "🚀 Spustit " + AppMeta.AppName;
+                                  secBtn.Visibility = Visibility.Visible;
+                              }));
+                          } catch (Exception ex) {
+                              win.Dispatcher.BeginInvoke(new Action(delegate {
+                                  closeX.IsEnabled = true; pTitle.Text = "Chyba při instalaci"; pSub.Text = ex.Message;
+                                  secBtn.Visibility = Visibility.Visible;
+                              }));
+                          }
+                      });
+                  };
+                  fBtns.Children.Add(secBtn); fBtns.Children.Add(priBtn);
+#else
+                  Button cancelBtn = MakeButton("Zrušit", dark ? "#252E40" : "#FFFFFF", dark ? "#323E54" : "#F1F5F9", fgHex, cardBdHex, 8, 38, 96, false);
+                  cancelBtn.Margin = new Thickness(0, 0, 8, 0);
+                  cancelBtn.Click += delegate { win.Close(); };
+                  Button unBtn = MakeButton("Odinstalovat", "#DC2626", "#B91C1C", "#FFFFFF", "#F87171", 8, 38, 152, true);
+                  unBtn.Click += delegate {
+                      if (uninstDone) { win.Close(); return; }
+                      unBtn.IsEnabled = false; cancelBtn.Visibility = Visibility.Collapsed; uTrack.Visibility = Visibility.Visible;
+                      ThreadPool.QueueUserWorkItem(delegate {
+                          PerformUninstall(uninstDir, delegate(int pct, string msg) {
+                              win.Dispatcher.BeginInvoke(new Action(delegate {
+                                  uTitle.Text = msg; double mw = uTrack.ActualWidth > 20 ? uTrack.ActualWidth : 440;
+                                  uFill.BeginAnimation(FrameworkElement.WidthProperty, new DoubleAnimation(mw * (pct / 100.0), TimeSpan.FromMilliseconds(140)));
+                              }));
+                          });
+                          win.Dispatcher.BeginInvoke(new Action(delegate {
+                              uninstDone = true; uFill.Background = BrushOf("#10B981");
+                              uSub.Text = "Všechny součásti programu byly odebrány.";
+                              SolidColorBrush dN = BrushOf("#0284C7"); SolidColorBrush dH = BrushOf("#0369A1");
+                              unBtn.Tag = new SolidColorBrush[] { dN, dH }; unBtn.Background = dN; unBtn.BorderBrush = BrushOf("#38BDF8");
+                              unBtn.Content = "Hotovo"; unBtn.IsEnabled = true;
+                          }));
+                      });
+                  };
+                  win.Closed += delegate { if (uninstDone) ScheduleSelfDelete(uninstDir); };
+                  fBtns.Children.Add(cancelBtn); fBtns.Children.Add(unBtn);
+#endif
+                  fGrid.Children.Add(fBtns);
+                  footer.Child = fGrid;
+                  root.Children.Add(footer);
+                  card.Child = root;
+                  outer.Children.Add(card);
+                  win.Content = outer;
+                  app.Run(win);
+              }
+
+#if !INSTALLER
+              private static void ScheduleSelfDelete(string dir) {
+                  try {
+                      string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+                      ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 2 > nul & del /f /q \"" + selfExe + "\" & rmdir /s /q \"" + dir + "\"");
+                      psi.CreateNoWindow = true; psi.UseShellExecute = false; psi.WindowStyle = ProcessWindowStyle.Hidden;
+                      Process.Start(psi);
+                  } catch { }
+              }
+#endif
+          }
+          '@ | Set-Content -Path 'build_win/FluentSetup.cs' -Encoding UTF8
+          @'
+          import os, sys, re, glob, json, uuid, shutil, zipfile, hashlib, subprocess, urllib.request, urllib.parse
+          from PIL import Image, ImageDraw
+
+          app_name = os.environ.get('APP_NAME', 'WinApp').strip()
+          app_ver = os.environ.get('APP_VERSION', '1.0').strip()
+          pkg_type = os.environ.get('WIN_PACKAGE_TYPE', 'installer').strip().lower()
+          is_installer = (pkg_type != 'portable')
+          build_num = int(os.environ.get('RUN_NUM', '1') or '1') + 100
+          os.makedirs('build_win', exist_ok=True)
+          os.makedirs('out_exe', exist_ok=True)
+
+          if os.path.isfile('icon_gen.py'):
+              subprocess.run([sys.executable, 'icon_gen.py'], check=False)
+
+          ico_path = 'assets/app.ico' if os.path.isfile('assets/app.ico') else 'build_win/app.ico'
+          png_path = 'assets/icon.png' if os.path.isfile('assets/icon.png') else 'build_win/icon.png'
+          if not os.path.isfile(ico_path):
+              sz = 256
+              im = Image.new('RGBA', (sz, sz), (0, 0, 0, 0))
+              dr = ImageDraw.Draw(im)
+              dr.rounded_rectangle([18, 24, 238, 244], radius=52, fill=(0, 0, 0, 90))
+              dr.rounded_rectangle([16, 14, 240, 238], radius=52, fill=(15, 23, 42, 255), outline=(56, 189, 248, 255), width=6)
+              dr.rounded_rectangle([46, 40, 210, 206], radius=28, fill=(220, 38, 38, 255))
+              dr.rounded_rectangle([54, 46, 202, 118], radius=22, fill=(248, 113, 113, 95))
+              dr.rounded_rectangle([72, 84, 184, 102], radius=8, fill=(255, 255, 255, 245))
+              dr.rounded_rectangle([72, 118, 184, 136], radius=8, fill=(255, 255, 255, 220))
+              dr.rounded_rectangle([72, 152, 148, 170], radius=8, fill=(255, 255, 255, 195))
+              im.save(png_path, format='PNG')
+              im.save(ico_path, format='ICO', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])
+          elif not os.path.isfile(png_path):
+              Image.open(ico_path).convert('RGBA').resize((256, 256), Image.Resampling.LANCZOS).save(png_path, format='PNG')
+
+          abs_ico = os.path.abspath(ico_path)
+          abs_png = os.path.abspath(png_path)
+
+          nums = [int(x) for x in re.findall(r'\d+', app_ver)][:3]
+          while len(nums) != 3: nums.append(0)
+          vt = f'({nums[0]}, {nums[1]}, {nums[2]}, {build_num})'
+          asm_ver = f'{nums[0]}.{nums[1]}.{nums[2]}.{build_num}'
+          ver_txt = (
+              'VSVersionInfo(\n'
+              f'  ffi=FixedFileInfo(filevers={vt}, prodvers={vt}, mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),\n'
+              '  kids=[\n'
+              '    StringFileInfo([StringTable("040504B0", [\n'
+              '      StringStruct("CompanyName", "Pavel Mareš"),\n'
+              f'      StringStruct("FileDescription", "{app_name} pro Windows 11"),\n'
+              f'      StringStruct("FileVersion", "{app_ver}.{build_num}"),\n'
+              f'      StringStruct("InternalName", "{app_name}"),\n'
+              '      StringStruct("LegalCopyright", "© 2026 Created by Pavel Mareš"),\n'
+              f'      StringStruct("OriginalFilename", "{app_name}.exe"),\n'
+              f'      StringStruct("ProductName", "{app_name}"),\n'
+              f'      StringStruct("ProductVersion", "{app_ver}")\n'
+              '    ])]),\n'
+              '    VarFileInfo([VarStruct("Translation", [1029, 1200])])\n'
+              '  ]\n'
+              ')\n'
+          )
+          open('build_win/version_info.txt', 'w', encoding='utf-8').write(ver_txt)
+
+          entry = next((p for p in ['main.py', 'src/main.py', 'app.py'] if os.path.isfile(p)), None)
+          if not entry:
+              py_files = [p for p in glob.glob('*.py') if p != 'icon_gen.py']
+              entry = py_files[0] if py_files else None
+          if not entry:
+              print('CHYBA: Nebyl nalezen vstupni soubor main.py!'); sys.exit(1)
+
+          req_txt = open('requirements.txt', 'r', encoding='utf-8', errors='ignore').read() if os.path.isfile('requirements.txt') else ''
+          main_txt = open(entry, 'r', encoding='utf-8', errors='ignore').read()
+          req_low = req_txt.lower()
+
+          cmd = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
+                 ('--onedir' if is_installer else '--onefile'), '--windowed',
+                 '--name', app_name, '--icon', abs_ico, '--version-file', os.path.abspath('build_win/version_info.txt')]
+          if os.path.isdir('assets'): cmd.extend(['--add-data', 'assets;assets'])
+          if os.path.isdir('src'): cmd.extend(['--paths', 'src'])
+          for pkg_mod in [('pymupdf', 'pymupdf'), ('pymupdf', 'fitz'), ('pypdfium2', 'pypdfium2'), ('pytesseract', 'pytesseract')]:
+              if pkg_mod[0] in req_low: cmd.extend(['--collect-all', pkg_mod[1]])
+          cmd.append(entry)
+          subprocess.run(cmd, check=True)
+
+          if is_installer:
+              csc_cands = [
+                  r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
+                  r'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
+              ]
+              csc_bin = next((c for c in csc_cands if os.path.isfile(c)), None)
+              if not csc_bin:
+                  print('CHYBA: Systemovy kompilator .NET csc.exe nebyl nalezen!'); sys.exit(1)
+              wpf_dir = os.path.join(os.path.dirname(csc_bin), 'WPF')
+
+              ext_match = re.search(r'STAVITEL_WIN_EXT:\s*(\.[A-Za-z0-9]+)', req_txt + '\n' + main_txt)
+              assoc_ext = ext_match.group(1).lower() if ext_match else ('.pdf' if ('pymupdf' in req_low or 'pdf' in app_name.lower() or 'acrobat' in app_name.lower()) else '')
+              app_guid = '{' + str(uuid.uuid5(uuid.NAMESPACE_DNS, 'cz.mares.win.' + app_name.lower())).upper() + '}'
+
+              cs_src = open('build_win/FluentSetup.cs', 'r', encoding='utf-8').read()
+              open('build_win/FluentSetup.cs', 'w', encoding='utf-8-sig').write(cs_src)
+
+              meta_cs = (
+                  'using System.Reflection;\n'
+                  f'[assembly: AssemblyTitle("{app_name} Setup")]\n'
+                  f'[assembly: AssemblyDescription("Windows 11 Fluent Instalátor pro {app_name}")]\n'
+                  '[assembly: AssemblyCompany("Pavel Mareš")]\n'
+                  f'[assembly: AssemblyProduct("{app_name}")]\n'
+                  '[assembly: AssemblyCopyright("© 2026 Created by Pavel Mareš")]\n'
+                  f'[assembly: AssemblyVersion("{asm_ver}")]\n'
+                  f'[assembly: AssemblyFileVersion("{asm_ver}")]\n'
+                  'internal static class AppMeta {\n'
+                  f'    public const string AppName = "{app_name}";\n'
+                  f'    public const string AppVersion = "{app_ver}";\n'
+                  f'    public const string FullVersion = "{app_ver}.{build_num}";\n'
+                  f'    public const string AppGuid = "{app_guid}";\n'
+                  f'    public const string AssocExt = "{assoc_ext}";\n'
+                  '    public const string Publisher = "Pavel Mareš";\n'
+                  '    public const string Copyright = "© 2026 Created by Pavel Mareš";\n'
+                  '}\n'
+              )
+              open('build_win/AppMeta.cs', 'w', encoding='utf-8-sig').write(meta_cs)
+
+              manifest_xml = (
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">\n'
+                  '  <assemblyIdentity version="1.0.0.0" name="Stavitel.FluentSetup"/>\n'
+                  '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">\n'
+                  '    <security><requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">' +
+                  '<requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>\n'
+                  '  </trustInfo>\n'
+                  '  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application>' +
+                  '<supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility>\n'
+                  '  <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>' +
+                  '<dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>' +
+                  '<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>' +
+                  '</windowsSettings></application>\n'
+                  '</assembly>\n'
+              )
+              abs_manifest = os.path.abspath('build_win/app.manifest')
+              open(abs_manifest, 'w', encoding='utf-8').write(manifest_xml)
+
+              abs_onedir = os.path.abspath(os.path.join('dist', app_name))
+              uninst_out = os.path.join(abs_onedir, 'Uninstall.exe')
+              common_csc = [
+                  csc_bin, '/nologo', '/codepage:65001', '/target:winexe', '/platform:x64', '/optimize+',
+                  f'/lib:{wpf_dir}', f'/win32icon:{abs_ico}', f'/win32manifest:{abs_manifest}',
+                  '/r:System.dll', '/r:System.Core.dll', '/r:System.Xaml.dll', '/r:WindowsBase.dll',
+                  '/r:PresentationCore.dll', '/r:PresentationFramework.dll',
+                  '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', '/r:System.Windows.Forms.dll'
+              ]
+              print('Kompiluji moderni Fluent Uninstall.exe...')
+              subprocess.run(common_csc + [
+                  '/d:UNINSTALLER', f'/out:{uninst_out}', f'/resource:{abs_png},icon.png',
+                  os.path.abspath('build_win/AppMeta.cs'), os.path.abspath('build_win/FluentSetup.cs')
+              ], check=True)
+
+              payload_zip = os.path.abspath('build_win/payload.zip')
+              print('Balim soubory aplikace do payload.zip...')
+              with zipfile.ZipFile(payload_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  for root_d, _, files in os.walk(abs_onedir):
+                      for fn in files:
+                          full_p = os.path.join(root_d, fn)
+                          rel_p = os.path.relpath(full_p, abs_onedir).replace(chr(92), '/')
+                          zf.write(full_p, rel_p)
+
+              final_name = f'{app_name}-Setup-{app_ver}.{build_num}.exe'
+              final_exe = os.path.abspath(os.path.join('out_exe', final_name))
+              print('Kompiluji nativni Windows 11 Fluent Setup.exe...')
+              subprocess.run(common_csc + [
+                  '/d:INSTALLER', f'/out:{final_exe}', f'/resource:{abs_png},icon.png', f'/resource:{payload_zip},payload.zip',
+                  os.path.abspath('build_win/AppMeta.cs'), os.path.abspath('build_win/FluentSetup.cs')
+              ], check=True)
+          else:
+              built_exe = os.path.join('dist', f'{app_name}.exe')
+              final_name = f'{app_name}-Portable-{app_ver}.{build_num}.exe'
+              final_exe = os.path.join('out_exe', final_name)
+              shutil.move(built_exe, final_exe)
+
+          exe_size = os.path.getsize(final_exe)
+          h256 = hashlib.sha256()
+          with open(final_exe, 'rb') as hf:
+              for ch in iter(lambda: hf.read(1048576), b''): h256.update(ch)
+          exe_sha256 = h256.hexdigest()
+          sums_file = os.path.join('out_exe', 'SHA256SUMS.txt')
+          open(sums_file, 'w', encoding='utf-8').write(f'{exe_sha256}  {final_name}' + chr(10))
+          ver_file = os.path.join('out_exe', 'version.json')
+          ver_obj = {'app_name': app_name, 'version': app_ver, 'build_number': build_num, 'full_version': f'{app_ver}.{build_num}', 'pkg_type': pkg_type, 'exe_name': final_name, 'size_bytes': exe_size, 'sha256': exe_sha256, 'download_url': ''}
+          open(ver_file, 'w', encoding='utf-8').write(json.dumps(ver_obj, indent=2, ensure_ascii=False) + chr(10))
+          print('Hotovo EXE:', final_exe, exe_size, 'B | SHA256:', exe_sha256)
+          gh_tok = os.environ.get('GH_TOKEN', '').strip()
+          repo_full = os.environ.get('REPO_FULL', '').strip()
+          if gh_tok and repo_full:
+              def gh_api(url, method='GET', data=None, ctype='application/json'):
+                  h = {'Authorization': f'Bearer {gh_tok}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'Stavitel-Win-Builder-V3'}
+                  if data is not None: h['Content-Type'] = ctype
+                  req = urllib.request.Request(url, data=data, headers=h, method=method)
+                  with urllib.request.urlopen(req, timeout=300) as r:
+                      raw = r.read()
+                      return json.loads(raw.decode('utf-8')) if raw else {}
+              tag = 'exe-latest'
+              meta = json.dumps({'exe_name': final_name, 'pkg_type': pkg_type, 'version': f'{app_ver}.{build_num}', 'sha256': exe_sha256, 'size_bytes': exe_size})
+              rel = None
+              try: rel = gh_api(f'https://api.github.com/repos/{repo_full}/releases/tags/{tag}')
+              except Exception: rel = None
+              rel_title = f'Poslední Windows 11 Fluent Setup ({final_name})' if is_installer else f'Poslední přenosné EXE ({final_name})'
+              if rel and rel.get('id'):
+                  rid = rel['id']
+                  for a in rel.get('assets', []):
+                      gh_api(f'https://api.github.com/repos/{repo_full}/releases/assets/{a["id"]}', method='DELETE')
+                  rel = gh_api(f'https://api.github.com/repos/{repo_full}/releases/{rid}', method='PATCH',
+                               data=json.dumps({'name': rel_title, 'body': meta, 'prerelease': True}).encode('utf-8'))
+              else:
+                  rel = gh_api(f'https://api.github.com/repos/{repo_full}/releases', method='POST',
+                               data=json.dumps({'tag_name': tag, 'name': rel_title, 'body': meta, 'prerelease': True}).encode('utf-8'))
+              up_url = f'https://uploads.github.com/repos/{repo_full}/releases/{rel["id"]}/assets?name={urllib.parse.quote(final_name)}'
+              with open(final_exe, 'rb') as ef:
+                  up = gh_api(up_url, method='POST', data=ef.read(), ctype='application/vnd.microsoft.portable-executable')
+              dl_url = up.get('browser_download_url', '')
+              print('Publikovano v Release exe-latest:', dl_url)
+              rid_v = rel['id']
+              ver_obj['download_url'] = dl_url
+              ver_b = (json.dumps(ver_obj, indent=2, ensure_ascii=False) + chr(10)).encode('utf-8')
+              open(ver_file, 'wb').write(ver_b)
+              gh_api(f'https://uploads.github.com/repos/{repo_full}/releases/{rid_v}/assets?name=version.json', method='POST', data=ver_b, ctype='application/json')
+              with open(sums_file, 'rb') as sf:
+                  gh_api(f'https://uploads.github.com/repos/{repo_full}/releases/{rid_v}/assets?name=SHA256SUMS.txt', method='POST', data=sf.read(), ctype='text/plain; charset=utf-8')
+          '@ | Set-Content -Path 'build_win/_run_win_build.py' -Encoding UTF8
+          python build_win/_run_win_build.py
+      - name: Upload Windows .EXE Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_NAME }}-Windows-EXE
+          path: |
+            out_exe/*.exe
+            out_exe/version.json
+            out_exe/SHA256SUMS.txt

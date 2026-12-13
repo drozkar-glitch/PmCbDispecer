@@ -1,0 +1,3 @@
+# STAVITEL_WIN_APP: PmCbDispecer
+PyQt6>=6.6.0
+Pillow>=10.2.0

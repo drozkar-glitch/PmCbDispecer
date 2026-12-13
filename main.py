@@ -1,0 +1,114 @@
+# STAVITEL_WIN_APP: PmCbDispecer
+"""Vstupni bod aplikace PM CB Dispecer (Windows 11 Autopilot + lokalni VPN server pro FoE CB)."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import socket
+import sys
+import urllib.request
+
+IS_WIN = sys.platform == "win32"
+
+
+def enable_per_monitor_dpi_awareness() -> None:
+    """Zajisti 1:1 fyzicke pixely (1920x1080) pro BitBlt i SetCursorPos na vsech monitorech."""
+    if not IS_WIN:
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("cz.mares.pmcbdispecer")
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def is_port_already_active(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.25)
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+
+
+def ensure_app_icon_path() -> str:
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    ico_path = os.path.join(base_dir, "assets", "app.ico")
+    if os.path.isfile(ico_path):
+        return ico_path
+    try:
+        from icon_gen import generate_icons
+
+        ico_gen, _ = generate_icons(base_dir)
+        return ico_gen
+    except Exception:
+        return ico_path
+
+
+def main() -> int:
+    enable_per_monitor_dpi_awareness()
+
+    from PyQt6.QtGui import QIcon
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+
+    from src.autopilot_engine import AutopilotEngine
+    from src.gui_window import DispecerMainWindow
+    from src.server_api import LocalDispatchServer
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("PM CB Dispečer")
+    app.setOrganizationName("Pavel Mareš")
+    app.setQuitOnLastWindowClosed(False)
+
+    ico_path = ensure_app_icon_path()
+    app_icon = QIcon(ico_path) if os.path.isfile(ico_path) else QIcon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
+
+    engine = AutopilotEngine()
+    port = int(engine.config.get("port") or 17580)
+
+    if is_port_already_active(port):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=0.6).read()
+            QMessageBox.information(
+                None,
+                "PM CB Dispečer již běží",
+                f"PM CB Dispečer už běží na pozadí (port {port}).\nNajdeš ho v liště u hodin (System Tray).",
+            )
+            return 0
+        except Exception:
+            port += 1
+
+    server = LocalDispatchServer(engine, host="0.0.0.0", port=port)
+    try:
+        bound_port = server.start()
+    except OSError:
+        server = LocalDispatchServer(engine, host="0.0.0.0", port=0)
+        bound_port = server.start()
+
+    engine.log(f"VPN web server bezi na portu {bound_port} ({', '.join(server.get_lan_urls())})")
+    engine.start()
+
+    win = DispecerMainWindow(engine, server, app_icon)
+    win.show()
+
+    exit_code = app.exec()
+    server.shutdown()
+    engine.shutdown()
+    return int(exit_code)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

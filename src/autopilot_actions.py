@@ -1,0 +1,415 @@
+# STAVITEL_WIN_APP: PmCbDispecer
+"""Klikaci, kamerove a stavitelske rutiny pro FoE Cechovni bitvy (100% BEZ klavesy Esc)."""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+
+FIGHT_X1, FIGHT_X2 = 941, 946
+FIGHT_Y1, FIGHT_Y2 = 823, 826
+ATTACK_BTN_X1, ATTACK_BTN_X2 = 955, 975
+ATTACK_BTN_Y1, ATTACK_BTN_Y2 = 825, 834
+SAFE_MAP_X, SAFE_MAP_Y = 435, 560
+
+TEST_RE = re.compile(r"^TEST:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
+MID_STOP_RE = re.compile(r"^(LM|RM)_(\d+)$")
+
+
+class AutopilotActionsMixin:
+    """Obsahuje akce kamery, zavirani oken klikem do mapy, utok i stavbu Polnich taboru."""
+
+    def _sync_monitor_for_hwnd(self, hwnd: int) -> tuple[int, int, int, int]:
+        mx, my, mw, mh = self.ctrl.get_monitor_rect(hwnd)
+        self.scanner.set_monitor_origin(mx, my)
+        return mx, my, mw, mh
+
+    def _resolve_target_xy(self, tx: int, ty: int, hwnd: int) -> tuple[int, int]:
+        mx, my, mw, mh = self._sync_monitor_for_hwnd(hwnd)
+        if mx <= tx < (mx + mw) and my <= ty < (my + mh):
+            return tx, ty
+        if 0 <= tx < mw and 0 <= ty < mh:
+            return mx + tx, my + ty
+        return max(mx + 12, min(mx + mw - 12, tx)), max(my + 12, min(my + mh - 12, ty))
+
+    def _click_local(self, lx: int, ly: int, hold_ms: int = 16) -> None:
+        gx, gy = self.scanner.to_global(lx, ly)
+        self.ctrl.click_at(gx, gy, hold_ms=hold_ms)
+
+    def _move_local(self, lx: int, ly: int) -> None:
+        gx, gy = self.scanner.to_global(lx, ly)
+        self.ctrl.move_mouse(gx, gy)
+
+    def dismiss_modal_popup_if_open(self, take_snapshot: bool = False) -> int:
+        if take_snapshot:
+            self.scanner.refresh_snapshot()
+        kind = self.scanner.find_modal_popup()
+        if kind <= 0:
+            return 0
+        self.ctrl.release_r()
+        self.reset_prep_state()
+        ox = self.scanner.modal_click_x + random.randint(-16, 16)
+        oy = self.scanner.modal_click_y + random.randint(-2, 2)
+        self._click_local(ox, oy, hold_ms=random.randint(14, 22))
+        time.sleep(0.26 if kind == 3 else 0.135)
+        return kind
+
+    def close_any_center_dialogs(self, max_attempts: int = 6) -> None:
+        """Zavira okna VYHRADNE tlacitky nebo klikem do volne mapy (435, 560) — NIKDY neposila Esc!"""
+        self.ctrl.release_r()
+        for _ in range(max(1, max_attempts)):
+            cmd = self._get_current_command()[1]
+            if not cmd or cmd == "WAIT:MIMO_CB":
+                return
+            self.scanner.refresh_snapshot()
+            if self.dismiss_modal_popup_if_open(False) > 0:
+                continue
+            if self.scanner.is_battle_result_ok_open():
+                self._click_local(random.randint(935, 985), random.randint(821, 827), hold_ms=16)
+                time.sleep(0.13)
+                continue
+            if not self.scanner.is_center_dialog_open():
+                return
+            self._click_local(SAFE_MAP_X + random.randint(-8, 8), SAFE_MAP_Y + random.randint(-12, 12), hold_ms=16)
+            time.sleep(0.135)
+
+    def close_after_fight(self) -> None:
+        self.ctrl.release_r()
+        self.reset_prep_state()
+        self.last_auto_action_at = time.monotonic()
+        if not self.was_in_fight:
+            self.close_any_center_dialogs(5)
+            return
+        self.was_in_fight = False
+        time.sleep(0.13)
+        self.close_any_center_dialogs(6)
+        time.sleep(0.13)
+        self.scanner.refresh_snapshot()
+        if self.scanner.is_center_dialog_open():
+            self.close_any_center_dialogs(4)
+        self.last_auto_action_at = time.monotonic()
+
+    def zoom_out_map(self) -> None:
+        self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+        time.sleep(0.018)
+        self.ctrl.wheel_down(8)
+        time.sleep(0.045)
+        self.map_zoomed_out = True
+        self.last_zoom_out_at = time.monotonic()
+
+    def ensure_zoomed_out(self, force: bool = False) -> None:
+        if force or not self.map_zoomed_out or (time.monotonic() - self.last_zoom_out_at) >= 60.0:
+            self.zoom_out_map()
+
+    def _drag_canvas(self, x1: int, y1: int, x2: int, y2: int, steps: int, hold_end_s: float) -> None:
+        gx1, gy1 = self.scanner.to_global(x1, y1)
+        gx2, gy2 = self.scanner.to_global(x2, y2)
+        self.ctrl.move_mouse(gx1, gy1)
+        time.sleep(0.015)
+        self.ctrl.mouse_down()
+        time.sleep(0.02)
+        for i in range(1, steps + 1):
+            t = i / float(steps)
+            self.ctrl.move_mouse(int(round(gx1 + (gx2 - gx1) * t)), int(round(gy1 + (gy2 - gy1) * t)))
+            time.sleep(0.009)
+        time.sleep(hold_end_s)
+        self.ctrl.mouse_up()
+        time.sleep(0.022)
+
+    def move_camera_to_stop(self, stop_code: str) -> None:
+        mid_shift, base_stop = 0, stop_code
+        m = MID_STOP_RE.match(stop_code)
+        if m:
+            base_stop = "LT" if m.group(1) == "LM" else "RT"
+            mid_shift = min(560, int(m.group(2)))
+        coords = {
+            "LT": (435, 220, 1420, 860),
+            "RT": (1460, 220, 435, 860),
+            "LB": (435, 860, 1420, 220),
+            "RB": (1460, 860, 435, 220),
+        }
+        if base_stop in coords:
+            x1, y1, x2, y2 = coords[base_stop]
+            self._drag_canvas(x1, y1, x2, y2, steps=5, hold_end_s=0.035)
+            self._drag_canvas(x1, y1, x2, y2, steps=6, hold_end_s=0.105)
+        if mid_shift > 0:
+            self._drag_canvas(SAFE_MAP_X, 835, SAFE_MAP_X, 835 - mid_shift, steps=6, hold_end_s=0.105)
+        time.sleep(0.025)
+        self.known_camera_stop = stop_code
+        self.known_camera_at = time.monotonic()
+
+    def _click_attack_button_once(self) -> None:
+        self._click_local(
+            random.randint(ATTACK_BTN_X1, ATTACK_BTN_X2),
+            random.randint(ATTACK_BTN_Y1, ATTACK_BTN_Y2),
+            hold_ms=random.randint(13, 21),
+        )
+
+    def _click_sector_and_wait_dialog(self, gx: int, gy: int, timeout_s: float = 0.60) -> bool:
+        self.ctrl.click_at(gx + random.randint(-2, 2), gy + random.randint(-2, 2), hold_ms=random.randint(14, 22))
+        deadline = time.monotonic() + timeout_s
+        time.sleep(0.065)
+        while time.monotonic() < deadline:
+            self.scanner.refresh_snapshot()
+            if self.dismiss_modal_popup_if_open(False) > 0:
+                return False
+            if self.scanner.is_center_dialog_open():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def prepare_camera_for_sector(self, hwnd: int, sig: str, stop_code: str, tx: int, ty: int) -> None:
+        self.ctrl.release_r()
+        self.last_auto_action_at = time.monotonic()
+        gx, gy = self._resolve_target_xy(tx, ty, hwnd)
+        self.scanner.refresh_snapshot()
+        if self.scanner.is_center_dialog_open():
+            self.close_any_center_dialogs(5)
+        now = time.monotonic()
+        same_stop = self.known_camera_stop == stop_code and self.map_zoomed_out and (now - self.known_camera_at) < 35.0
+        if not same_stop and (self.prepped_stop != stop_code or (now - self.prepped_at) >= 12.0):
+            self.ensure_zoomed_out()
+            self.move_camera_to_stop(stop_code)
+        self.ctrl.move_mouse(gx, gy)
+        self.prepped_stop, self.prepped_sig = stop_code, sig
+        self.prepped_at = time.monotonic()
+        self.known_camera_stop, self.known_camera_at = stop_code, self.prepped_at
+        self.last_auto_action_at = self.prepped_at
+
+    def open_sector_and_start_attack(self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int) -> bool:
+        self.ctrl.release_r()
+        self.last_auto_action_at = time.monotonic()
+        gx, gy = self._resolve_target_xy(tx, ty, hwnd)
+        self.scanner.refresh_snapshot()
+        first_pop = self.dismiss_modal_popup_if_open(False)
+        if first_pop == 2:
+            self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 45.0
+            self.close_any_center_dialogs(4)
+            return False
+        if first_pop == 3:
+            self.close_any_center_dialogs(5)
+
+        now = time.monotonic()
+        self.scanner.refresh_snapshot()
+        was_prepped = self.prepped_stop == stop_code and (now - self.prepped_at) < 14.0 and not self.scanner.is_center_dialog_open()
+        self.reset_prep_state()
+        if not was_prepped and self.scanner.is_center_dialog_open():
+            self.close_any_center_dialogs(5)
+
+        can_reuse = was_prepped or (self.known_camera_stop == stop_code and self.map_zoomed_out and (now - self.known_camera_at) < 45.0)
+        if not can_reuse:
+            self.ensure_zoomed_out()
+            self.move_camera_to_stop(stop_code)
+
+        opened = self._click_sector_and_wait_dialog(gx, gy, 0.46 if can_reuse else 0.64)
+        if not opened and can_reuse and self.auto_toggle:
+            self.invalidate_camera_state()
+            self.close_any_center_dialogs(4)
+            self.ensure_zoomed_out(True)
+            self.move_camera_to_stop(stop_code)
+            opened = self._click_sector_and_wait_dialog(gx, gy, 0.64)
+        if not opened:
+            self.invalidate_camera_state()
+            return False
+
+        self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
+        time.sleep(0.035)
+        self._click_attack_button_once()
+        attack_clicked_at, extra_clicks = time.monotonic(), 0
+        deadline, tick = time.monotonic() + 1.45, 0
+        while time.monotonic() < deadline and self.auto_toggle:
+            if self._get_current_command()[1].startswith(("FIGHT:", "NEXT:", "STOP:")):
+                self.last_auto_action_at = time.monotonic()
+                return True
+            tick += 1
+            if tick % 2 == 0:
+                self.scanner.refresh_snapshot()
+                pk = self.dismiss_modal_popup_if_open(False)
+                if pk == 2:
+                    self.log("Stopka na sektoru — odkliknuto Zrusit")
+                    self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 45.0
+                    self.close_any_center_dialogs(4)
+                    return False
+                if pk in (1, 3):
+                    self.close_any_center_dialogs(4)
+                    self.last_open_attempt_at = time.monotonic() - 1.45
+                    return False
+                if extra_clicks < 2 and (time.monotonic() - attack_clicked_at) >= 0.21 and self.scanner.is_province_parchment_open():
+                    self._click_attack_button_once()
+                    attack_clicked_at, extra_clicks = time.monotonic(), extra_clicks + 1
+            time.sleep(0.024)
+        self.close_any_center_dialogs(4)
+        self.last_auto_action_at = time.monotonic()
+        return False
+
+    def build_camp_in_sector(self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int, need_clicks: int = 1) -> bool:
+        self.ctrl.release_r()
+        self.reset_prep_state()
+        self.last_auto_action_at = time.monotonic()
+        gx, gy = self._resolve_target_xy(tx, ty, hwnd)
+        self.scanner.refresh_snapshot()
+        if self.scanner.is_center_dialog_open():
+            self.close_any_center_dialogs(4)
+        if not self.auto_toggle or not self._get_current_command()[1].startswith("BUILD:"):
+            return False
+
+        now = time.monotonic()
+        can_reuse = self.known_camera_stop == stop_code and self.map_zoomed_out and (now - self.known_camera_at) < 45.0
+        if not can_reuse:
+            self.ensure_zoomed_out()
+            self.move_camera_to_stop(stop_code)
+
+        opened = self._click_sector_and_wait_dialog(gx, gy, 0.48 if can_reuse else 0.66)
+        if not opened and can_reuse and self.auto_toggle:
+            self.invalidate_camera_state()
+            self.close_any_center_dialogs(4)
+            self.ensure_zoomed_out(True)
+            self.move_camera_to_stop(stop_code)
+            opened = self._click_sector_and_wait_dialog(gx, gy, 0.66)
+        if not opened:
+            self.invalidate_camera_state()
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 45.0
+            return False
+
+        self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
+        time.sleep(0.07)
+        self.scanner.refresh_snapshot()
+        bud_y = self.scanner.find_own_budova_btn_y()
+        if bud_y <= 0:
+            self.close_any_center_dialogs(4)
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
+            return False
+
+        self._click_local(random.randint(1042, 1078), bud_y + random.randint(-4, 4), hold_ms=18)
+        bld_opened, wait_deadline = False, time.monotonic() + 0.95
+        time.sleep(0.085)
+        while time.monotonic() < wait_deadline and self.auto_toggle:
+            if not self._get_current_command()[1].startswith("BUILD:"):
+                self.close_any_center_dialogs(4)
+                return False
+            self.scanner.refresh_snapshot()
+            if self.dismiss_modal_popup_if_open(False) > 0:
+                self.close_any_center_dialogs(4)
+                self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
+                return False
+            if self.scanner.is_provincni_budovy_open():
+                bld_opened = True
+                break
+            time.sleep(0.028)
+
+        if not bld_opened:
+            self.close_any_center_dialogs(4)
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
+            return False
+
+        built_now = 0
+        for _ in range(2 if need_clicks >= 2 else 1):
+            if not self.auto_toggle or not self._get_current_command()[1].startswith("BUILD:"):
+                break
+            time.sleep(0.075)
+            self.scanner.refresh_snapshot()
+            if self.scanner.count_occupied_camp_slots() >= 2 or self.scanner.find_polni_tabor_postavit() != 1:
+                break
+            self._click_local(
+                self.scanner.postavit_click_x + random.randint(-18, 18),
+                self.scanner.postavit_click_y + random.randint(-3, 3),
+                hold_ms=18,
+            )
+            built_now += 1
+            self.last_auto_action_at = time.monotonic()
+            time.sleep(0.28)
+            self.scanner.refresh_snapshot()
+            if self.dismiss_modal_popup_if_open(False) > 0:
+                break
+
+        self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
+        self.close_any_center_dialogs(4)
+        self.last_auto_action_at = time.monotonic()
+        return built_now > 0
+
+    def _try_click_manual_province_attack(self, hwnd: int) -> bool:
+        if not self.ctrl.is_foe_foreground(hwnd):
+            return False
+        self.scanner.refresh_snapshot()
+        if self.dismiss_modal_popup_if_open(False) > 0:
+            self.close_any_center_dialogs(4)
+            self.manual_dialog_latched = False
+            return False
+        if (time.monotonic() - self.last_auto_action_at) < 1.9:
+            if self.scanner.is_center_dialog_open():
+                self.close_any_center_dialogs(5)
+            self.manual_dialog_latched = False
+            return False
+        if self.scanner.is_provincni_budovy_open() or not self.scanner.is_province_parchment_open():
+            if self.scanner.is_battle_result_ok_open():
+                self.close_any_center_dialogs(4)
+            self.manual_dialog_latched = False
+            return False
+        if not self.scanner.is_middle_attack_btn_enabled():
+            return False
+        if self.manual_dialog_latched or (time.monotonic() - self.last_manual_click_at) < 1.4:
+            return False
+
+        self.ctrl.release_r()
+        t_wait = time.monotonic() + 0.5
+        while self.ctrl.is_lbutton_pressed() and time.monotonic() < t_wait:
+            time.sleep(0.02)
+        time.sleep(0.15)
+        self.scanner.refresh_snapshot()
+        if not self.auto_toggle or not self.scanner.is_province_parchment_open() or not self.scanner.is_middle_attack_btn_enabled():
+            return False
+
+        self.manual_dialog_latched, self.last_manual_click_at = True, time.monotonic()
+        self.invalidate_camera_state()
+        self._click_attack_button_once()
+        deadline, tick = time.monotonic() + 1.45, 0
+        while time.monotonic() < deadline and self.auto_toggle:
+            if self._get_current_command()[1].startswith(("FIGHT:", "NEXT:", "STOP:")):
+                self.manual_dialog_latched = False
+                return True
+            tick += 1
+            if tick % 2 == 0 and self.dismiss_modal_popup_if_open(True) > 0:
+                self.close_any_center_dialogs(4)
+                return False
+            time.sleep(0.026)
+        self.close_any_center_dialogs(4)
+        return False
+
+    def _execute_calib_or_test(self, hwnd: int, cmd: str) -> None:
+        if cmd == self.last_helper_cmd:
+            return
+        self.last_helper_cmd = cmd
+        self.ctrl.release_r()
+        self.invalidate_camera_state()
+        if hwnd:
+            self._sync_monitor_for_hwnd(hwnd)
+            self.ctrl.bring_to_foreground(hwnd)
+        calib_stops = {"CALIB:1:LT": "LT", "CALIB:3:RT": "RT", "CALIB:4:RB": "RB", "CALIB:3:RB": "RB", "CALIB:6:LB": "LB"}
+        if cmd in calib_stops:
+            self.close_any_center_dialogs(5)
+            if cmd == "CALIB:1:LT":
+                self.zoom_out_map()
+            self.move_camera_to_stop(calib_stops[cmd])
+            self.ctrl.beep(780, 70)
+            self.log(f"Kalibrace {cmd} — najed na sektor a stiskni Mezernik")
+            return
+        if cmd in ("CALIB:2:ESC", "CALIB:5:ESC", "CALIB:DONE"):
+            self.scanner.refresh_snapshot()
+            if self.scanner.is_center_dialog_open():
+                self.close_any_center_dialogs(4)
+            if cmd == "CALIB:DONE":
+                self.ctrl.beep(880, 80)
+                self.ctrl.beep(1120, 110)
+                self.log("6bodova kalibrace ulozena — muzes zapnout F9")
+            return
+        tm = TEST_RE.match(cmd)
+        if tm:
+            stop_code, tx, ty = tm.group(2), int(tm.group(3)), int(tm.group(4))
+            gx, gy = self._resolve_target_xy(tx, ty, hwnd)
+            self.close_any_center_dialogs(5)
+            self.zoom_out_map()
+            self.move_camera_to_stop(stop_code)
+            self.ctrl.move_mouse(gx, gy)
+            self.ctrl.beep(700, 60)
+            self.log(f"Test pozice ({stop_code}) -> {tx}, {ty}")
