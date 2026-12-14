@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Moderni Windows 11 Fluent PyQt6 okno, prepinac svetu A-H, WoL stav a System Tray pro PM CB Dispecer."""
+"""Moderni Windows 11 Fluent PyQt6 okno, prepinac svetu A-H, udrzba Chrome a System Tray pro PM CB Dispecer."""
 
 from __future__ import annotations
 
@@ -20,6 +20,20 @@ from PyQt6.QtWidgets import (
 from src.worlds_meta import FOE_WORLDS, get_world_spec
 
 IS_WIN = sys.platform == "win32"
+WATCHDOG_INTERVALS: tuple[tuple[int, str], ...] = (
+    (0, "Vyp"),
+    (45, "45m"),
+    (60, "60m"),
+    (90, "90m"),
+    (120, "120m"),
+)
+
+
+def _fmt_wd_countdown(sec: int) -> str:
+    if sec <= 0:
+        return "čeká na klid"
+    mins, rem_s = divmod(int(sec), 60)
+    return f"{mins}m {rem_s:02d}s" if mins >= 1 else f"{rem_s}s"
 
 
 def detect_windows_dark_mode() -> bool:
@@ -78,18 +92,20 @@ def build_stylesheet(dark: bool) -> str:
     QLabel.badge {{ background-color: {inp}; border: 1px solid {brd}; border-radius: 10px; padding: 4px 10px; font-weight: 700; font-size: 12px; }}
     QPushButton {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 9px; padding: 7px 11px; font-weight: 600; }}
     QPushButton:hover {{ background-color: {hov}; border-color: {acc}; }}
+    QPushButton:disabled {{ color: {sub}; }}
     QPushButton#btnPrimary {{ background-color: #059669; color: #ffffff; border-color: #059669; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
     QPushButton#btnPrimary[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
     QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
     QPushButton#btnEnterCb {{ background-color: #0284c7; color: #ffffff; border-color: #0284c7; font-weight: 700; }}
-    QPushButton[activeMode="true"] {{ border: 2px solid {acc}; }}
+    QPushButton.wdChip {{ padding: 6px 8px; font-size: 12px; font-weight: 700; }}
+    QPushButton[activeMode="true"] {{ border: 2px solid {acc}; color: {acc}; }}
     QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 8px; padding: 5px 8px; }}
     QCheckBox {{ color: {txt}; spacing: 8px; font-weight: 600; }}
     """
 
 
 class DispecerMainWindow(QMainWindow):
-    """Hlavni okno PM CB Dispecera s podporou svetu A-H, Light/Dark motivu, WoL stavu a System Tray."""
+    """Hlavni okno PM CB Dispecera s podporou svetu A-H, Light/Dark motivu, udrzby Chrome a System Tray."""
 
     def __init__(self, engine: Any, server: Any, app_icon: QIcon) -> None:
         super().__init__()
@@ -99,12 +115,11 @@ class DispecerMainWindow(QMainWindow):
         self._force_quit = False
         self._last_log_sig = ""
         self._updating_combo = False
-        self._current_mac = ""
 
         self.setWindowTitle("PM CB Dispečer — FoE Autopilot & VPN Server")
         self.setWindowIcon(app_icon)
-        self.setMinimumSize(640, 790)
-        self.resize(680, 825)
+        self.setMinimumSize(640, 805)
+        self.resize(685, 840)
 
         self._build_ui()
         self._setup_tray()
@@ -252,7 +267,7 @@ class DispecerMainWindow(QMainWindow):
         main.addWidget(act_card)
 
         cfg_card, cfg_lay = self._make_card()
-        lbl_vpn_t = QLabel("📱 Mobilní dispečink (Wi-Fi / MikroTik VPN), Wake-on-LAN & Napájení")
+        lbl_vpn_t = QLabel("📱 Mobilní dispečink (Wi-Fi / MikroTik VPN), Obrazovka & Údržba Chrome")
         lbl_vpn_t.setProperty("class", "secTitle")
         cfg_lay.addWidget(lbl_vpn_t)
 
@@ -265,26 +280,35 @@ class DispecerMainWindow(QMainWindow):
         btn_copy.clicked.connect(self._copy_vpn_url)
         btn_open_web = QPushButton("🌍 Web")
         btn_open_web.clicked.connect(lambda: webbrowser.open(f"http://127.0.0.1:{self.server.port}"))
+        btn_disp_off = QPushButton("🌙 Zhasnout displej")
+        btn_disp_off.clicked.connect(lambda: self.engine.turn_off_pc_displays())
         vpn_row.addWidget(self.ed_vpn, 1)
         vpn_row.addWidget(btn_copy)
         vpn_row.addWidget(btn_open_web)
+        vpn_row.addWidget(btn_disp_off)
         cfg_lay.addLayout(vpn_row)
 
-        wol_row = QHBoxLayout()
-        self.lbl_wol = QLabel("⚡ Wake-on-LAN: zjišťuji MAC adresu Wi-Fi karty...")
-        self.lbl_wol.setProperty("class", "sub")
-        self.lbl_wol.setWordWrap(True)
-        wol_row.addWidget(self.lbl_wol, 1)
-        btn_copy_mac = QPushButton("📋 MAC")
-        btn_copy_mac.clicked.connect(self._copy_mac)
-        btn_disp_off = QPushButton("🌙 Zhasnout displej")
-        btn_disp_off.clicked.connect(lambda: self.engine.turn_off_pc_displays())
-        btn_sleep = QPushButton("💤 Uspat PC")
-        btn_sleep.clicked.connect(self._confirm_sleep_pc)
-        wol_row.addWidget(btn_copy_mac)
-        wol_row.addWidget(btn_disp_off)
-        wol_row.addWidget(btn_sleep)
-        cfg_lay.addLayout(wol_row)
+        wd_row = QHBoxLayout()
+        wd_row.setSpacing(6)
+        wd_row.addWidget(QLabel("♻️ Auto-restart:"))
+        self.wd_btns: dict[int, QPushButton] = {}
+        for mins, lbl in WATCHDOG_INTERVALS:
+            wb = QPushButton(lbl)
+            wb.setProperty("class", "wdChip")
+            wb.setFixedWidth(50)
+            wb.clicked.connect(lambda _chk=False, m=mins: self._set_watchdog_interval(m))
+            wd_row.addWidget(wb)
+            self.wd_btns[mins] = wb
+
+        self.btn_restart_foe = QPushButton("🔄 Restart FoE hned")
+        self.btn_restart_foe.clicked.connect(self._confirm_restart_browser)
+        wd_row.addWidget(self.btn_restart_foe, 1)
+        cfg_lay.addLayout(wd_row)
+
+        self.lbl_wd_status = QLabel("♻️ Auto-restart Chrome: každých 60 min (při zapnutém F9 a 60 s klidu u PC)")
+        self.lbl_wd_status.setProperty("class", "sub")
+        self.lbl_wd_status.setWordWrap(True)
+        cfg_lay.addWidget(self.lbl_wd_status)
 
         self.chk_wake = QCheckBox("Automaticky vytáhnout okno Chrome z pozadí před bojem / odemčením terče")
         self.chk_wake.setChecked(bool(self.engine.config.get("auto_wake_browser", True)))
@@ -347,6 +371,9 @@ class DispecerMainWindow(QMainWindow):
             lambda: threading.Thread(target=self.engine.enter_cb_from_city, daemon=True).start()
         )
         menu.addAction(act_enter)
+        act_restart = QAction("🔄 Restartovat FoE v Chrome (→ CB)", self)
+        act_restart.triggered.connect(self._trigger_tray_browser_restart)
+        menu.addAction(act_restart)
         act_stop = QAction("🛑 Nouzový STOP", self)
         act_stop.triggered.connect(lambda: self.engine.emergency_stop("Tray menu"))
         menu.addAction(act_stop)
@@ -371,24 +398,37 @@ class DispecerMainWindow(QMainWindow):
         if ltr:
             self.engine.select_world(ltr, focus_window=True)
 
-    def _confirm_sleep_pc(self) -> None:
+    def _set_watchdog_interval(self, minutes: int) -> None:
+        wd = getattr(self.engine, "watchdog", None)
+        if wd is not None:
+            wd.set_interval_minutes(minutes)
+        else:
+            self.engine.config["watchdog_interval_min"] = int(minutes)
+            self.engine.save_config()
+        self.refresh_ui()
+
+    def _confirm_restart_browser(self) -> None:
+        wd = getattr(self.engine, "watchdog", None)
+        if wd is None:
+            return
+        if wd.get_status_dict().get("restarting"):
+            return
+        act_spec = get_world_spec(self.engine.active_world)
         ans = QMessageBox.question(
             self,
-            "Uspat notebook (S3 Spánek)",
-            "Opravdu uspat notebook do režimu spánku?\nPro probuzení z mobilu měj připojenou nabíječku.",
+            "Restartovat okno FoE v Chrome",
+            f"Čistě zavřít a znovu otevřít {act_spec['title']} ({act_spec['czCode']}) v Chrome\n"
+            "s automatickým návratem z města do mapy Cechovních bitev?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:
-            self.engine.schedule_pc_sleep()
+            wd.trigger_restart_async(world=self.engine.active_world, reason="Ruční restart z PC")
+            self.refresh_ui()
 
-    def _copy_mac(self) -> None:
-        if not self._current_mac:
-            self.engine.refresh_wol_info_async()
-            return
-        cb: QClipboard | None = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(self._current_mac)
-        self.engine.log(f"MAC adresa pro Wake-on-LAN zkopirovana: {self._current_mac}")
+    def _trigger_tray_browser_restart(self) -> None:
+        wd = getattr(self.engine, "watchdog", None)
+        if wd is not None and not wd.get_status_dict().get("restarting"):
+            wd.trigger_restart_async(world=self.engine.active_world, reason="Ruční restart z lišty (Tray)")
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -441,6 +481,7 @@ class DispecerMainWindow(QMainWindow):
     def refresh_ui(self) -> None:
         s = self.engine.get_status_snapshot()
         t = s.get("telemetry") or {}
+        wd = s.get("watchdog") or {}
         on = bool(s.get("autoToggle"))
         cfg = s.get("config") or {}
         act_w = str(s.get("activeWorld") or "H")
@@ -491,12 +532,41 @@ class DispecerMainWindow(QMainWindow):
             f"{act_spec['title']}: {fg_txt} • CB bod ({cb_xy}) • Monitor ({mon.get('x', 0)},{mon.get('y', 0)}) • {s.get('cmd')}"
         )
 
-        wol = s.get("wol") or {}
-        self._current_mac = str(wol.get("mac") or "")
-        ok_wol = "✅ WoL připraveno" if wol.get("wakeArmed") else "⚠️ Zkontroluj Řízení spotřeby Wi-Fi"
-        mac_txt = self._current_mac or "neznámá MAC"
-        self.lbl_wol.setText(f"⚡ MAC: {mac_txt} • {ok_wol}")
-        self.lbl_wol.setToolTip(str(wol.get("note") or ""))
+        iv_min = int(wd.get("intervalMin", cfg.get("watchdog_interval_min", 60)) or 0)
+        restarting = bool(wd.get("restarting"))
+        for mins, wb in self.wd_btns.items():
+            is_sel = mins == iv_min
+            if (wb.property("activeMode") == "true") != is_sel:
+                wb.setProperty("activeMode", "true" if is_sel else "false")
+                wb.style().unpolish(wb)
+                wb.style().polish(wb)
+
+        self.btn_restart_foe.setEnabled(not restarting)
+        self.btn_restart_foe.setText(
+            "⏳ Restartuji Chrome..." if restarting else f"🔄 Restart FoE ({act_spec['czCode']} → CB)"
+        )
+
+        wd_note = str(wd.get("note") or "").strip()
+        rst_cnt = int(wd.get("restartCount") or 0)
+        last_rst = str(wd.get("lastRestartTxt") or "").strip()
+        last_part = f" • poslední: {last_rst}" if last_rst else ""
+        if restarting:
+            self.lbl_wd_status.setText(wd_note or "🔄 Probíhá restart okna Chrome a návrat do mapy CB...")
+        elif iv_min <= 0:
+            self.lbl_wd_status.setText(
+                wd_note or f"⏸ Auto-restart Chrome vypnut (lze spustit ručně) • restartů: {rst_cnt}{last_part}"
+            )
+        elif not on:
+            self.lbl_wd_status.setText(
+                wd_note or f"♻️ Interval {iv_min} min (odpočet běží při zapnutém F9) • restartů: {rst_cnt}{last_part}"
+            )
+        else:
+            rem_txt = _fmt_wd_countdown(int(wd.get("remainingSec") or 0))
+            idle_s = int(wd.get("idleSec") or 0)
+            extra = f" • {wd_note}" if wd_note else f" • klid myši/klávesnice: {idle_s}s"
+            self.lbl_wd_status.setText(
+                f"♻️ Další restart Chrome za: {rem_txt} (interval {iv_min}m, restartů: {rst_cnt}){extra}"
+            )
 
         if (self.btn_f9.property("armed") == "true") != on:
             self.btn_f9.setProperty("armed", "true" if on else "false")

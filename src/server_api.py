@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Lokalni HTTP dispecer a Chrome PWA server pro most 127.0.0.1, spravu svetu A-H, WoL a mobilni APK."""
+"""Lokalni HTTP dispecer a Chrome PWA server pro most 127.0.0.1, spravu svetu A-H, udrzbu Chrome a mobilni APK."""
 
 from __future__ import annotations
 
@@ -276,6 +276,7 @@ class LocalDispatchServer:
                 if parsed.path == "/api/action":
                     act = str(data.get("action") or "")
                     w_arg = str(data.get("world") or "").strip() or None
+                    wd = getattr(engine_ref, "watchdog", None)
 
                     if act == "select_world":
                         chosen = engine_ref.select_world(w_arg, focus_window=bool(data.get("focusWindow", True)))
@@ -331,12 +332,28 @@ class LocalDispatchServer:
                         self._reply_json({"ok": ok})
                         return
                     if act == "display_on":
-                        ok = engine_ref.ctrl.wake_displays()
+                        ok = wd.mark_display_awake_manual() if wd is not None else engine_ref.ctrl.wake_displays()
                         self._reply_json({"ok": ok})
                         return
-                    if act == "sleep_pc":
-                        engine_ref.schedule_pc_sleep(delay_s=0.65)
-                        self._reply_json({"ok": True, "sleeping": True})
+                    if act == "set_watchdog_interval":
+                        try:
+                            mins = int(data.get("intervalMin", 60))
+                        except Exception:
+                            mins = 60
+                        if wd is not None:
+                            clean_m = wd.set_interval_minutes(mins)
+                            self._reply_json({"ok": True, "intervalMin": clean_m, "watchdog": wd.get_status_dict()})
+                        else:
+                            engine_ref.config["watchdog_interval_min"] = max(0, mins)
+                            engine_ref.save_config()
+                            self._reply_json({"ok": True, "intervalMin": max(0, mins)})
+                        return
+                    if act == "restart_browser_now":
+                        if wd is not None:
+                            started = wd.trigger_restart_async(world=w_arg, reason="Rucni restart z mobilu")
+                            self._reply_json({"ok": True, "started": started, "watchdog": wd.get_status_dict()})
+                        else:
+                            self._reply_json({"ok": False, "error": "Watchdog unavailable"}, code=503)
                         return
                     if act == "refresh_wol":
                         ips = get_lan_ipv4_list()
@@ -354,6 +371,11 @@ class LocalDispatchServer:
                         ):
                             if key in data:
                                 engine_ref.config[key] = data[key]
+                        if "watchdog_interval_min" in data and wd is not None:
+                            try:
+                                wd.set_interval_minutes(int(data["watchdog_interval_min"]))
+                            except Exception:
+                                pass
                         engine_ref.save_config()
                         self._reply_json({"ok": True, "config": engine_ref.config})
                         return

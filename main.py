@@ -63,6 +63,7 @@ def main() -> int:
     from PyQt6.QtWidgets import QApplication, QMessageBox
 
     from src.autopilot_engine import AutopilotEngine
+    from src.browser_watchdog import BrowserWatchdog
     from src.gui_window import DispecerMainWindow
     from src.server_api import LocalDispatchServer
 
@@ -77,6 +78,7 @@ def main() -> int:
         app.setWindowIcon(app_icon)
 
     engine = AutopilotEngine()
+    watchdog = BrowserWatchdog(engine)
     port = int(engine.config.get("port") or 17580)
 
     if is_port_already_active(port):
@@ -100,11 +102,13 @@ def main() -> int:
 
     engine.log(f"VPN web server bezi na portu {bound_port} ({', '.join(server.get_lan_urls())})")
     engine.start()
+    watchdog.start()
 
     win = DispecerMainWindow(engine, server, app_icon)
     win.show()
 
     exit_code = app.exec()
+    watchdog.shutdown()
     server.shutdown()
     engine.shutdown()
     return int(exit_code)

@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v3';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v4';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -86,10 +86,13 @@ body {
 .tbtn.active { border-color: var(--acc); color: var(--acc); }
 .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin-bottom: 8px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.grid5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 8px 0; }
 .wbtn { border: 1px solid var(--brd); background: var(--inp); color: var(--text); border-radius: 11px; padding: 8px 6px; font-size: 13px; font-weight: 700; cursor: pointer; text-align: center; }
 .wbtn.sel { border: 2px solid var(--acc); }
 .wbtn small { display: block; font-size: 11px; color: var(--sub); font-weight: 600; margin-top: 2px; }
 .wbtn.live small { color: var(--ok); }
+.ivbtn { border: 1px solid var(--brd); background: var(--inp); color: var(--text); border-radius: 10px; padding: 8px 4px; font-size: 12px; font-weight: 700; cursor: pointer; text-align: center; }
+.ivbtn.sel { border: 1.5px solid var(--ok); color: var(--ok); }
 .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .badge { font-size: 12px; font-weight: 700; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--brd); background: var(--inp); }
 .badge.ok { border-color: var(--ok); color: var(--ok); }
@@ -97,6 +100,7 @@ body {
 .badge.err { border-color: var(--err); color: var(--err); }
 .status-box { font-size: 14px; font-weight: 700; line-height: 1.35; margin: 4px 0; }
 .sub { font-size: 12px; color: var(--sub); }
+.sep { border: none; border-top: 1px solid var(--brd); margin: 10px 0; }
 .btn { width: 100%; border: 1px solid var(--brd); border-radius: 12px; padding: 11px 10px; font-size: 13px; font-weight: 700; cursor: pointer; background: var(--inp); color: var(--text); }
 .btn-main { background: var(--ok); color: #fff; border-color: var(--ok); font-size: 14px; }
 .btn-main.armed { background: var(--warn); border-color: var(--warn); }
@@ -185,13 +189,27 @@ body {
 </div>
 
 <div class="card">
-  <div class="grid2" style="margin-bottom:8px;">
-    <button class="btn" id="btn-disp-off">🌙 Zhasnout displej PC</button>
-    <button class="btn" id="btn-sleep-pc">💤 Uspat PC (S3)</button>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
+    <b style="font-size:13px;">💻 Obrazovka a údržba Chrome</b>
+    <span class="badge" id="b-wd">♻️ 60m</span>
   </div>
+  <div class="grid2">
+    <button class="btn" id="btn-disp-off">🌙 Zhasnout displej</button>
+    <button class="btn" id="btn-disp-on">☀️ Rozsvítit displej</button>
+  </div>
+  <hr class="sep">
+  <div style="font-weight:700;font-size:12.5px;">♻️ Automatický restart Chrome při nečinnosti (F9)</div>
+  <div class="grid5" id="wd-intervals">
+    <button class="ivbtn" data-iv="0">Vyp</button>
+    <button class="ivbtn" data-iv="45">45m</button>
+    <button class="ivbtn" data-iv="60">60m</button>
+    <button class="ivbtn" data-iv="90">90m</button>
+    <button class="ivbtn" data-iv="120">120m</button>
+  </div>
+  <button class="btn" id="btn-restart-foe" style="margin-bottom:8px;">🔄 Restartovat FoE hned (→ CB)</button>
+  <div class="sub" id="wd-note" style="margin-bottom:8px;"></div>
   <button class="btn" id="btn-prev">📺 Živý náhled obrazovky PC</button>
   <img id="preview-img" alt="Náhled FoE">
-  <div class="sub" id="wol-note" style="margin-top:7px;"></div>
 </div>
 
 <div class="foot">© 2026 Created by Pavel Mareš</div>
@@ -204,6 +222,12 @@ let syncedFirst = false, showExtraW = false, showPreview = false, lastState = nu
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+function fmtCountdown(sec) {
+  if (!sec || sec <= 0) return 'čeká na klid';
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m >= 1 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
 }
 
 function applyTheme(mode) {
@@ -266,8 +290,15 @@ document.getElementById('btn-save-lim').onclick = () => {
   });
 };
 document.getElementById('btn-disp-off').onclick = () => postAction({action: 'display_off'});
-document.getElementById('btn-sleep-pc').onclick = () => {
-  if (confirm('Uspat notebook do režimu spánku (S3)?')) postAction({action: 'sleep_pc'});
+document.getElementById('btn-disp-on').onclick = () => postAction({action: 'display_on'});
+document.querySelectorAll('[data-iv]').forEach(b => {
+  b.onclick = () => postAction({action: 'set_watchdog_interval', intervalMin: Number(b.dataset.iv) || 0});
+});
+document.getElementById('btn-restart-foe').onclick = () => {
+  if (lastState?.watchdog?.restarting) return;
+  if (confirm(`Čistě zavřít a znovu otevřít Svět ${selectedWorld} v Chrome s návratem do mapy CB?`)) {
+    postAction({action: 'restart_browser_now', world: selectedWorld});
+  }
 };
 document.getElementById('btn-prev').onclick = () => {
   showPreview = !showPreview;
@@ -299,6 +330,7 @@ async function refreshStatus() {
     lastState = s;
     if (!syncedFirst && s.activeWorld) { selectedWorld = s.activeWorld; syncedFirst = true; }
     const t = s.telemetry || {};
+    const wd = s.watchdog || {};
     const on = Boolean(s.autoToggle);
 
     document.getElementById('dot').className = 'dot ' + (on ? 'ok' : (s.foeWindowFound ? 'warn' : 'err'));
@@ -343,15 +375,40 @@ async function refreshStatus() {
       if (t.stopMargin !== undefined) document.getElementById('in-mar').value = t.stopMargin;
     }
 
-    const wol = s.wol || {};
-    document.getElementById('wol-note').textContent = wol.mac ? `⚡ WoL MAC: ${wol.mac} • ${wol.note || ''}` : '';
+    const iv = Number(wd.intervalMin ?? 60);
+    document.querySelectorAll('[data-iv]').forEach(b => b.classList.toggle('sel', Number(b.dataset.iv) === iv));
+    const bWd = document.getElementById('b-wd');
+    if (wd.restarting) {
+      bWd.textContent = '🔄 Restartuji FoE';
+      bWd.className = 'badge warn';
+    } else if (iv <= 0) {
+      bWd.textContent = '⏸ Restart: VYP';
+      bWd.className = 'badge';
+    } else if (!on) {
+      bWd.textContent = `⏸ ${iv}m (čeká F9)`;
+      bWd.className = 'badge warn';
+    } else {
+      bWd.textContent = `♻️ ${fmtCountdown(wd.remainingSec)}`;
+      bWd.className = 'badge ok';
+    }
+
+    document.getElementById('btn-restart-foe').textContent = wd.restarting
+      ? '⏳ Probíhá restart Chrome a návrat do CB...'
+      : `🔄 Restartovat FoE hned (Svět ${selectedWorld} → CB)`;
+
+    const lastPart = wd.lastRestartTxt ? ` • poslední: ${wd.lastRestartTxt}` : '';
+    document.getElementById('wd-note').textContent = wd.note || (
+      iv <= 0
+        ? 'Automatický restart prohlížeče je vypnutý.'
+        : `Interval ${iv} min (jen při F9 a 60 s klidu myši/klávesnice) • restartů: ${wd.restartCount || 0}${lastPart}`
+    );
 
     const list = Array.isArray(t.targets) ? t.targets : [];
     document.getElementById('targets-box').innerHTML = list.length
       ? list.map(x => `<div class="trow"><span><b>${x.isFocus ? '🎯' : '⚔️'} ${x.short}</b> (${x.penalty}%)</span><b>${x.label}</b></div>`).join('')
       : '<div class="sub">Žádný sledovaný terč v limitu.</div>';
   } catch (_) {
-    document.getElementById('st-main').textContent = 'Nelze se spojit s PC serverem (notebook možná spí).';
+    document.getElementById('st-main').textContent = 'Nelze se spojit s PC serverem (zkontroluj Wi-Fi / VPN).';
   }
 }
 
