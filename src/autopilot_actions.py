@@ -12,7 +12,7 @@ FIGHT_Y1, FIGHT_Y2 = 823, 826
 ATTACK_BTN_X1, ATTACK_BTN_X2 = 955, 975
 ATTACK_BTN_Y1, ATTACK_BTN_Y2 = 825, 834
 SAFE_MAP_X, SAFE_MAP_Y = 435, 560
-DEFAULT_CB_ENTRY_X, DEFAULT_CB_ENTRY_Y = 1155, 505
+DEFAULT_CB_ENTRY_X, DEFAULT_CB_ENTRY_Y = 1353, 342
 
 TEST_RE = re.compile(r"^TEST:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 MID_STOP_RE = re.compile(r"^(LM|RM)_(\d+)$")
@@ -42,10 +42,10 @@ class AutopilotActionsMixin:
         gx, gy = self.scanner.to_global(lx, ly)
         self.ctrl.move_mouse(gx, gy)
 
-    def _is_already_in_cb(self, cmd: str) -> bool:
-        with self._lock:
-            fresh = (time.time() - self.telemetry_at) < 3.5
-            active_map = str(self.telemetry.get("activeMap") or "") if fresh else ""
+    def _is_already_in_cb(self, cmd: str, world: str | None = None) -> bool:
+        tel, tel_at = self._get_world_tel_pair(world)
+        fresh = (time.time() - tel_at) < 3.5
+        active_map = str(tel.get("activeMap") or "") if fresh else ""
         return active_map == "gg" or bool(cmd and cmd not in ("WAIT:MIMO_CB", "IDLE"))
 
     def _align_city_to_rt_for_cb(self, hwnd: int) -> None:
@@ -66,50 +66,54 @@ class AutopilotActionsMixin:
             self._drag_canvas(1460, 240, 435, 850, steps=6, hold_end_s=0.105)
         time.sleep(0.18)
 
-    def enter_cb_from_city(self) -> str:
-        """Probudi/spusti FoE a pokud je hra ve meste (WAIT:MIMO_CB), srovna RT a klikne na budovu CB."""
+    def enter_cb_from_city(self, world: str | None = None) -> str:
+        """Probudi/spusti zvoleny svet FoE a pokud je hra ve meste (WAIT:MIMO_CB), srovna RT a klikne na budovu CB."""
         if getattr(self, "_cb_nav_busy", False):
             return "busy"
         self._cb_nav_busy = True
         try:
-            hwnd, _, _ = self.ctrl.find_foe_window()
+            target_world = self.resolve_world(world)
+            if world:
+                self.select_world(target_world, focus_window=False)
+            self.ctrl.wake_displays()
+
+            hwnd, _, _ = self.ctrl.find_foe_window(target_world)
             if not hwnd:
-                url = str(self.config.get("default_foe_url") or "https://cz8.forgeofempires.com/game/index")
-                self.ctrl.launch_browser_foe(url)
-                self.log("Spoustim Chrome s FoE — cekam na nacteni okna...")
-                deadline_launch = time.monotonic() + 16.0
+                url = self.get_world_foe_url(target_world)
+                self.ctrl.launch_browser_foe(url, new_window=True)
+                self.log(f"Spoustim Svet {target_world} v novem okne Chrome — cekam na nacteni...")
+                deadline_launch = time.monotonic() + 18.0
                 while time.monotonic() < deadline_launch and self._running:
                     time.sleep(0.5)
-                    hwnd, _, _ = self.ctrl.find_foe_window()
+                    hwnd, _, _ = self.ctrl.find_foe_window(target_world)
                     if hwnd:
-                        time.sleep(3.0)
+                        time.sleep(3.5)
                         break
                 if not hwnd:
-                    self.log("Okno FoE se zatim nenacetlo — zkus Vstoupit do CB za chvili znovu")
+                    self.log(f"Okno pro Svet {target_world} se zatim nenacetlo — zkus Vstoupit do CB za chvili znovu")
                     return "launched_waiting"
 
             self._sync_monitor_for_hwnd(hwnd)
             self.ctrl.bring_to_foreground(hwnd)
             time.sleep(0.28)
-            if self._is_already_in_cb(self._get_current_command()[1]):
-                self.log("Mapa Cechovnich bitev uz je otevrena")
+            if self._is_already_in_cb(self._get_current_command()[1], target_world):
+                self.log(f"Mapa Cechovnich bitev (Svet {target_world}) uz je otevrena")
                 return "already_in_cb"
 
-            cb_x = int(self.config.get("cb_entry_x") or DEFAULT_CB_ENTRY_X)
-            cb_y = int(self.config.get("cb_entry_y") or DEFAULT_CB_ENTRY_Y)
-            self.log(f"Srovnavam mesto na RT a oteviram Cechovni bitvy ({cb_x}, {cb_y})...")
+            cb_x, cb_y = self.get_world_cb_entry(target_world)
+            self.log(f"Srovnavam mesto (Svet {target_world}) na RT a oteviram Cechovni bitvy ({cb_x}, {cb_y})...")
             self._align_city_to_rt_for_cb(hwnd)
             self._click_local(cb_x, cb_y, hold_ms=24)
 
             wait_until = time.monotonic() + 4.8
             while time.monotonic() < wait_until and self._running:
                 time.sleep(0.22)
-                if self._is_already_in_cb(self._get_current_command()[1]):
+                if self._is_already_in_cb(self._get_current_command()[1], target_world):
                     self.invalidate_camera_state()
                     self.ctrl.beep(880, 90)
-                    self.log("Vstup do Cechovnich bitev uspesny — mapa CB aktivni")
+                    self.log(f"Vstup do Cechovnich bitev (Svet {target_world}) uspesny — mapa CB aktivni")
                     return "entered_cb"
-            self.log(f"Kliknuto na budovu CB ({cb_x}, {cb_y}) — pokud se neotevrela, zkalibruj pozici pres F7")
+            self.log(f"Kliknuto na budovu CB ({cb_x}, {cb_y}) na Svete {target_world} — pripadne zkalibruj pres F7")
             return "clicked_cb"
         finally:
             self._cb_nav_busy = False

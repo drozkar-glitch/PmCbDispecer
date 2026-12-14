@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""HTML, PWA Service Worker a 3D SVG sablona pro mobilni webovy dispecink pres domaci VPN."""
+"""HTML, PWA Service Worker a 3D SVG sablona pro mobilni webovy dispecink vice svetu FoE pres Wi-Fi a VPN."""
 
 FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <defs>
@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v2';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v3';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -54,7 +54,6 @@ MOBILE_WEB_HTML = r"""<!DOCTYPE html>
 <meta name="theme-color" content="#0b1120" id="meta-theme-color">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="CB Dispečer">
 <title>PM CB Dispečer</title>
 <link rel="manifest" href="/manifest.webmanifest">
@@ -75,53 +74,67 @@ body {
   margin: 0; padding: 12px; font-family: "Segoe UI", system-ui, sans-serif;
   background: var(--bg); color: var(--text); max-width: 620px; margin-inline: auto;
 }
-.head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  background: var(--card); border: 1px solid var(--brd); border-radius: 14px;
-  padding: 10px 12px; margin-bottom: 10px;
-}
-.title { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; min-width: 0; }
-.dot { width: 11px; height: 11px; border-radius: 50%; background: var(--sub); display: inline-block; flex-shrink: 0; }
+.card { background: var(--card); border: 1px solid var(--brd); border-radius: 16px; padding: 12px; margin-bottom: 10px; }
+.title-row { display: flex; align-items: center; gap: 9px; margin-bottom: 9px; }
+.dot { width: 11px; height: 11px; border-radius: 50%; background: var(--sub); flex-shrink: 0; }
 .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
 .dot.warn { background: var(--warn); }
 .dot.err { background: var(--err); }
-.theme-bar { display: flex; gap: 4px; align-items: center; flex-shrink: 0; }
-.tbtn { border: 1px solid var(--brd); background: var(--inp); color: var(--sub); border-radius: 8px; padding: 5px 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.title-txt { font-weight: 700; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.theme-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.tbtn { border: 1px solid var(--brd); background: var(--inp); color: var(--sub); border-radius: 10px; padding: 7px 6px; font-size: 12px; font-weight: 700; cursor: pointer; }
 .tbtn.active { border-color: var(--acc); color: var(--acc); }
-.pwa-btn { border: 1px solid var(--acc); background: var(--acc); color: #fff; border-radius: 8px; padding: 5px 9px; font-size: 12px; font-weight: 700; cursor: pointer; }
-.card { background: var(--card); border: 1px solid var(--brd); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin-bottom: 8px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.wbtn { border: 1px solid var(--brd); background: var(--inp); color: var(--text); border-radius: 11px; padding: 8px 6px; font-size: 13px; font-weight: 700; cursor: pointer; text-align: center; }
+.wbtn.sel { border: 2px solid var(--acc); }
+.wbtn small { display: block; font-size: 11px; color: var(--sub); font-weight: 600; margin-top: 2px; }
+.wbtn.live small { color: var(--ok); }
 .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .badge { font-size: 12px; font-weight: 700; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--brd); background: var(--inp); }
 .badge.ok { border-color: var(--ok); color: var(--ok); }
 .badge.warn { border-color: var(--warn); color: var(--warn); }
 .badge.err { border-color: var(--err); color: var(--err); }
-.status-box { font-size: 14px; font-weight: 600; line-height: 1.35; margin: 4px 0; }
+.status-box { font-size: 14px; font-weight: 700; line-height: 1.35; margin: 4px 0; }
 .sub { font-size: 12px; color: var(--sub); }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.btn { width: 100%; border: 1px solid var(--brd); border-radius: 11px; padding: 12px 10px; font-size: 14px; font-weight: 700; cursor: pointer; background: var(--inp); color: var(--text); }
-.btn-main { background: var(--ok); color: #fff; border-color: var(--ok); font-size: 15px; }
+.btn { width: 100%; border: 1px solid var(--brd); border-radius: 12px; padding: 11px 10px; font-size: 13px; font-weight: 700; cursor: pointer; background: var(--inp); color: var(--text); }
+.btn-main { background: var(--ok); color: #fff; border-color: var(--ok); font-size: 14px; }
 .btn-main.armed { background: var(--warn); border-color: var(--warn); }
-.btn-stop { background: var(--err); color: #fff; border-color: var(--err); }
+.btn-stop { background: var(--err); color: #fff; border-color: var(--err); font-size: 14px; }
+.btn-acc { background: var(--acc); color: #fff; border-color: var(--acc); }
 .btn.active { border-color: var(--acc); box-shadow: inset 0 0 0 1px var(--acc); }
 .trow { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--brd); font-size: 13px; }
 .trow:last-child { border-bottom: none; }
-.lim-row { display: flex; justify-content: space-between; align-items: center; margin: 6px 0; font-size: 13px; }
-.inp { width: 86px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--brd); background: var(--inp); color: var(--text); font-weight: 700; text-align: right; }
+.lim-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 8px 0; }
+.lim-grid label { display: block; font-size: 11px; color: var(--sub); font-weight: 600; margin-bottom: 4px; }
+.inp { width: 100%; padding: 8px; border-radius: 9px; border: 1px solid var(--brd); background: var(--inp); color: var(--text); font-weight: 700; }
 #preview-img { width: 100%; border-radius: 10px; border: 1px solid var(--brd); margin-top: 8px; display: none; }
-.modal-bg { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.76); z-index: 9999; display: none; align-items: center; justify-content: center; padding: 14px; }
-.modal-box { background: var(--card); color: var(--text); border: 1px solid var(--acc); border-radius: 16px; max-width: 460px; width: 100%; padding: 16px; }
-.code-pill { font-family: Consolas, monospace; font-size: 12px; background: var(--inp); border: 1px solid var(--brd); border-radius: 8px; padding: 7px 9px; margin: 6px 0; word-break: break-all; }
 .foot { text-align: center; font-size: 12px; color: var(--sub); padding: 8px 0 14px; }
 </style>
 </head>
 <body>
-<div class="head">
-  <div class="title"><span class="dot" id="dot"></span><span id="hdr-title">PM CB Dispečer</span></div>
+<div class="card">
+  <div class="title-row">
+    <span class="dot" id="dot"></span>
+    <span class="title-txt" id="hdr-title">CB Dispečer • Svět H</span>
+  </div>
   <div class="theme-bar">
-    <button class="pwa-btn" id="btn-pwa" title="Nainstalovat jako aplikaci">📲 PWA</button>
-    <button class="tbtn" data-m="auto">Auto</button>
-    <button class="tbtn" data-m="light">Den</button>
-    <button class="tbtn" data-m="dark">Noc</button>
+    <button class="tbtn" data-m="auto">🌗 Auto</button>
+    <button class="tbtn" data-m="light">☀️ Den</button>
+    <button class="tbtn" data-m="dark">🌙 Noc</button>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+    <b style="font-size:13px;">🌍 Světy FoE</b>
+    <button class="tbtn" id="btn-extra-w" style="padding:4px 9px;">⋯ Další (C až G)</button>
+  </div>
+  <div class="grid3" id="w-primary"></div>
+  <div class="badges" id="w-extra" style="display:none;margin-bottom:8px;"></div>
+  <div class="grid2">
+    <button class="btn" id="btn-focus-w">🖥️ Okno do popředí</button>
+    <button class="btn btn-acc" id="btn-new-w">🪟 Nové okno</button>
   </div>
 </div>
 
@@ -133,7 +146,7 @@ body {
     <span class="badge" id="b-fights">Bojů: 0</span>
   </div>
   <div class="status-box" id="st-main">Načítám stav serveru...</div>
-  <div class="sub" id="st-sub">—</div>
+  <div class="sub" id="st-sub">Čekám na spojení...</div>
 </div>
 
 <div class="card">
@@ -141,9 +154,10 @@ body {
     <button class="btn btn-main" id="btn-f9">▶ Zapnout F9</button>
     <button class="btn btn-stop" id="btn-stop">🛑 Nouzový STOP</button>
   </div>
+  <button class="btn btn-acc" id="btn-enter-cb" style="margin-bottom:8px;">⚔️ Vstoupit do CB z města</button>
   <div class="grid2">
-    <button class="btn" id="btn-wake">🌐 Probudit / Spustit FoE</button>
-    <button class="btn" id="btn-lt">🧭 Srovnat mapu (LT)</button>
+    <button class="btn" id="btn-wake">🌐 Probudit FoE</button>
+    <button class="btn" id="btn-lt">🧭 Srovnat (LT)</button>
   </div>
 </div>
 
@@ -156,126 +170,50 @@ body {
 </div>
 
 <div class="card">
-  <button class="btn" id="btn-prev">📺 Zobrazit živý náhled obrazovky PC</button>
-  <img id="preview-img" alt="Náhled FoE">
-</div>
-
-<div class="card">
   <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Sledované sektory v CB</div>
   <div id="targets-box" class="sub">Žádná telemetrie ze hry.</div>
 </div>
 
 <div class="card">
-  <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Limity autopilota</div>
-  <div class="lim-row"><span>Max. postih sektoru (%):</span><input type="number" class="inp" id="in-pen" min="0" max="100" step="5" value="20"></div>
-  <div class="lim-row"><span>Stop při oslabení:</span><input type="number" class="inp" id="in-att" min="1" max="5000" step="5" value="110"></div>
-  <div class="lim-row"><span>Rezerva před zavřením:</span><input type="number" class="inp" id="in-mar" min="0" max="50" step="1" value="0"></div>
-  <button class="btn" id="btn-save-lim" style="margin-top:6px;">💾 Uložit limity do hry</button>
+  <div style="font-weight:700;font-size:13px;">Limity autopilota</div>
+  <div class="lim-grid">
+    <div><label>Postih %</label><input type="number" class="inp" id="in-pen" min="0" max="100" value="20"></div>
+    <div><label>Stop osl.</label><input type="number" class="inp" id="in-att" min="1" max="5000" value="110"></div>
+    <div><label>Rezerva</label><input type="number" class="inp" id="in-mar" min="0" max="50" value="0"></div>
+  </div>
+  <button class="btn btn-acc" id="btn-save-lim">💾 Uložit limity do hry</button>
 </div>
 
-<div class="modal-bg" id="pwa-modal">
-  <div class="modal-box">
-    <div style="font-weight:700;font-size:15px;margin-bottom:8px;">📲 Instalace aplikace PM CB Dispečer (Chrome)</div>
-    <div class="sub" style="line-height:1.45;margin-bottom:8px;">
-      <b>Varianta A (ihned bez nastavování):</b><br>
-      Klepni v Chrome vpravo nahoře na <b>⋮ → Přidat na plochu</b>. Vytvoří se ikona s 3D štítem na celou obrazovku.
-    </div>
-    <div class="sub" style="line-height:1.45;">
-      <b>Varianta B (plná nativní PWA přes lokální HTTP VPN):</b><br>
-      Chrome na Androidu vyžaduje u lokální HTTP IP jednorázově povolit původ ve vlajce:
-    </div>
-    <div class="code-pill" id="pwa-origin-txt"></div>
-    <button class="btn" id="btn-copy-origin" style="margin-bottom:6px;padding:9px;">📋 1. Zkopírovat adresu tohoto serveru</button>
-    <div class="code-pill">chrome://flags/#unsafely-treat-insecure-origin-as-secure</div>
-    <button class="btn" id="btn-copy-flag" style="margin-bottom:8px;padding:9px;">📋 2. Zkopírovat adresu Chrome vlajky</button>
-    <div class="sub" style="line-height:1.4;margin-bottom:10px;">
-      Vlož adresu vlajky do nového panelu Chrome, do pole vlož adresu serveru, přepni na <b>Enabled</b> a dej <b>Relaunch</b>. Poté tlačítko <b>📲 PWA</b> rovnou spustí instalaci aplikace.
-    </div>
-    <button class="btn btn-main" id="btn-close-pwa" style="padding:10px;">Rozumím, zavřít</button>
+<div class="card">
+  <div class="grid2" style="margin-bottom:8px;">
+    <button class="btn" id="btn-disp-off">🌙 Zhasnout displej PC</button>
+    <button class="btn" id="btn-sleep-pc">💤 Uspat PC (S3)</button>
   </div>
+  <button class="btn" id="btn-prev">📺 Živý náhled obrazovky PC</button>
+  <img id="preview-img" alt="Náhled FoE">
+  <div class="sub" id="wol-note" style="margin-top:7px;"></div>
 </div>
 
 <div class="foot">© 2026 Created by Pavel Mareš</div>
 
 <script>
-let showPreview = false, lastState = null, editingInputs = false, deferredPwaPrompt = null;
+const PRIMARY_W = [{l:'A',c:'cz1'},{l:'B',c:'cz2'},{l:'H',c:'cz8'}];
+const EXTRA_W = [{l:'C',c:'cz3'},{l:'D',c:'cz4'},{l:'E',c:'cz5'},{l:'F',c:'cz6'},{l:'G',c:'cz7'}];
+let selectedWorld = localStorage.getItem('pmcb_sel_world') || 'H';
+let syncedFirst = false, showExtraW = false, showPreview = false, lastState = null, editingInputs = false;
 
-function isRunningStandalone() {
-  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
-}
-
-function fallbackCopy(txt, cb) {
-  const ta = document.createElement('textarea');
-  ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
-  document.body.appendChild(ta); ta.focus(); ta.select();
-  try { document.execCommand('copy'); if (cb) cb(); } catch (_) {}
-  ta.remove();
-}
-
-function copyTextHelper(txt, btn, okLabel) {
-  const orig = btn.textContent;
-  const done = () => { btn.textContent = okLabel; setTimeout(() => btn.textContent = orig, 1800); };
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt).then(done).catch(() => fallbackCopy(txt, done));
-  } else {
-    fallbackCopy(txt, done);
-  }
-}
-
-const btnPwa = document.getElementById('btn-pwa');
-const pwaModal = document.getElementById('pwa-modal');
-document.getElementById('pwa-origin-txt').textContent = location.origin;
-if (isRunningStandalone()) btnPwa.style.display = 'none';
 if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
-
-window.addEventListener('beforeinstallprompt', (e) => {
-  e.preventDefault();
-  deferredPwaPrompt = e;
-  if (!isRunningStandalone()) {
-    btnPwa.style.display = 'inline-block';
-    btnPwa.textContent = '📲 Instalovat';
-  }
-});
-
-window.addEventListener('appinstalled', () => {
-  deferredPwaPrompt = null;
-  btnPwa.style.display = 'none';
-  pwaModal.style.display = 'none';
-});
-
-btnPwa.onclick = async () => {
-  if (deferredPwaPrompt) {
-    deferredPwaPrompt.prompt();
-    try { await deferredPwaPrompt.userChoice; } catch (_) {}
-    deferredPwaPrompt = null;
-    return;
-  }
-  pwaModal.style.display = 'flex';
-};
-
-document.getElementById('btn-close-pwa').onclick = () => pwaModal.style.display = 'none';
-pwaModal.onclick = (e) => { if (e.target === pwaModal) pwaModal.style.display = 'none'; };
-document.getElementById('btn-copy-origin').onclick = function () {
-  copyTextHelper(location.origin, this, '✅ Adresa serveru zkopírována');
-};
-document.getElementById('btn-copy-flag').onclick = function () {
-  copyTextHelper('chrome://flags/#unsafely-treat-insecure-origin-as-secure', this, '✅ Adresa vlajky zkopírována');
-};
 
 function applyTheme(mode) {
   localStorage.setItem('pmcb_vpn_theme', mode);
   const dark = mode === 'dark' || (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-  const metaTheme = document.getElementById('meta-theme-color');
-  if (metaTheme) metaTheme.setAttribute('content', dark ? '#0b1120' : '#f1f5f9');
-  document.querySelectorAll('.tbtn').forEach(b => b.classList.toggle('active', b.dataset.m === mode));
+  document.getElementById('meta-theme-color').setAttribute('content', dark ? '#0b1120' : '#f1f5f9');
+  document.querySelectorAll('[data-m]').forEach(b => b.classList.toggle('active', b.dataset.m === mode));
 }
-document.querySelectorAll('.tbtn').forEach(b => b.onclick = () => applyTheme(b.dataset.m));
-window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-  if ((localStorage.getItem('pmcb_vpn_theme') || 'auto') === 'auto') applyTheme('auto');
-});
+document.querySelectorAll('[data-m]').forEach(b => b.onclick = () => applyTheme(b.dataset.m));
 applyTheme(localStorage.getItem('pmcb_vpn_theme') || 'auto');
 
 ['in-pen', 'in-att', 'in-mar'].forEach(id => {
@@ -295,23 +233,31 @@ async function postAction(payload) {
   } catch (_) {}
 }
 
-document.getElementById('btn-f9').onclick = () => postAction({action: 'toggle_auto'});
+function pickWorld(ltr) {
+  selectedWorld = ltr;
+  localStorage.setItem('pmcb_sel_world', ltr);
+  postAction({action: 'select_world', world: ltr, focusWindow: true});
+}
+
+document.getElementById('btn-extra-w').onclick = () => {
+  showExtraW = !showExtraW;
+  document.getElementById('w-extra').style.display = showExtraW ? 'flex' : 'none';
+};
+document.getElementById('btn-focus-w').onclick = () => postAction({action: 'select_world', world: selectedWorld, focusWindow: true});
+document.getElementById('btn-new-w').onclick = () => postAction({action: 'open_world_window', world: selectedWorld, newWindow: true});
+document.getElementById('btn-f9').onclick = () => postAction({action: 'toggle_auto', world: selectedWorld});
 document.getElementById('btn-stop').onclick = () => postAction({action: 'emergency_stop'});
-document.getElementById('btn-wake').onclick = () => postAction({action: 'wake_foe'});
-document.getElementById('btn-lt').onclick = () => postAction({action: 'align_lt'});
-document.getElementById('btn-mode').onclick = () => {
-  postAction({action: 'browser_patch', patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
-};
-document.getElementById('btn-unl').onclick = () => {
-  postAction({action: 'browser_patch', patch: {ignoreLimits: !Boolean(lastState?.telemetry?.ignoreLimits)}});
-};
-document.getElementById('btn-camps').onclick = () => {
-  postAction({action: 'browser_patch', patch: {autoBuildCamps: !Boolean(lastState?.telemetry?.autoBuildCamps)}});
-};
+document.getElementById('btn-enter-cb').onclick = () => postAction({action: 'enter_cb', world: selectedWorld});
+document.getElementById('btn-wake').onclick = () => postAction({action: 'wake_foe', world: selectedWorld});
+document.getElementById('btn-lt').onclick = () => postAction({action: 'align_lt', world: selectedWorld});
+document.getElementById('btn-mode').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
+document.getElementById('btn-unl').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {ignoreLimits: !Boolean(lastState?.telemetry?.ignoreLimits)}});
+document.getElementById('btn-camps').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {autoBuildCamps: !Boolean(lastState?.telemetry?.autoBuildCamps)}});
 document.getElementById('btn-save-lim').onclick = () => {
   editingInputs = false;
   postAction({
     action: 'browser_patch',
+    world: selectedWorld,
     patch: {
       maxPenalty: Number(document.getElementById('in-pen').value) || 20,
       maxAttrition: Number(document.getElementById('in-att').value) || 110,
@@ -319,26 +265,45 @@ document.getElementById('btn-save-lim').onclick = () => {
     }
   });
 };
+document.getElementById('btn-disp-off').onclick = () => postAction({action: 'display_off'});
+document.getElementById('btn-sleep-pc').onclick = () => {
+  if (confirm('Uspat notebook do režimu spánku (S3)?')) postAction({action: 'sleep_pc'});
+};
 document.getElementById('btn-prev').onclick = () => {
   showPreview = !showPreview;
   const img = document.getElementById('preview-img');
   img.style.display = showPreview ? 'block' : 'none';
-  document.getElementById('btn-prev').textContent = showPreview
-    ? '🙈 Skrýt živý náhled obrazovky PC'
-    : '📺 Zobrazit živý náhled obrazovky PC';
   if (showPreview) img.src = '/api/screenshot.jpg?t=' + Date.now();
 };
 
+function renderWorldButtons(worldsArr) {
+  const wMap = {};
+  (worldsArr || []).forEach(w => wMap[w.letter] = w);
+  document.getElementById('w-primary').innerHTML = PRIMARY_W.map(spec => {
+    const rt = wMap[spec.l] || {};
+    const live = Boolean(rt.online);
+    const sub = live ? (rt.attrition != null ? `Osl. ${rt.attrition}` : (rt.inCbMap ? 'Mapa CB' : 'Ve městě')) : `${spec.c} • vyp`;
+    return `<button class="wbtn ${selectedWorld === spec.l ? 'sel' : ''} ${live ? 'live' : ''}" onclick="pickWorld('${spec.l}')">` +
+      `${live ? '🟢' : '⚪'} Svět ${spec.l}<small>${sub}</small></button>`;
+  }).join('');
+  document.getElementById('w-extra').innerHTML = EXTRA_W.map(spec => {
+    const live = Boolean((wMap[spec.l] || {}).online);
+    return `<button class="tbtn ${selectedWorld === spec.l ? 'active' : ''}" onclick="pickWorld('${spec.l}')">${live ? '🟢 ' : ''}${spec.l} (${spec.c})</button>`;
+  }).join('');
+}
+
 async function refreshStatus() {
   try {
-    const r = await fetch('/api/status', {cache: 'no-store'});
+    const r = await fetch('/api/status?world=' + encodeURIComponent(selectedWorld), {cache: 'no-store'});
     const s = await r.json();
     lastState = s;
+    if (!syncedFirst && s.activeWorld) { selectedWorld = s.activeWorld; syncedFirst = true; }
     const t = s.telemetry || {};
     const on = Boolean(s.autoToggle);
 
     document.getElementById('dot').className = 'dot ' + (on ? 'ok' : (s.foeWindowFound ? 'warn' : 'err'));
-    document.getElementById('hdr-title').textContent = t.worldLabel ? `PM CB Dispečer (${t.worldLabel})` : 'PM CB Dispečer';
+    document.getElementById('hdr-title').textContent = `CB Dispečer • Svět ${selectedWorld}`;
+    renderWorldButtons(s.worlds);
 
     const bAuto = document.getElementById('b-auto');
     bAuto.textContent = on ? '🟢 F9: ZAPNUTO' : '⏸ F9: VYPNUTO';
@@ -346,42 +311,31 @@ async function refreshStatus() {
 
     const att = (t.attrition !== undefined && t.attrition !== null) ? t.attrition : '?';
     const lim = t.ignoreLimits ? '∞' : (t.maxAttrition ?? '?');
-    const bAtt = document.getElementById('b-att');
-    bAtt.textContent = `Oslabení: ${att} / ${lim}`;
-    bAtt.className = 'badge ' + ((!t.ignoreLimits && t.maxAttrition && att >= t.maxAttrition) ? 'err' : 'ok');
+    document.getElementById('b-att').textContent = `Oslabení: ${att} / ${lim}`;
 
     const bSea = document.getElementById('b-season');
     if (t.seasonRemainingTxt) {
       bSea.style.display = 'inline-block';
       bSea.textContent = `🏁 ${t.seasonRemainingTxt}`;
-      bSea.className = 'badge ' + (t.campCutoffActive ? 'warn' : 'ok');
     } else {
       bSea.style.display = 'none';
     }
 
-    const camps = t.sessionCampsBuilt ? ` • 🏰 ${t.sessionCampsBuilt}` : '';
-    document.getElementById('b-fights').textContent = `Bojů: ${t.sessionFights || 0}${camps}`;
+    document.getElementById('b-fights').textContent = `Bojů: ${t.sessionFights || 0}`;
     document.getElementById('st-main').textContent = t.statusText || s.engineNote || s.cmd;
-    const winInfo = s.foeWindowFound
-      ? (s.foeForeground ? 'Okno FoE v popředí' : 'Okno FoE na pozadí (připraveno k probuzení)')
-      : 'Prohlížeč s FoE neběží';
-    document.getElementById('st-sub').textContent = `${winInfo} • Povel: ${s.cmd} • ${s.engineNote}`;
+    const winInfo = s.foeWindowFound ? (s.foeForeground ? 'Okno v popředí' : 'Okno na pozadí') : 'Okno neběží';
+    document.getElementById('st-sub').textContent = `Svět ${selectedWorld} • ${winInfo} • ${s.inCbMap ? 'Mapa CB' : 'Město'} • ${s.cmd}`;
 
     const btnF9 = document.getElementById('btn-f9');
     btnF9.textContent = on ? '⏸ Pozastavit F9' : '▶ Zapnout F9';
     btnF9.classList.toggle('armed', on);
+    document.getElementById('btn-enter-cb').textContent = s.inCbMap
+      ? `✅ Mapa CB otevřená (Svět ${selectedWorld})`
+      : `⚔️ Vstoupit do CB z města (Svět ${selectedWorld})`;
 
-    const bMode = document.getElementById('btn-mode');
-    bMode.textContent = t.fightUnmarked ? '🗺️ Cíl: VŠECHNY OTEVŘENÉ (🎯 přednost)' : '🎯 Cíl: JEN TERČE (+ ruční)';
-    bMode.classList.toggle('active', Boolean(t.fightUnmarked));
-
-    const bUnl = document.getElementById('btn-unl');
-    bUnl.textContent = t.ignoreLimits ? '♾️ Bez limitů: ZAP' : '♾️ Bez limitů: VYP';
-    bUnl.classList.toggle('active', Boolean(t.ignoreLimits));
-
-    const bCamps = document.getElementById('btn-camps');
-    bCamps.textContent = t.autoBuildCamps ? '🏰 Oblehy: ZAP' : '🏰 Oblehy: VYP';
-    bCamps.classList.toggle('active', Boolean(t.autoBuildCamps));
+    document.getElementById('btn-mode').textContent = t.fightUnmarked ? '🗺️ Cíl: VŠECHNY OTEVŘENÉ' : '🎯 Cíl: JEN TERČE';
+    document.getElementById('btn-unl').textContent = t.ignoreLimits ? '♾️ Bez limitů: ZAP' : '♾️ Bez limitů: VYP';
+    document.getElementById('btn-camps').textContent = t.autoBuildCamps ? '🏰 Oblehy: ZAP' : '🏰 Oblehy: VYP';
 
     if (!editingInputs && s.bridgeOnline) {
       if (t.maxPenalty !== undefined) document.getElementById('in-pen').value = t.maxPenalty;
@@ -389,22 +343,19 @@ async function refreshStatus() {
       if (t.stopMargin !== undefined) document.getElementById('in-mar').value = t.stopMargin;
     }
 
+    const wol = s.wol || {};
+    document.getElementById('wol-note').textContent = wol.mac ? `⚡ WoL MAC: ${wol.mac} • ${wol.note || ''}` : '';
+
     const list = Array.isArray(t.targets) ? t.targets : [];
-    const tBox = document.getElementById('targets-box');
-    if (!list.length) {
-      tBox.innerHTML = '<div class="sub">Žádný sledovaný terč v limitu (nebo čekám na data z CB).</div>';
-    } else {
-      tBox.innerHTML = list.map(x => {
-        const ic = x.isFocus ? '🎯' : '⚔️';
-        return `<div class="trow"><span><b>${ic} ${x.short}</b> (${x.penalty}%)</span><b>${x.label}</b></div>`;
-      }).join('');
-    }
+    document.getElementById('targets-box').innerHTML = list.length
+      ? list.map(x => `<div class="trow"><span><b>${x.isFocus ? '🎯' : '⚔️'} ${x.short}</b> (${x.penalty}%)</span><b>${x.label}</b></div>`).join('')
+      : '<div class="sub">Žádný sledovaný terč v limitu.</div>';
   } catch (_) {
-    document.getElementById('st-main').textContent = 'Nelze se spojit s PC serverem.';
+    document.getElementById('st-main').textContent = 'Nelze se spojit s PC serverem (notebook možná spí).';
   }
 }
 
-setInterval(refreshStatus, 800);
+setInterval(refreshStatus, 850);
 setInterval(() => {
   if (showPreview) document.getElementById('preview-img').src = '/api/screenshot.jpg?t=' + Date.now();
 }, 1600);

@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Lokalni HTTP dispecer a Chrome PWA server pro most 127.0.0.1 i mobilni APK/VPN ovladani."""
+"""Lokalni HTTP dispecer a Chrome PWA server pro most 127.0.0.1, spravu svetu A-H, WoL a mobilni APK."""
 
 from __future__ import annotations
 
@@ -16,23 +16,9 @@ from urllib.parse import parse_qs, urlparse
 from PIL import Image, ImageDraw
 
 from src.mobile_web_html import FAVICON_SVG, MOBILE_WEB_HTML, PWA_SW_JS
+from src.worlds_meta import build_jsonp_world_tagger_js
 
 _ICON_CACHE: dict[int, bytes] = {}
-
-
-def _inject_enter_cb_into_web(html: str) -> str:
-    """Prida tlacitko Vstoupit do CB z mesta i do zalozniho weboveho rozhrani."""
-    if 'id="btn-enter-cb"' in html:
-        return html
-    html = html.replace(
-        '<div class="grid2">\n    <button class="btn" id="btn-wake">',
-        '<button class="btn" id="btn-enter-cb" style="margin-bottom:8px;border-color:var(--acc);">⚔️ Vstoupit do CB z města</button>\n  <div class="grid2">\n    <button class="btn" id="btn-wake">',
-    )
-    html = html.replace(
-        "document.getElementById('btn-wake').onclick = () => postAction({action: 'wake_foe'});",
-        "document.getElementById('btn-wake').onclick = () => postAction({action: 'wake_foe'});\ndocument.getElementById('btn-enter-cb').onclick = () => postAction({action: 'enter_cb'});",
-    )
-    return html
 
 
 def get_lan_ipv4_list() -> list[str]:
@@ -128,7 +114,7 @@ def _build_pwa_manifest() -> dict[str, Any]:
         "id": "/",
         "name": "PM CB Dispečer",
         "short_name": "CB Dispečer",
-        "description": "Dálkový dispečink a živý náhled FoE Cechovních bitev přes domácí VPN.",
+        "description": "Dálkový dispečink více světů FoE Cechovních bitev přes domácí Wi-Fi a VPN.",
         "lang": "cs",
         "start_url": "/",
         "scope": "/",
@@ -147,7 +133,7 @@ def _build_pwa_manifest() -> dict[str, Any]:
 
 
 class LocalDispatchServer:
-    """Threadovany HTTP server pro prohlizecovy most 127.0.0.1 i nativni Android APK pres VPN."""
+    """Threadovany HTTP server pro prohlizecovy most 127.0.0.1 i nativni Android APK pres Wi-Fi a VPN."""
 
     def __init__(self, engine: Any, host: str = "0.0.0.0", port: int = 17580) -> None:
         self.engine = engine
@@ -155,7 +141,7 @@ class LocalDispatchServer:
         self.port = int(port)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
-        self._web_bytes = _inject_enter_cb_into_web(MOBILE_WEB_HTML).encode("utf-8")
+        self._web_bytes = MOBILE_WEB_HTML.encode("utf-8")
 
     def get_lan_urls(self) -> list[str]:
         return [f"http://{ip}:{self.port}" for ip in get_lan_ipv4_list()]
@@ -163,6 +149,9 @@ class LocalDispatchServer:
     def start(self) -> int:
         engine_ref = self.engine
         server_ref = self
+        lan_ips = get_lan_ipv4_list()
+        if lan_ips and lan_ips[0] != "127.0.0.1":
+            engine_ref.refresh_wol_info_async(lan_ips[0])
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, _format: str, *_args: Any) -> None:
@@ -214,7 +203,11 @@ class LocalDispatchServer:
                     self._reply_bytes(raw, "application/manifest+json; charset=utf-8")
                     return
                 if path == "/sw.js":
-                    self._reply_bytes(PWA_SW_JS.encode("utf-8"), "application/javascript; charset=utf-8", {"Service-Worker-Allowed": "/"})
+                    self._reply_bytes(
+                        PWA_SW_JS.encode("utf-8"),
+                        "application/javascript; charset=utf-8",
+                        {"Service-Worker-Allowed": "/"},
+                    )
                     return
                 if path in ("/icon-192.png", "/apple-touch-icon.png"):
                     self._reply_bytes(_get_pwa_icon_png(192), "image/png")
@@ -226,7 +219,9 @@ class LocalDispatchServer:
                     self._reply_bytes(FAVICON_SVG.encode("utf-8"), "image/svg+xml")
                     return
                 if path == "/api/status":
-                    snap = engine_ref.get_status_snapshot()
+                    qs = parse_qs(parsed.query)
+                    req_world = (qs.get("world") or [""])[0].strip() or None
+                    snap = engine_ref.get_status_snapshot(requested_world=req_world)
                     snap["lanUrls"] = server_ref.get_lan_urls()
                     self._reply_json(snap)
                     return
@@ -235,16 +230,21 @@ class LocalDispatchServer:
                     d_b64 = (qs.get("d") or [""])[0]
                     cb_name = (qs.get("cb") or [""])[0]
                     res: dict[str, Any] = {"ok": True, "patch": {"pcAutoToggle": engine_ref.auto_toggle}}
+                    res_world = ""
                     if d_b64:
                         try:
                             pad = d_b64 + ("=" * ((4 - len(d_b64) % 4) % 4))
                             payload = json.loads(base64.urlsafe_b64decode(pad.encode("ascii")).decode("utf-8"))
                             if isinstance(payload, dict):
                                 res = engine_ref.ingest_telemetry(payload)
+                                res_world = str(res.get("world") or "")
                         except Exception:
                             pass
                     if cb_name and cb_name.isidentifier():
-                        js = f"window.{cb_name} && window.{cb_name}({json.dumps(res, ensure_ascii=False)});".encode("utf-8")
+                        tag_js = build_jsonp_world_tagger_js(res_world) if res_world else ""
+                        js = f"{tag_js}window.{cb_name} && window.{cb_name}({json.dumps(res, ensure_ascii=False)});".encode(
+                            "utf-8"
+                        )
                         self._reply_bytes(js, "application/javascript; charset=utf-8")
                         return
                     self._reply_json(res)
@@ -275,12 +275,26 @@ class LocalDispatchServer:
 
                 if parsed.path == "/api/action":
                     act = str(data.get("action") or "")
+                    w_arg = str(data.get("world") or "").strip() or None
+
+                    if act == "select_world":
+                        chosen = engine_ref.select_world(w_arg, focus_window=bool(data.get("focusWindow", True)))
+                        self._reply_json({"ok": True, "activeWorld": chosen})
+                        return
+                    if act == "open_world_window":
+                        res_o = engine_ref.open_world_window(
+                            w_arg,
+                            url=str(data.get("url") or "").strip() or None,
+                            new_window=bool(data.get("newWindow", True)),
+                        )
+                        self._reply_json({"ok": True, "result": res_o, "activeWorld": engine_ref.active_world})
+                        return
                     if act == "toggle_auto":
-                        st = engine_ref.set_auto_toggle(None, from_remote=True)
+                        st = engine_ref.set_auto_toggle(None, from_remote=True, world=w_arg)
                         self._reply_json({"ok": True, "autoToggle": st})
                         return
                     if act == "set_auto":
-                        st = engine_ref.set_auto_toggle(bool(data.get("enabled")), from_remote=True)
+                        st = engine_ref.set_auto_toggle(bool(data.get("enabled")), from_remote=True, world=w_arg)
                         self._reply_json({"ok": True, "autoToggle": st})
                         return
                     if act == "emergency_stop":
@@ -288,29 +302,56 @@ class LocalDispatchServer:
                         self._reply_json({"ok": True})
                         return
                     if act == "wake_foe":
-                        res_w = engine_ref.wake_or_launch_foe()
+                        res_w = engine_ref.wake_or_launch_foe(
+                            world=w_arg,
+                            url=str(data.get("url") or "").strip() or None,
+                        )
                         self._reply_json({"ok": True, "result": res_w})
                         return
                     if act == "enter_cb":
-                        threading.Thread(target=engine_ref.enter_cb_from_city, daemon=True).start()
+                        threading.Thread(target=engine_ref.enter_cb_from_city, args=(w_arg,), daemon=True).start()
                         self._reply_json({"ok": True, "result": "entering_cb"})
                         return
                     if act == "calibrate_cb":
-                        threading.Thread(target=engine_ref.calibrate_cb_building, daemon=True).start()
+                        threading.Thread(target=engine_ref.calibrate_cb_building, args=(w_arg,), daemon=True).start()
                         self._reply_json({"ok": True, "result": "calibrating_cb"})
                         return
                     if act == "align_lt":
-                        threading.Thread(target=engine_ref.align_map_lt_manual, daemon=True).start()
+                        threading.Thread(target=engine_ref.align_map_lt_manual, args=(w_arg,), daemon=True).start()
                         self._reply_json({"ok": True})
                         return
                     if act == "browser_patch":
                         patch = data.get("patch")
                         if isinstance(patch, dict):
-                            engine_ref.queue_browser_patch(patch)
+                            engine_ref.queue_browser_patch(patch, world=w_arg)
+                        self._reply_json({"ok": True})
+                        return
+                    if act == "display_off":
+                        ok = engine_ref.turn_off_pc_displays()
+                        self._reply_json({"ok": ok})
+                        return
+                    if act == "display_on":
+                        ok = engine_ref.ctrl.wake_displays()
+                        self._reply_json({"ok": ok})
+                        return
+                    if act == "sleep_pc":
+                        engine_ref.schedule_pc_sleep(delay_s=0.65)
+                        self._reply_json({"ok": True, "sleeping": True})
+                        return
+                    if act == "refresh_wol":
+                        ips = get_lan_ipv4_list()
+                        engine_ref.refresh_wol_info_async(ips[0] if ips and ips[0] != "127.0.0.1" else "")
                         self._reply_json({"ok": True})
                         return
                     if act == "set_config":
-                        for key in ("auto_wake_browser", "auto_minimize_after_fight", "default_foe_url", "cb_entry_x", "cb_entry_y"):
+                        for key in (
+                            "auto_wake_browser",
+                            "auto_minimize_after_fight",
+                            "default_foe_url",
+                            "cb_entry_x",
+                            "cb_entry_y",
+                            "wol_mac",
+                        ):
                             if key in data:
                                 engine_ref.config[key] = data[key]
                         engine_ref.save_config()

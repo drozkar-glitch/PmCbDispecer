@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Hlavni autopilot engine, telemetrie, vstup/kalibrace CB (F7) a zkratky F9/F8/F7/Ctrl+Esc."""
+"""Hlavni autopilot engine, sprava vice svetu FoE (A-H), WoL diagnostika, F7 kalibrace a zkratky."""
 
 from __future__ import annotations
 
@@ -24,6 +24,15 @@ from src.autopilot_actions import (
 )
 from src.win32_input import IS_WIN, Win32Controller
 from src.win32_pixels import ScreenScanner
+from src.worlds_meta import (
+    FOE_WORLDS,
+    detect_world_from_payload,
+    detect_world_from_url,
+    get_world_spec,
+    get_world_url,
+    normalize_world_letter,
+    probe_wol_network_info,
+)
 
 MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, WM_HOTKEY = 0x0002, 0x0004, 0x4000, 0x0312
 VK_ESCAPE, VK_SPACE, VK_CONTROL, VK_SHIFT = 0x1B, 0x20, 0x11, 0x10
@@ -47,7 +56,7 @@ def get_config_path() -> str:
 
 
 class AutopilotEngine(AutopilotActionsMixin):
-    """Spojuje Win32 klikac bez Esc, telemetrii z 05-local-bridge.js, probouzeni Chrome a vstup do CB."""
+    """Spojuje Win32 klikac bez Esc, oddelenou telemetrii svetu A-H, spousteni oken Chrome a WoL/S3 spanek."""
 
     def __init__(self) -> None:
         self.ctrl = Win32Controller()
@@ -55,6 +64,11 @@ class AutopilotEngine(AutopilotActionsMixin):
         self._lock = threading.RLock()
         self._running = True
         self.config = self._load_config()
+
+        init_world = str(self.config.get("active_world") or "").strip()
+        if not init_world:
+            init_world = detect_world_from_url(str(self.config.get("default_foe_url") or "")) or "H"
+        self.active_world = normalize_world_letter(init_world, "H")
 
         self.auto_toggle = False
         self.manual_toggle = False
@@ -82,21 +96,36 @@ class AutopilotEngine(AutopilotActionsMixin):
 
         self.telemetry: dict[str, Any] = {}
         self.telemetry_at = 0.0
+        self._worlds_telemetry: dict[str, dict[str, Any]] = {}
+        self._worlds_telemetry_at: dict[str, float] = {}
         self._pending_browser_patch: dict[str, Any] = {}
+        self._pending_patches_by_world: dict[str, dict[str, Any]] = {}
+        self._wol_info: dict[str, Any] = {
+            "mac": str(self.config.get("wol_mac") or ""),
+            "ip": "",
+            "port": 9,
+            "adapter": "",
+            "isWifi": True,
+            "wakeArmed": False,
+            "note": "Nacitam stav sitove karty pro Wake-on-LAN...",
+        }
         self._logs: list[str] = []
 
         self._worker_thread = threading.Thread(target=self._autopilot_loop, daemon=True)
         self._hotkey_thread = threading.Thread(target=self._hotkey_loop, daemon=True)
 
     def _load_config(self) -> dict[str, Any]:
-        defaults = {
+        defaults: dict[str, Any] = {
             "port": 17580,
+            "active_world": "H",
             "default_foe_url": "https://cz8.forgeofempires.com/game/index",
             "auto_wake_browser": True,
             "auto_minimize_after_fight": False,
             "theme_mode": "auto",
             "cb_entry_x": DEFAULT_CB_ENTRY_X,
             "cb_entry_y": DEFAULT_CB_ENTRY_Y,
+            "cb_entry_by_world": {},
+            "wol_mac": "",
         }
         path = get_config_path()
         if os.path.isfile(path):
@@ -107,6 +136,8 @@ class AutopilotEngine(AutopilotActionsMixin):
                     defaults.update(loaded)
             except Exception:
                 pass
+        if not isinstance(defaults.get("cb_entry_by_world"), dict):
+            defaults["cb_entry_by_world"] = {}
         return defaults
 
     def save_config(self) -> None:
@@ -127,6 +158,7 @@ class AutopilotEngine(AutopilotActionsMixin):
     def start(self) -> None:
         self._worker_thread.start()
         self._hotkey_thread.start()
+        self.refresh_wol_info_async()
         self.log("Server i klavesove zkratky aktivni (F9 / Shift+F9 / F8 / F7 / Ctrl+Esc)")
 
     def shutdown(self) -> None:
@@ -137,51 +169,255 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.ctrl.disable_wake_lock()
         self.scanner.cleanup()
 
-    def ingest_telemetry(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def refresh_wol_info_async(self, preferred_ip: str = "") -> None:
+        def _job() -> None:
+            info = probe_wol_network_info(
+                preferred_ip=preferred_ip,
+                saved_mac=str(self.config.get("wol_mac") or ""),
+            )
+            with self._lock:
+                self._wol_info = info
+                if info.get("mac") and self.config.get("wol_mac") != info["mac"]:
+                    self.config["wol_mac"] = info["mac"]
+                    self.save_config()
+
+        threading.Thread(target=_job, daemon=True).start()
+
+    def resolve_world(self, world: str | None = None) -> str:
         with self._lock:
-            self.telemetry = payload
-            self.telemetry_at = time.time()
-            world_url = str(payload.get("worldUrl") or "").strip()
-            if world_url.startswith("http") and self.config.get("default_foe_url") != world_url:
-                self.config["default_foe_url"] = world_url
+            return normalize_world_letter(world, self.active_world) if world else self.active_world
+
+    def get_world_foe_url(self, world: str | None = None) -> str:
+        return get_world_url(self.resolve_world(world))
+
+    def get_world_cb_entry(self, world: str | None = None) -> tuple[int, int]:
+        ltr = self.resolve_world(world)
+        with self._lock:
+            by_w = self.config.get("cb_entry_by_world") or {}
+            pair = by_w.get(ltr)
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                return int(pair[0]), int(pair[1])
+            return (
+                int(self.config.get("cb_entry_x") or DEFAULT_CB_ENTRY_X),
+                int(self.config.get("cb_entry_y") or DEFAULT_CB_ENTRY_Y),
+            )
+
+    def _set_world_cb_entry(self, world: str, lx: int, ly: int) -> None:
+        ltr = normalize_world_letter(world, self.active_world)
+        with self._lock:
+            by_w = dict(self.config.get("cb_entry_by_world") or {})
+            by_w[ltr] = [int(lx), int(ly)]
+            self.config["cb_entry_by_world"] = by_w
+            self.config["cb_entry_x"] = int(lx)
+            self.config["cb_entry_y"] = int(ly)
+            self.save_config()
+
+    def _get_world_tel_pair(self, world: str | None = None) -> tuple[dict[str, Any], float]:
+        with self._lock:
+            ltr = self.resolve_world(world)
+            if ltr in self._worlds_telemetry:
+                return dict(self._worlds_telemetry[ltr]), float(self._worlds_telemetry_at.get(ltr, 0.0))
+            if ltr == self.active_world:
+                return dict(self.telemetry), float(self.telemetry_at)
+            return {}, 0.0
+
+    def select_world(self, world: str | None, focus_window: bool = True) -> str:
+        ltr = normalize_world_letter(world, self.active_world)
+        spec = get_world_spec(ltr)
+        with self._lock:
+            changed = ltr != self.active_world
+            prev_world = self.active_world
+            if changed:
+                if self.auto_toggle or self.manual_toggle:
+                    self.auto_toggle = False
+                    self.manual_toggle = False
+                    self.ctrl.release_r()
+                    self.sync_wake_lock()
+                    self.queue_browser_patch({"armed": False}, world=prev_world)
+                self.active_world = ltr
+                self.telemetry = dict(self._worlds_telemetry.get(ltr) or {})
+                self.telemetry_at = float(self._worlds_telemetry_at.get(ltr) or 0.0)
+                self.last_cmd_seen = str(self.telemetry.get("cmd") or "IDLE")
+                self.config["active_world"] = ltr
+                self.config["default_foe_url"] = get_world_url(ltr)
+                cx, cy = self.get_world_cb_entry(ltr)
+                self.config["cb_entry_x"], self.config["cb_entry_y"] = cx, cy
                 self.save_config()
-            patch = dict(self._pending_browser_patch)
-            self._pending_browser_patch.clear()
-            patch["pcAutoToggle"] = self.auto_toggle
-            return {"ok": True, "patch": patch}
 
-    def queue_browser_patch(self, patch: dict[str, Any]) -> None:
+        if changed:
+            self.was_in_fight = False
+            self.manual_dialog_latched = False
+            self.last_open_sig, self.last_build_sig = "", ""
+            self.invalidate_camera_state()
+            self.log(f"Aktivni svet prepnut na {spec['title']} ({spec['czCode']})")
+
+        if focus_window:
+            hwnd, _, _ = self.ctrl.find_foe_window(ltr)
+            if hwnd:
+                self.ctrl.wake_displays()
+                self._sync_monitor_for_hwnd(hwnd)
+                self.ctrl.bring_to_foreground(hwnd)
+        return ltr
+
+    def open_world_window(
+        self, world: str | None = None, url: str | None = None, new_window: bool = True
+    ) -> str:
+        ltr = self.select_world(world, focus_window=False)
+        spec = get_world_spec(ltr)
+        self.ctrl.wake_displays()
+        target_url = (url or "").strip() or get_world_url(ltr)
+        if not new_window:
+            hwnd, _, _ = self.ctrl.find_foe_window(ltr)
+            if hwnd:
+                self._sync_monitor_for_hwnd(hwnd)
+                self.ctrl.bring_to_foreground(hwnd)
+                self.log(f"Okno {spec['title']} ({spec['czCode']}) vytazeno do popredi")
+                return "woken"
+        self.ctrl.launch_browser_foe(target_url, new_window=True)
+        self.log(f"Oteviram {spec['title']} ({spec['czCode']}) v novem okne Chrome")
+        return "launched"
+
+    def ingest_telemetry(self, payload: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
         with self._lock:
-            self._pending_browser_patch.update(patch)
+            if not self._worlds_telemetry and self.telemetry_at == 0.0:
+                first_w = detect_world_from_payload(payload, self.active_world)
+                self.active_world = first_w
+                self.config["active_world"] = first_w
+            w_ltr = detect_world_from_payload(payload, self.active_world)
+            enriched = dict(payload)
+            enriched["worldLetter"] = w_ltr
+            if not enriched.get("worldLabel"):
+                enriched["worldLabel"] = get_world_spec(w_ltr)["title"]
+            self._worlds_telemetry[w_ltr] = enriched
+            self._worlds_telemetry_at[w_ltr] = now
 
-    def get_status_snapshot(self) -> dict[str, Any]:
-        hwnd, title, title_cmd = self.ctrl.find_foe_window()
+            is_active = w_ltr == self.active_world
+            if is_active:
+                self.telemetry = enriched
+                self.telemetry_at = now
+                world_url = str(enriched.get("worldUrl") or "").strip()
+                if world_url.startswith("http") and self.config.get("default_foe_url") != world_url:
+                    self.config["default_foe_url"] = world_url
+                    self.save_config()
+
+            patch: dict[str, Any] = {}
+            if is_active and self._pending_browser_patch:
+                patch.update(self._pending_browser_patch)
+                self._pending_browser_patch.clear()
+            w_queue = self._pending_patches_by_world.pop(w_ltr, None)
+            if w_queue:
+                patch.update(w_queue)
+            patch["pcAutoToggle"] = bool(self.auto_toggle and is_active)
+            return {"ok": True, "world": w_ltr, "patch": patch}
+
+    def queue_browser_patch(self, patch: dict[str, Any], world: str | None = None) -> None:
+        with self._lock:
+            ltr = normalize_world_letter(world, self.active_world) if world else self.active_world
+            bucket = dict(self._pending_patches_by_world.get(ltr) or {})
+            bucket.update(patch)
+            self._pending_patches_by_world[ltr] = bucket
+
+    def get_status_snapshot(self, requested_world: str | None = None) -> dict[str, Any]:
+        wins = self.ctrl.list_foe_windows()
+        win_by_world = {w["world"]: w for w in wins if w.get("world")}
+        now = time.time()
+
+        with self._lock:
+            act_w = self.active_world
+            view_w = normalize_world_letter(requested_world, act_w) if requested_world else act_w
+            worlds_out: list[dict[str, Any]] = []
+            any_live_world = False
+            for spec in FOE_WORLDS:
+                ltr = spec["letter"]
+                wtel = self._worlds_telemetry.get(ltr) or {}
+                wat = float(self._worlds_telemetry_at.get(ltr) or 0.0)
+                w_online = (now - wat) < 4.8 if wat > 0 else False
+                if w_online:
+                    any_live_world = True
+                win_item = win_by_world.get(ltr)
+                w_win = bool(win_item) or (w_online and bool(wins))
+                w_cmd = (str(wtel.get("cmd") or "") if w_online else "") or (
+                    str(win_item["cmd"]) if win_item and win_item.get("cmd") else "IDLE"
+                )
+                w_incb = (
+                    (str(wtel.get("activeMap") or "") == "gg")
+                    if w_online
+                    else bool(w_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
+                )
+                cx, cy = self.get_world_cb_entry(ltr)
+                worlds_out.append(
+                    {
+                        "letter": ltr,
+                        "czCode": spec["czCode"],
+                        "title": spec["title"],
+                        "online": w_online,
+                        "windowOpen": w_win,
+                        "inCbMap": w_incb,
+                        "attrition": wtel.get("attrition") if w_online else None,
+                        "maxAttrition": int(wtel.get("maxAttrition") or 110),
+                        "ignoreLimits": bool(wtel.get("ignoreLimits")),
+                        "statusText": str(wtel.get("statusText") or "") if w_online else "",
+                        "cmd": w_cmd,
+                        "cbEntryX": cx,
+                        "cbEntryY": cy,
+                    }
+                )
+
+            tel = dict(self._worlds_telemetry.get(view_w) or {})
+            tel_at = float(self._worlds_telemetry_at.get(view_w) or 0.0)
+            tel_age = (now - tel_at) if tel_at > 0 else 9999.0
+            bridge_online = tel_age < 4.8
+            cfg_copy = dict(self.config)
+            vx, vy = self.get_world_cb_entry(view_w)
+            cfg_copy["cb_entry_x"], cfg_copy["cb_entry_y"] = vx, vy
+            wol_copy = dict(self._wol_info)
+            logs_copy = list(self._logs[-18:])
+            note_copy = self.engine_note
+            auto_on = self.auto_toggle
+            man_on = self.manual_toggle
+            fallback_cmd = self.last_cmd_seen if view_w == act_w else "IDLE"
+
+        hwnd, title, title_cmd = self.ctrl.find_foe_window(view_w)
+        if hwnd and not bridge_online and any_live_world and view_w not in win_by_world:
+            hwnd, title, title_cmd = 0, "", ""
+
         mon_x, mon_y, mon_w, mon_h = self.ctrl.get_monitor_rect(hwnd)
-        with self._lock:
-            tel = dict(self.telemetry)
-            tel_age = (time.time() - self.telemetry_at) if self.telemetry_at > 0 else 9999.0
-            bridge_online = tel_age < 4.5
-            cmd = (str(tel.get("cmd") or "") if bridge_online else "") or title_cmd or self.last_cmd_seen or "IDLE"
-            in_cb = (str(tel.get("activeMap") or "") == "gg") if bridge_online else bool(cmd not in ("WAIT:MIMO_CB", "IDLE"))
-            return {
-                "autoToggle": self.auto_toggle,
-                "manualToggle": self.manual_toggle,
-                "bridgeOnline": bridge_online,
-                "inCbMap": in_cb,
-                "telemetryAgeSec": round(tel_age, 1),
-                "foeWindowFound": bool(hwnd),
-                "foeForeground": self.ctrl.is_foe_foreground(hwnd) if hwnd else False,
-                "monitor": {"x": mon_x, "y": mon_y, "w": mon_w, "h": mon_h},
-                "cmd": cmd,
-                "windowTitle": title,
-                "engineNote": self.engine_note,
-                "logs": list(self._logs[-18:]),
-                "config": dict(self.config),
-                "telemetry": tel,
-            }
+        cmd = (str(tel.get("cmd") or "") if bridge_online else "") or title_cmd or (
+            fallback_cmd if hwnd else "IDLE"
+        )
+        in_cb = (
+            (str(tel.get("activeMap") or "") == "gg")
+            if bridge_online
+            else bool(hwnd and cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
+        )
+        if not tel:
+            v_spec = get_world_spec(view_w)
+            tel = {"worldLetter": view_w, "worldLabel": v_spec["title"], "worldUrl": get_world_url(view_w)}
+
+        return {
+            "activeWorld": act_w,
+            "viewWorld": view_w,
+            "autoToggle": auto_on,
+            "manualToggle": man_on,
+            "bridgeOnline": bridge_online,
+            "inCbMap": in_cb,
+            "telemetryAgeSec": round(tel_age, 1),
+            "foeWindowFound": bool(hwnd),
+            "foeForeground": self.ctrl.is_foe_foreground(hwnd) if hwnd else False,
+            "monitor": {"x": mon_x, "y": mon_y, "w": mon_w, "h": mon_h},
+            "cmd": cmd,
+            "windowTitle": title,
+            "engineNote": note_copy,
+            "logs": logs_copy,
+            "config": cfg_copy,
+            "wol": wol_copy,
+            "worlds": worlds_out,
+            "telemetry": tel,
+        }
 
     def capture_preview_jpeg(self) -> bytes:
-        hwnd, _, _ = self.ctrl.find_foe_window()
+        hwnd, _, _ = self.ctrl.find_foe_window(self.active_world)
         mx, my, mw, mh = self.ctrl.get_monitor_rect(hwnd)
         return self.scanner.capture_monitor_jpeg(mx, my, mw, mh, max_w=960)
 
@@ -198,20 +434,26 @@ class AutopilotEngine(AutopilotActionsMixin):
         else:
             self.ctrl.disable_wake_lock()
 
-    def set_auto_toggle(self, enabled: bool | None = None, from_remote: bool = False) -> bool:
+    def set_auto_toggle(
+        self, enabled: bool | None = None, from_remote: bool = False, world: str | None = None
+    ) -> bool:
+        if world:
+            self.select_world(world, focus_window=False)
         self.manual_toggle = False
         self.auto_toggle = (not self.auto_toggle) if enabled is None else bool(enabled)
+        w_title = get_world_spec(self.active_world)["title"]
         if not self.auto_toggle:
             self.ctrl.release_r()
             self.reset_prep_state()
             self.was_in_fight, self.manual_dialog_latched, self.woke_from_background = False, False, False
             self.sync_wake_lock()
             if from_remote:
-                self.queue_browser_patch({"armed": False})
+                self.queue_browser_patch({"armed": False}, world=self.active_world)
             self.ctrl.beep(420, 110)
-            self.log("CB Autopilot VYPNUT (F9) — spanek PC povolen")
+            self.log(f"CB Autopilot VYPNUT ({w_title}) — spanek PC povolen")
             return False
 
+        self.ctrl.wake_displays()
         self.ctrl.enable_wake_lock()
         self.invalidate_camera_state()
         self.last_open_sig, self.last_open_attempt_at = "", 0.0
@@ -221,10 +463,10 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.blocked_build_id, self.blocked_build_until = -1, 0.0
         self.fight_tick_counter = 0
         self.manual_dialog_latched, self.was_in_fight = False, False
-        self.queue_browser_patch({"armed": True})
+        self.queue_browser_patch({"armed": True}, world=self.active_world)
         self.ctrl.beep(740, 80)
         self.ctrl.beep(980, 100)
-        self.log("CB Autopilot ZAPNUT (F9) — hlidam mapu i na pozadi")
+        self.log(f"CB Autopilot ZAPNUT ({w_title}) — hlidam mapu i na pozadi")
         return True
 
     def toggle_manual_clicker(self) -> bool:
@@ -248,13 +490,16 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.invalidate_camera_state()
         self.ctrl.release_r()
         self.ctrl.disable_wake_lock()
-        self.queue_browser_patch({"armed": False})
+        self.queue_browser_patch({"armed": False}, world=self.active_world)
         self.ctrl.beep(350, 150)
         self.log(f"NOUZOVE ZASTAVENI ({source}) — klavesa R uvolnena")
 
-    def align_map_lt_manual(self) -> None:
-        hwnd, _, _ = self.ctrl.find_foe_window()
+    def align_map_lt_manual(self, world: str | None = None) -> None:
+        if world:
+            self.select_world(world, focus_window=False)
+        hwnd, _, _ = self.ctrl.find_foe_window(self.active_world)
         if hwnd:
+            self.ctrl.wake_displays()
             self._sync_monitor_for_hwnd(hwnd)
             self.ctrl.bring_to_foreground(hwnd)
         self.ctrl.release_r()
@@ -263,47 +508,72 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.zoom_out_map()
         self.move_camera_to_stop("LT")
         self.ctrl.beep(760, 70)
-        self.log("Mapa srovnana na horni-levy doraz LT (F8)")
+        self.log(f"Mapa ({get_world_spec(self.active_world)['title']}) srovnana na doraz LT (F8)")
 
-    def wake_or_launch_foe(self) -> str:
-        hwnd, _, _ = self.ctrl.find_foe_window()
+    def wake_or_launch_foe(self, world: str | None = None, url: str | None = None) -> str:
+        ltr = self.select_world(world, focus_window=False) if world else self.active_world
+        spec = get_world_spec(ltr)
+        self.ctrl.wake_displays()
+        hwnd, _, _ = self.ctrl.find_foe_window(ltr)
         if hwnd:
             self._sync_monitor_for_hwnd(hwnd)
             self.ctrl.bring_to_foreground(hwnd)
-            self.log("Okno prohlizece s FoE vytazeno do popredi")
+            self.log(f"Okno prohlizece ({spec['title']}) vytazeno do popredi")
             return "woken"
-        url = str(self.config.get("default_foe_url") or "https://cz8.forgeofempires.com/game/index")
-        self.ctrl.launch_browser_foe(url)
-        self.log(f"Spoustim Chrome na {url}")
+        target_url = (url or "").strip() or get_world_url(ltr)
+        self.ctrl.launch_browser_foe(target_url, new_window=True)
+        self.log(f"Spoustim Chrome ({spec['title']}) v novem okne na {target_url}")
         return "launched"
 
-    def calibrate_cb_building(self) -> None:
-        """Jednorazova kalibrace pozice budovy CB ve meste (F7 -> najet mysi -> Mezernik)."""
+    def turn_off_pc_displays(self) -> bool:
+        ok = self.ctrl.turn_off_displays()
+        self.log("Displej notebooku zhasnut (Wi-Fi i server zustavaji aktivni)")
+        return ok
+
+    def schedule_pc_sleep(self, delay_s: float = 0.65) -> None:
+        if self.auto_toggle or self.manual_toggle:
+            self.auto_toggle = False
+            self.manual_toggle = False
+            self.ctrl.release_r()
+            self.sync_wake_lock()
+            self.queue_browser_patch({"armed": False}, world=self.active_world)
+        self.log("Uspavam notebook do rezimu Spanku (S3) — probuzeni z mobilu pres WoL")
+
+        def _sleep_worker() -> None:
+            time.sleep(max(0.2, delay_s))
+            self.ctrl.put_pc_to_sleep()
+
+        threading.Thread(target=_sleep_worker, daemon=True).start()
+
+    def calibrate_cb_building(self, world: str | None = None) -> None:
+        """Jednorazova kalibrace pozice budovy CB ve meste (F7 -> najet mysi -> Mezernik) pro aktivni svet."""
         if self._cb_calib_busy:
             return
         self._cb_calib_busy = True
         try:
+            if world:
+                self.select_world(world, focus_window=False)
+            ltr = self.active_world
+            spec = get_world_spec(ltr)
             if self.auto_toggle:
                 self.set_auto_toggle(False)
-            hwnd, _, _ = self.ctrl.find_foe_window()
+            hwnd, _, _ = self.ctrl.find_foe_window(ltr)
             if not hwnd:
-                self.log("Kalibrace CB (F7): Nejprve otevri FoE ve meste")
+                self.log(f"Kalibrace CB (F7): Nejprve otevri {spec['title']} ve meste")
                 self.ctrl.beep(360, 140)
                 return
             mx, my, _, _ = self._sync_monitor_for_hwnd(hwnd)
             self.ctrl.bring_to_foreground(hwnd)
             time.sleep(0.22)
-            if self._is_already_in_cb(self._get_current_command()[1]):
-                self.log("Kalibrace CB (F7): Prepni hru do mesta (mimo CB) a stiskni F7 znovu")
+            if self._is_already_in_cb(self._get_current_command()[1], ltr):
+                self.log(f"Kalibrace CB (F7): Prepni {spec['title']} do mesta (mimo CB) a stiskni F7 znovu")
                 self.ctrl.beep(380, 140)
                 return
             self._align_city_to_rt_for_cb(hwnd)
-            self._move_local(
-                int(self.config.get("cb_entry_x") or DEFAULT_CB_ENTRY_X),
-                int(self.config.get("cb_entry_y") or DEFAULT_CB_ENTRY_Y),
-            )
+            cur_x, cur_y = self.get_world_cb_entry(ltr)
+            self._move_local(cur_x, cur_y)
             self.ctrl.beep(780, 80)
-            self.log("Kalibrace CB (F7): Najed mysi na budovu Cechovnich bitev a stiskni MEZERNIK")
+            self.log(f"Kalibrace CB ({spec['title']}): Najed mysi na budovu CB a stiskni MEZERNIK")
             if not IS_WIN:
                 return
             u32 = ctypes.windll.user32
@@ -319,11 +589,10 @@ class AutopilotEngine(AutopilotActionsMixin):
                     pt = _CURSOR_PT()
                     u32.GetCursorPos(ctypes.byref(pt))
                     lx, ly = int(pt.x) - mx, int(pt.y) - my
-                    self.config["cb_entry_x"], self.config["cb_entry_y"] = lx, ly
-                    self.save_config()
+                    self._set_world_cb_entry(ltr, lx, ly)
                     self.ctrl.beep(880, 80)
                     self.ctrl.beep(1160, 110)
-                    self.log(f"Pozice budovy CB ulozena: X={lx}, Y={ly}")
+                    self.log(f"Pozice budovy CB ({spec['title']}) ulozena: X={lx}, Y={ly}")
                     return
                 time.sleep(0.03)
             self.log("Kalibrace budovy CB vyprsela (25 s bez stisku Mezerniku)")
@@ -331,11 +600,12 @@ class AutopilotEngine(AutopilotActionsMixin):
             self._cb_calib_busy = False
 
     def _get_current_command(self) -> tuple[int, str]:
-        hwnd, _, title_cmd = self.ctrl.find_foe_window()
-        with self._lock:
-            bridge_fresh = (time.time() - self.telemetry_at) < 3.2
-            tel_cmd = str(self.telemetry.get("cmd") or "") if bridge_fresh else ""
-            next_unlock = float(self.telemetry.get("nextUnlockEpochSec") or 0.0) if bridge_fresh else 0.0
+        act_w = self.active_world
+        hwnd, _, title_cmd = self.ctrl.find_foe_window(act_w)
+        tel, tel_at = self._get_world_tel_pair(act_w)
+        bridge_fresh = (time.time() - tel_at) < 3.2
+        tel_cmd = str(tel.get("cmd") or "") if bridge_fresh else ""
+        next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if bridge_fresh else 0.0
         cmd = tel_cmd or title_cmd
         if cmd:
             self.last_cmd_seen = cmd
@@ -353,6 +623,7 @@ class AutopilotEngine(AutopilotActionsMixin):
     def _ensure_foe_active(self, hwnd: int, reason: str) -> bool:
         if not hwnd:
             return False
+        self.ctrl.wake_displays()
         self._sync_monitor_for_hwnd(hwnd)
         if self.ctrl.is_foe_foreground(hwnd):
             return True
@@ -362,7 +633,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         if (now - self.last_wake_attempt_at) >= 1.2:
             self.last_wake_attempt_at = now
             self.ctrl.beep(660, 45)
-            self.log(f"{reason} — aktivuji okno FoE z pozadi")
+            self.log(f"{reason} — aktivuji okno ({get_world_spec(self.active_world)['title']}) z pozadi")
         ok = self.ctrl.bring_to_foreground(hwnd)
         if ok:
             self.woke_from_background = True
@@ -376,7 +647,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     continue
                 self.sync_wake_lock()
                 if self.manual_toggle:
-                    hwnd, _, _ = self.ctrl.find_foe_window()
+                    hwnd, _, _ = self.ctrl.find_foe_window(self.active_world)
                     self._sync_monitor_for_hwnd(hwnd)
                     self.ctrl.ensure_r_down()
                     self._click_local(random.choice((941, 944)), 824, hold_ms=random.randint(10, 20))

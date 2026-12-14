@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Nizkourovnove Win32 ovladani mysi, klavesy R, probouzeni okna Chrome a 2 monitoru."""
+"""Nizkourovnove Win32 ovladani mysi, klavesy R, vice oken Chrome podle sveta, displeje a S3 spanku."""
 
 from __future__ import annotations
 
@@ -10,12 +10,14 @@ import re
 import subprocess
 import sys
 import time
+from typing import Any
 import webbrowser
 
 IS_WIN = sys.platform == "win32"
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_WHEEL = 0x0800
@@ -26,11 +28,16 @@ SW_RESTORE = 9
 SW_MINIMIZE = 6
 MONITOR_DEFAULTTONEAREST = 2
 
+HWND_BROADCAST = 0xFFFF
+WM_SYSCOMMAND = 0x0112
+SC_MONITORPOWER = 0xF170
+
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_DISPLAY_REQUIRED = 0x00000002
 
 CB_TITLE_RE = re.compile(r"\[CB:([^\]]+)\]")
+WORLD_TAG_RE = re.compile(r"\[W:([A-H])\]")
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
 
@@ -97,13 +104,14 @@ class MONITORINFO(ctypes.Structure):
 
 
 class Win32Controller:
-    """Zajistuje klikani bez Esc, drzeni R, probuzeni prohlizece z pozadi a detekci monitoru."""
+    """Zajistuje klikani bez Esc, drzeni R, rozliseni oken sveta FoE, probouzeni displeje a S3 spanek."""
 
     def __init__(self) -> None:
         self.r_is_down = False
         self.wake_lock_active = False
         self._last_wake_refresh = 0.0
         self.last_foe_hwnd = 0
+        self.world_hwnds: dict[str, int] = {}
 
         if IS_WIN:
             self._u32 = ctypes.windll.user32
@@ -214,21 +222,12 @@ class Win32Controller:
         self._u32.GetWindowTextW(wintypes.HWND(hwnd), buf, ln + 2)
         return buf.value or ""
 
-    def find_foe_window(self) -> tuple[int, str, str]:
-        """Najde okno prohlizece s FoE i na pozadi nebo na 2. monitoru. Vraci (hwnd, title, cmd)."""
+    def list_foe_windows(self) -> list[dict[str, Any]]:
+        """Vypise vsechna otevrena okna prohlizece s FoE vcetne znacky sveta [W:X] a povelu [CB:...]."""
         if not IS_WIN:
-            return (0, "", "")
-
-        fg = self._u32.GetForegroundWindow()
-        if fg:
-            fg_title = self._get_window_title(fg)
-            m = CB_TITLE_RE.search(fg_title)
-            if m:
-                self.last_foe_hwnd = fg
-                return (fg, fg_title, m.group(1))
-
-        found_cb: list[tuple[int, str, str]] = []
-        found_foe: list[tuple[int, str]] = []
+            return []
+        fg = int(self._u32.GetForegroundWindow() or 0)
+        items: list[dict[str, Any]] = []
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _enum_cb(hwnd: int, _lparam: int) -> bool:
@@ -237,31 +236,64 @@ class Win32Controller:
             t = self._get_window_title(hwnd)
             if not t:
                 return True
-            m = CB_TITLE_RE.search(t)
-            if m:
-                found_cb.append((int(hwnd), t, m.group(1)))
-            elif "forge of empires" in t.lower():
-                found_foe.append((int(hwnd), t))
+            m_cb = CB_TITLE_RE.search(t)
+            m_w = WORLD_TAG_RE.search(t)
+            is_foe = bool(m_cb or m_w or ("forge of empires" in t.lower()))
+            if not is_foe:
+                return True
+            w_ltr = m_w.group(1) if m_w else ""
+            h_int = int(hwnd)
+            if w_ltr:
+                self.world_hwnds[w_ltr] = h_int
+            items.append(
+                {
+                    "hwnd": h_int,
+                    "title": t,
+                    "cmd": m_cb.group(1) if m_cb else "",
+                    "world": w_ltr,
+                    "foreground": h_int == fg,
+                }
+            )
             return True
 
         self._u32.EnumWindows(_enum_cb, 0)
+        items.sort(key=lambda x: (0 if x["foreground"] else 1, 0 if x["cmd"] else 1))
+        return items
 
-        if found_cb:
-            hwnd, title, cmd = found_cb[0]
-            self.last_foe_hwnd = hwnd
-            return (hwnd, title, cmd)
+    def find_foe_window(self, preferred_world: str | None = None) -> tuple[int, str, str]:
+        """Najde okno prohlizece pro zadany svet (nebo aktivni okno FoE, pokud svet neni urcen)."""
+        if not IS_WIN:
+            return (0, "", "")
 
-        if found_foe:
-            hwnd, title = found_foe[0]
-            self.last_foe_hwnd = hwnd
-            return (hwnd, title, "")
+        want = (preferred_world or "").strip().upper()
+        wins = self.list_foe_windows()
+        if not wins:
+            return (0, "", "")
 
-        if self.last_foe_hwnd and self._u32.IsWindow(wintypes.HWND(self.last_foe_hwnd)):
-            t = self._get_window_title(self.last_foe_hwnd)
-            m = CB_TITLE_RE.search(t)
-            return (self.last_foe_hwnd, t, m.group(1) if m else "")
+        if want:
+            for item in wins:
+                if item["world"] == want:
+                    self.last_foe_hwnd = item["hwnd"]
+                    return (item["hwnd"], item["title"], item["cmd"])
 
-        return (0, "", "")
+            cached_hwnd = self.world_hwnds.get(want, 0)
+            if cached_hwnd:
+                for item in wins:
+                    if item["hwnd"] == cached_hwnd and item["world"] in ("", want):
+                        self.last_foe_hwnd = item["hwnd"]
+                        return (item["hwnd"], item["title"], item["cmd"])
+
+            untagged = [item for item in wins if not item["world"]]
+            if untagged:
+                pick = untagged[0]
+                self.last_foe_hwnd = pick["hwnd"]
+                return (pick["hwnd"], pick["title"], pick["cmd"])
+
+            return (0, "", "")
+
+        pick = wins[0]
+        self.last_foe_hwnd = pick["hwnd"]
+        return (pick["hwnd"], pick["title"], pick["cmd"])
 
     def is_foe_foreground(self, hwnd: int) -> bool:
         if not IS_WIN or not hwnd:
@@ -320,8 +352,8 @@ class Win32Controller:
             except Exception:
                 pass
 
-    def launch_browser_foe(self, url: str) -> bool:
-        """Spusti Google Chrome (nebo vychozi prohlizec) na zadany svet FoE."""
+    def launch_browser_foe(self, url: str, new_window: bool = True) -> bool:
+        """Spusti Google Chrome v samostatnem novem okne (--new-window) na zvoleny svet FoE."""
         clean_url = (url or "https://cz8.forgeofempires.com/game/index").strip()
         if IS_WIN:
             candidates = [
@@ -332,12 +364,48 @@ class Win32Controller:
             for exe in candidates:
                 if os.path.isfile(exe):
                     try:
-                        subprocess.Popen([exe, "--new-window", clean_url])
+                        args = [exe, "--new-window", clean_url] if new_window else [exe, clean_url]
+                        subprocess.Popen(args)
                         return True
                     except Exception:
                         pass
         try:
-            webbrowser.open(clean_url, new=1)
+            webbrowser.open(clean_url, new=1 if new_window else 2)
             return True
+        except Exception:
+            return False
+
+    def turn_off_displays(self) -> bool:
+        """Zhasne displej notebooku i externi monitor (Wi-Fi i server zustavaji bezet na pozadi)."""
+        if not IS_WIN:
+            return False
+        try:
+            self._u32.PostMessageW(wintypes.HWND(HWND_BROADCAST), WM_SYSCOMMAND, SC_MONITORPOWER, 2)
+            return True
+        except Exception:
+            return False
+
+    def wake_displays(self) -> bool:
+        """Rozsviti zhasnuty displej pred vzdalenym bojem nebo nahledem obrazovky."""
+        if not IS_WIN:
+            return False
+        try:
+            self._u32.PostMessageW(wintypes.HWND(HWND_BROADCAST), WM_SYSCOMMAND, SC_MONITORPOWER, -1)
+            self._send_mouse_flag(MOUSEEVENTF_MOVE, 0)
+            return True
+        except Exception:
+            return False
+
+    def put_pc_to_sleep(self) -> bool:
+        """Uspi notebook do rezimu S3 Spanku (nikoliv hibernace) se zachovanim probuzeni pres Wake-on-LAN."""
+        if not IS_WIN:
+            return False
+        self.release_r()
+        self.disable_wake_lock()
+        try:
+            powr = ctypes.windll.powrprof
+            powr.SetSuspendState.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_ubyte]
+            powr.SetSuspendState.restype = ctypes.c_ubyte
+            return bool(powr.SetSuspendState(0, 0, 0))
         except Exception:
             return False
