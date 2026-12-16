@@ -14,12 +14,14 @@ from src.win32_input import IS_WIN
 from src.worlds_meta import get_world_spec, normalize_world_letter
 
 MOD_SHIFT, MOD_NOREPEAT, WM_HOTKEY = 0x0004, 0x4000, 0x0312
+KEYEVENTF_KEYUP = 0x0002
 VK_ESCAPE, VK_SPACE, VK_SHIFT = 0x1B, 0x20, 0x10
 VK_F6, VK_F7 = 0x75, 0x76
 HK_ID_F6, HK_ID_SHIFT_F7 = 201, 202
 
 KI_OFFSET_FROM_CB_X = 133
 KI_OFFSET_FROM_CB_Y = 37
+KI_BACK_TO_CITY_X, KI_BACK_TO_CITY_Y = 24, 973
 
 ACTIVE_COL_STARTS = (638, 705, 772, 839)
 ACTIVE_ROW_BAR_YS = (449, 518)
@@ -59,6 +61,14 @@ def _is_red_velvet(r: int, g: int, b: int) -> bool:
     return r >= 85 and g <= 45 and b <= 48 and (r - g) >= 62 and (r - b) >= 58
 
 
+def _is_red_ribbon(r: int, g: int, b: int) -> bool:
+    return r >= 125 and g <= 62 and b <= 62 and (r - g) >= 75 and (r - b) >= 72
+
+
+def _is_card_cream(r: int, g: int, b: int) -> bool:
+    return r >= 195 and g >= 155 and b >= 85 and (r - b) >= 35 and r >= g >= b
+
+
 def _is_wood_bar(r: int, g: int, b: int) -> bool:
     return 55 <= r <= 125 and 32 <= g <= 82 and 12 <= b <= 52 and (r - b) >= 22 and not _is_orange(r, g, b)
 
@@ -83,6 +93,8 @@ class KiAutopilot:
         self._note = "Připraveno — otevři bojový uzel v KI a stiskni F6"
         self._reward_close_x = 960
         self._reward_close_y = 701
+        self._buy_actions_close_x = 1219
+        self._buy_actions_close_y = 368
         self._art_clicks_in_open = 0
         self._pool_retry_count = 0
         self._disabled_streak = 0
@@ -292,6 +304,132 @@ class KiAutopilot:
         finally:
             u32.ReleaseDC(None, ctypes.c_void_p(hdc))
 
+    def _tap_escape_if_foe_foreground(self, hwnd: int) -> None:
+        if not IS_WIN or not hwnd:
+            return
+        if not self.engine.ctrl.is_foe_foreground(hwnd):
+            return
+        u32 = ctypes.windll.user32
+        u32.keybd_event(VK_ESCAPE, 0, 0, 0)
+        time.sleep(0.03)
+        u32.keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, 0)
+
+    def _find_buy_actions_close_btn(self) -> tuple[int, int]:
+        """Detekuje okno 'Koupit Kvantove akce' (3 karty + cervene stuhy +25%/+38%) a vrati souradnice modreho krizku [X]."""
+        sc = self.engine.scanner
+        for hy in range(330, 405, 4):
+            if not (_is_crimson(*sc.get_rgb(745, hy)) and _is_crimson(*sc.get_rgb(1155, hy))):
+                continue
+            cy_top = hy + 92
+            c1 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (750, 780, 810)) >= 2
+            c2 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (925, 955, 985)) >= 2
+            c3 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (1105, 1135, 1165)) >= 2
+            if not (c1 and c2 and c3):
+                continue
+            if not (sc.get_rgb(870, cy_top)[0] < 175 and sc.get_rgb(1050, cy_top)[0] < 175):
+                continue
+            rib2 = any(
+                _is_red_ribbon(*sc.get_rgb(rx, hy + dy))
+                for dy in (36, 46, 56, 66)
+                for rx in (998, 1012, 1026, 1035)
+            )
+            rib3 = any(
+                _is_red_ribbon(*sc.get_rgb(rx, hy + dy))
+                for dy in (36, 46, 56, 66)
+                for rx in (1178, 1192, 1206, 1215)
+            )
+            if not (rib2 and rib3):
+                continue
+            btns_ok = any(
+                _is_orange(*sc.get_rgb(775, hy + bd))
+                and _is_orange(*sc.get_rgb(960, hy + bd))
+                and _is_orange(*sc.get_rgb(1145, hy + bd))
+                for bd in (362, 368, 374, 380, 386)
+            )
+            if not btns_ok:
+                continue
+
+            bxs: list[int] = []
+            bys: list[int] = []
+            for by in range(hy - 12, hy + 24, 2):
+                for bx in range(1208, 1230, 2):
+                    r, g, b = sc.get_rgb(bx, by)
+                    if b >= r + 10 and b >= 75:
+                        bxs.append(bx)
+                        bys.append(by)
+            if len(bxs) >= 6:
+                return (int(round(sum(bxs) / len(bxs))), int(round(sum(bys) / len(bys))))
+            return (1219, hy + 5)
+        return (0, 0)
+
+    def _exit_ki_to_city_and_stop(self, hwnd: int, mx: int, my: int, reason_msg: str, from_buy_popup: bool) -> None:
+        """Bezpecne zavre okno Koupit Kvantove akce (bez nakupu), vrati se sipkou vlevo dole do mesta a vypne KI boje."""
+        with self._lock:
+            self._note = "⏳ Došly Kvantové akce — zavírám okno bez nákupu a vracím se do města..."
+
+        if from_buy_popup and self._buy_actions_close_x > 0 and self._buy_actions_close_y > 0:
+            self.engine._click_local(
+                self._buy_actions_close_x + random.randint(-2, 2),
+                self._buy_actions_close_y + random.randint(-2, 2),
+                hold_ms=22,
+            )
+            time.sleep(0.04)
+            self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
+            time.sleep(0.45)
+
+        for attempt in range(2):
+            self.engine.scanner.refresh_snapshot()
+            bx, by = self._find_buy_actions_close_btn()
+            if bx <= 0 or by <= 0:
+                break
+            if attempt == 0:
+                self.engine._click_local(bx + random.randint(-2, 2), by + random.randint(-2, 2), hold_ms=22)
+                time.sleep(0.04)
+                self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
+            else:
+                self._tap_escape_if_foe_foreground(hwnd)
+            time.sleep(0.45)
+
+        self.engine.scanner.refresh_snapshot()
+        under_st = self._classify_ki_screen()
+        if under_st == "REWARD_POPUP":
+            self.engine._click_local(self._reward_close_x, self._reward_close_y, hold_ms=22)
+            time.sleep(0.04)
+            self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
+            time.sleep(0.45)
+        elif under_st in ("NODE_DISABLED", "NODE_READY", "ARMY_MGMT"):
+            self._tap_escape_if_foe_foreground(hwnd)
+            time.sleep(0.45)
+
+        if self._probe_ki_hud_pixels(mx, my):
+            self.engine._click_local(
+                KI_BACK_TO_CITY_X + random.randint(-2, 2),
+                KI_BACK_TO_CITY_Y + random.randint(-2, 2),
+                hold_ms=24,
+            )
+            time.sleep(0.04)
+            self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
+            wait_until = time.monotonic() + 3.8
+            retried_click = False
+            while time.monotonic() < wait_until and self._running:
+                time.sleep(0.30)
+                if not self._probe_ki_hud_pixels(mx, my):
+                    break
+                if not retried_click and (wait_until - time.monotonic()) < 1.8:
+                    retried_click = True
+                    self.engine._click_local(KI_BACK_TO_CITY_X, KI_BACK_TO_CITY_Y, hold_ms=24)
+                    time.sleep(0.04)
+                    self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
+
+        still_in_ki = self._probe_ki_hud_pixels(mx, my)
+        with self._lock:
+            self._in_ki_map = still_in_ki
+            self._screen_state = "NONE"
+
+        self.engine.ctrl.beep(600, 110)
+        self.engine.ctrl.beep(420, 150)
+        self.set_active(False, reason=reason_msg, silent_beep=True)
+
     def enter_ki_from_city(self, world: str | None = None) -> str:
         """Srovna mesto na doraz RT (mimo bocni ikony) a klikne na portal Kvantovych invazi."""
         if self._nav_busy or self.engine._cb_nav_busy:
@@ -444,6 +582,11 @@ class KiAutopilot:
 
     def _classify_ki_screen(self) -> str:
         sc = self.engine.scanner
+
+        bx, by = self._find_buy_actions_close_btn()
+        if bx > 0 and by > 0:
+            self._buy_actions_close_x, self._buy_actions_close_y = bx, by
+            return "BUY_ACTIONS_POPUP"
 
         rx, ry = self._find_reward_popup_close_btn()
         if rx > 0 and ry > 0:
@@ -624,7 +767,7 @@ class KiAutopilot:
                     self._screen_state = st
                     if st != "NONE":
                         self._in_ki_map = True
-                        if st != "REWARD_POPUP":
+                        if st not in ("REWARD_POPUP", "BUY_ACTIONS_POPUP"):
                             self._ever_saw_ki_dialog = True
 
                 if st != "ARMY_MGMT":
@@ -632,6 +775,16 @@ class KiAutopilot:
                     self._pool_retry_count = 0
                 if st != "NODE_DISABLED":
                     self._disabled_streak = 0
+
+                if st == "BUY_ACTIONS_POPUP":
+                    self._exit_ki_to_city_and_stop(
+                        hwnd,
+                        mx,
+                        my,
+                        "Došly Kvantové akce — okno zavřeno bez nákupu, návrat do města",
+                        from_buy_popup=True,
+                    )
+                    continue
 
                 if st == "REWARD_POPUP":
                     with self._lock:
@@ -656,9 +809,13 @@ class KiAutopilot:
                 if st == "NODE_DISABLED":
                     self._disabled_streak += 1
                     if self._disabled_streak >= 3:
-                        self.engine.ctrl.beep(600, 110)
-                        self.engine.ctrl.beep(420, 150)
-                        self.set_active(False, reason="Došly Kvantové akce (tlačítko Boj neaktivní)", silent_beep=True)
+                        self._exit_ki_to_city_and_stop(
+                            hwnd,
+                            mx,
+                            my,
+                            "Došly Kvantové akce (Boj neaktivní) — návrat do města",
+                            from_buy_popup=False,
+                        )
                     else:
                         time.sleep(0.28)
                     continue
