@@ -62,15 +62,19 @@ def _is_red_velvet(r: int, g: int, b: int) -> bool:
 
 
 def _is_red_ribbon(r: int, g: int, b: int) -> bool:
-    return r >= 120 and g <= 66 and b <= 66 and (r - g) >= 70 and (r - b) >= 68
+    return r >= 115 and g <= 68 and b <= 68 and (r - g) >= 64 and (r - b) >= 62
 
 
-def _is_card_cream(r: int, g: int, b: int) -> bool:
-    return r >= 190 and g >= 150 and b >= 82 and (r - b) >= 32 and r >= g >= b
+def _is_buy_card_bg(r: int, g: int, b: int) -> bool:
+    return r >= 182 and g >= 138 and b >= 68 and r >= g and g >= b and (r - b) >= 14
+
+
+def _is_light_info_box(r: int, g: int, b: int) -> bool:
+    return r >= 185 and g >= 175 and b >= 145 and (r - b) >= 16
 
 
 def _is_teal_compass(r: int, g: int, b: int) -> bool:
-    return g >= 108 and b >= 82 and (g - r) >= 18
+    return g >= 105 and b >= 80 and (g - r) >= 16
 
 
 def _is_wood_bar(r: int, g: int, b: int) -> bool:
@@ -332,37 +336,46 @@ class KiAutopilot:
         u32.keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, 0)
 
     def _find_buy_actions_close_btn(self) -> tuple[int, int]:
-        """Detekuje okno 'Koupit Kvantove akce' (3 karty + stuhy +25%/+38% + pergamen/kompasy) a vrati modry krizek [X]."""
+        """Detekuje okno 'Koupit Kvantove akce' na ostrem 1920x1080 monitoru (17px pasmo pro 2px predelovniky karet) a vrati modry krizek [X]."""
         sc = self.engine.scanner
-        for hy in range(295, 435, 3):
-            if not (_is_crimson(*sc.get_rgb(745, hy)) and _is_crimson(*sc.get_rgb(1155, hy))):
+        for hy in range(295, 435, 2):
+            left_cr = any(_is_crimson(*sc.get_rgb(lx, hy)) for lx in (730, 750, 770))
+            right_cr = any(_is_crimson(*sc.get_rgb(rx, hy)) for rx in (1140, 1158, 1175))
+            if not (left_cr and right_cr):
                 continue
-            cy_top = hy + 92
-            c1 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (745, 780, 815)) >= 2
-            c2 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (920, 955, 990)) >= 2
-            c3 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (1100, 1135, 1170)) >= 2
-            if not (c1 and c2 and c3):
-                continue
-            if not (sc.get_rgb(870, cy_top)[0] < 178 and sc.get_rgb(1050, cy_top)[0] < 178):
+
+            cy_upper = hy + 60
+            cy_lower = hy + 282
+            cards_ok = False
+            for cy in (cy_upper, cy_lower):
+                if cy >= 875:
+                    continue
+                c1 = sum(_is_buy_card_bg(*sc.get_rgb(x, cy)) for x in (745, 780, 815)) >= 2
+                c2 = sum(_is_buy_card_bg(*sc.get_rgb(x, cy)) for x in (925, 960, 995)) >= 2
+                c3 = sum(_is_buy_card_bg(*sc.get_rgb(x, cy)) for x in (1105, 1140, 1175)) >= 2
+                if c1 and c2 and c3:
+                    d1 = min(sc.get_rgb(dx, cy)[0] for dx in range(864, 881))
+                    d2 = min(sc.get_rgb(dx, cy)[0] for dx in range(1044, 1061))
+                    if d1 < 135 and d2 < 135:
+                        cards_ok = True
+                        break
+            if not cards_ok:
                 continue
 
             rib2 = any(
                 _is_red_ribbon(*sc.get_rgb(rx, hy + dy))
-                for dy in (34, 42, 50, 58, 66, 74)
-                for rx in (992, 1002, 1014, 1026, 1036)
+                for dy in range(34, 80, 5)
+                for rx in range(990, 1043, 4)
             )
             rib3 = any(
                 _is_red_ribbon(*sc.get_rgb(rx, hy + dy))
-                for dy in (34, 42, 50, 58, 66, 74)
-                for rx in (1172, 1182, 1194, 1206, 1216)
+                for dy in range(34, 80, 5)
+                for rx in range(1170, 1223, 4)
             )
-            if not (rib2 and rib3):
-                continue
-
-            parch_ok = sum(
-                _is_parchment(*sc.get_rgb(px, hy + 412))
-                for px in (745, 830, 960, 1090, 1175)
-            ) >= 3
+            info_y = hy + 414
+            info_ok = info_y < 876 and (
+                sum(_is_light_info_box(*sc.get_rgb(px, info_y)) for px in (745, 830, 960, 1090, 1175)) >= 3
+            )
             compass_cards = sum(
                 any(
                     _is_teal_compass(*sc.get_rgb(cx + dx, hy + dy))
@@ -371,12 +384,25 @@ class KiAutopilot:
                 )
                 for cx in (780, 960, 1140)
             )
-            if not (parch_ok or compass_cards >= 2):
+            if not (
+                (rib2 and rib3)
+                or (info_ok and compass_cards >= 2)
+                or (rib2 and compass_cards >= 2)
+                or (rib3 and compass_cards >= 2)
+            ):
                 continue
+
+            hdr_ys = [
+                y
+                for y in range(max(230, hy - 8), min(875, hy + 28), 2)
+                if any(_is_crimson(*sc.get_rgb(lx, y)) for lx in (735, 755))
+                and any(_is_crimson(*sc.get_rgb(rx, y)) for rx in (1145, 1165))
+            ]
+            cy_hdr = int(round(sum(hdr_ys) / len(hdr_ys))) if hdr_ys else (hy + 8)
 
             bxs: list[int] = []
             bys: list[int] = []
-            for by in range(hy - 12, hy + 24, 2):
+            for by in range(max(230, cy_hdr - 12), min(875, cy_hdr + 14), 2):
                 for bx in range(1206, 1232, 2):
                     r, g, b = sc.get_rgb(bx, by)
                     if b >= r + 8 and b >= 68:
@@ -384,12 +410,6 @@ class KiAutopilot:
                         bys.append(by)
             if len(bxs) >= 5:
                 return (int(round(sum(bxs) / len(bxs))), int(round(sum(bys) / len(bys))))
-
-            hdr_ys = [
-                y for y in range(hy - 10, hy + 22, 2)
-                if _is_crimson(*sc.get_rgb(745, y)) and _is_crimson(*sc.get_rgb(1155, y))
-            ]
-            cy_hdr = int(round(sum(hdr_ys) / len(hdr_ys))) if hdr_ys else (hy + 6)
             return (1219, cy_hdr)
         return (0, 0)
 
@@ -397,29 +417,30 @@ class KiAutopilot:
         """Bezpecne zavre okno Koupit Kvantove akce (bez nakupu), vrati se sipkou vlevo dole do mesta a vypne KI boje."""
         with self._lock:
             self._note = "⏳ Došly Kvantové akce — zavírám okno bez nákupu a vracím se do města..."
+        self.engine.log("🛑 KI: Došly Kvantové akce — zavírám okno křížkem bez nákupu a odcházím do města...")
 
         if from_buy_popup and self._buy_actions_close_x > 0 and self._buy_actions_close_y > 0:
             self.engine._click_local(
                 self._buy_actions_close_x + random.randint(-2, 2),
                 self._buy_actions_close_y + random.randint(-2, 2),
-                hold_ms=22,
+                hold_ms=24,
             )
             time.sleep(0.04)
             self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
-            time.sleep(0.45)
+            time.sleep(0.48)
 
-        for attempt in range(2):
+        for attempt in range(3):
             self.engine.scanner.refresh_snapshot()
             bx, by = self._find_buy_actions_close_btn()
             if bx <= 0 or by <= 0:
                 break
-            if attempt == 0:
-                self.engine._click_local(bx + random.randint(-2, 2), by + random.randint(-2, 2), hold_ms=22)
+            if attempt < 2:
+                self.engine._click_local(bx + random.randint(-2, 2), by + random.randint(-2, 2), hold_ms=24)
                 time.sleep(0.04)
                 self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
             else:
                 self._tap_escape_if_foe_foreground(hwnd)
-            time.sleep(0.45)
+            time.sleep(0.48)
 
         self.engine.scanner.refresh_snapshot()
         under_st = self._classify_ki_screen()
@@ -427,10 +448,10 @@ class KiAutopilot:
             self.engine._click_local(self._reward_close_x, self._reward_close_y, hold_ms=22)
             time.sleep(0.04)
             self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
-            time.sleep(0.45)
+            time.sleep(0.48)
         elif under_st in ("NODE_DISABLED", "NODE_READY", "ARMY_MGMT"):
             self._tap_escape_if_foe_foreground(hwnd)
-            time.sleep(0.45)
+            time.sleep(0.48)
 
         self.engine._click_local(
             KI_BACK_TO_CITY_X + random.randint(-2, 2),
@@ -875,7 +896,26 @@ class KiAutopilot:
                     continue
 
                 if self.engine.scanner.find_modal_popup() == 1:
-                    self.engine._click_local(self.engine.scanner.modal_click_x, self.engine.scanner.modal_click_y, hold_ms=20)
+                    mcx = int(self.engine.scanner.modal_click_x)
+                    mcy = int(self.engine.scanner.modal_click_y)
+                    side_shop_btns = (
+                        235 <= mcy <= 870
+                        and 740 <= mcx <= 1180
+                        and any(_is_orange(*self.engine.scanner.get_rgb(mcx - 180, mcy + dy)) for dy in (-6, -2, 0, 2, 6))
+                        and any(_is_orange(*self.engine.scanner.get_rgb(mcx + 180, mcy + dy)) for dy in (-6, -2, 0, 2, 6))
+                    )
+                    if side_shop_btns:
+                        self._buy_actions_close_x = 1219
+                        self._buy_actions_close_y = max(300, mcy - 370)
+                        self._exit_ki_to_city_and_stop(
+                            hwnd,
+                            mx,
+                            my,
+                            "Došly Kvantové akce — blokován nákup, návrat do města",
+                            from_buy_popup=True,
+                        )
+                        continue
+                    self.engine._click_local(mcx, mcy, hold_ms=20)
                     time.sleep(0.35)
                     continue
 
