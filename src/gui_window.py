@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Moderni Windows 11 Fluent PyQt6 okno, prepinac svetu A-H, udrzba Chrome a System Tray pro PM CB Dispecer."""
+"""Moderni Windows 11 Fluent PyQt6 okno, prepinac svetu A-H, CB, KI, udrzba Chrome a System Tray."""
 
 from __future__ import annotations
 
@@ -95,6 +95,8 @@ def build_stylesheet(dark: bool) -> str:
     QPushButton:disabled {{ color: {sub}; }}
     QPushButton#btnPrimary {{ background-color: #059669; color: #ffffff; border-color: #059669; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
     QPushButton#btnPrimary[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
+    QPushButton#btnKi {{ background-color: #0d9488; color: #ffffff; border-color: #0d9488; font-weight: 700; }}
+    QPushButton#btnKi[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
     QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
     QPushButton#btnEnterCb {{ background-color: #0284c7; color: #ffffff; border-color: #0284c7; font-weight: 700; }}
     QPushButton.wdChip {{ padding: 6px 8px; font-size: 12px; font-weight: 700; }}
@@ -105,7 +107,7 @@ def build_stylesheet(dark: bool) -> str:
 
 
 class DispecerMainWindow(QMainWindow):
-    """Hlavni okno PM CB Dispecera s podporou svetu A-H, Light/Dark motivu, udrzby Chrome a System Tray."""
+    """Hlavni okno PM CB Dispecera s podporou svetu A-H, CB, KI, udrzby Chrome a System Tray."""
 
     def __init__(self, engine: Any, server: Any, app_icon: QIcon) -> None:
         super().__init__()
@@ -116,10 +118,10 @@ class DispecerMainWindow(QMainWindow):
         self._last_log_sig = ""
         self._updating_combo = False
 
-        self.setWindowTitle("PM CB Dispečer — FoE Autopilot & VPN Server")
+        self.setWindowTitle("PM CB Dispečer — FoE Autopilot (CB + KI) & VPN Server")
         self.setWindowIcon(app_icon)
-        self.setMinimumSize(640, 805)
-        self.resize(685, 840)
+        self.setMinimumSize(650, 835)
+        self.resize(695, 865)
 
         self._build_ui()
         self._setup_tray()
@@ -196,23 +198,24 @@ class DispecerMainWindow(QMainWindow):
 
         badge_row = QHBoxLayout()
         self.b_f9 = QLabel("⏸ F9: VYPNUTO")
+        self.b_ki = QLabel("⚡ KI: VYP")
         self.b_bridge = QLabel("Prohlížeč: čekám")
         self.b_att = QLabel("Oslabení: ?")
         self.b_fights = QLabel("Bojů: 0")
-        for b in (self.b_f9, self.b_bridge, self.b_att, self.b_fights):
+        for b in (self.b_f9, self.b_ki, self.b_bridge, self.b_att, self.b_fights):
             b.setProperty("class", "badge")
             badge_row.addWidget(b)
         badge_row.addStretch(1)
         hdr_lay.addLayout(badge_row)
 
-        self.lbl_status = QLabel("Připraveno — čekám na otevření Cechovních bitev.")
+        self.lbl_status = QLabel("Připraveno — čekám na otevření Cechovních bitev nebo Kvantových invazí.")
         self.lbl_status.setWordWrap(True)
         f_bold = QFont("Segoe UI", 10)
         f_bold.setBold(True)
         self.lbl_status.setFont(f_bold)
         hdr_lay.addWidget(self.lbl_status)
 
-        self.lbl_sub = QLabel("Zkratky: F9 Start/Pauza • F8 Doraz LT • F7 Kalibrace CB • Ctrl+Esc STOP")
+        self.lbl_sub = QLabel("Zkratky: F9 CB • F6 KI Automat • F8 Doraz LT • F7 CB bod • Shift+F7 KI bod • Ctrl+Esc STOP")
         self.lbl_sub.setProperty("class", "sub")
         hdr_lay.addWidget(self.lbl_sub)
         main.addWidget(hdr_card)
@@ -235,7 +238,7 @@ class DispecerMainWindow(QMainWindow):
         self.btn_enter_cb.clicked.connect(
             lambda: threading.Thread(target=self.engine.enter_cb_from_city, daemon=True).start()
         )
-        self.btn_calib_cb = QPushButton("🎯 Kalibrovat budovu CB (F7)")
+        self.btn_calib_cb = QPushButton("🎯 Kalibrace CB (F7)")
         self.btn_calib_cb.clicked.connect(
             lambda: threading.Thread(target=self.engine.calibrate_cb_building, daemon=True).start()
         )
@@ -243,10 +246,23 @@ class DispecerMainWindow(QMainWindow):
         r_cb.addWidget(self.btn_calib_cb, 1)
         act_lay.addLayout(r_cb)
 
+        r_ki = QHBoxLayout()
+        self.btn_ki_auto = QPushButton("⚡ Zapnout KI Automat (F6)")
+        self.btn_ki_auto.setObjectName("btnKi")
+        self.btn_ki_auto.clicked.connect(self._toggle_ki_auto)
+        self.btn_enter_ki = QPushButton("🌀 Vstoupit do KI")
+        self.btn_enter_ki.clicked.connect(self._enter_ki_async)
+        self.btn_calib_ki = QPushButton("🎯 KI bod (Shift+F7)")
+        self.btn_calib_ki.clicked.connect(self._calibrate_ki_async)
+        r_ki.addWidget(self.btn_ki_auto, 2)
+        r_ki.addWidget(self.btn_enter_ki, 2)
+        r_ki.addWidget(self.btn_calib_ki, 1)
+        act_lay.addLayout(r_ki)
+
         r2 = QHBoxLayout()
         self.btn_wake = QPushButton("🌐 Probudit / Spustit aktivní svět")
         self.btn_wake.clicked.connect(lambda: self.engine.wake_or_launch_foe())
-        self.btn_lt = QPushButton("🧭 Srovnat mapu na LT (F8)")
+        self.btn_lt = QPushButton("🧭 Srovnat mapu CB na LT (F8)")
         self.btn_lt.clicked.connect(
             lambda: threading.Thread(target=self.engine.align_map_lt_manual, daemon=True).start()
         )
@@ -361,9 +377,9 @@ class DispecerMainWindow(QMainWindow):
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.app_icon, self)
-        self.tray.setToolTip("PM CB Dispečer — FoE Autopilot")
+        self.tray.setToolTip("PM CB Dispečer — FoE Autopilot (CB + KI)")
         menu = QMenu()
-        act_f9 = QAction("▶ Zapnout / Pozastavit F9", self)
+        act_f9 = QAction("▶ Zapnout / Pozastavit CB (F9)", self)
         act_f9.triggered.connect(lambda: self.engine.set_auto_toggle(None, from_remote=True))
         menu.addAction(act_f9)
         act_enter = QAction("⚔️ Vstoupit do CB z města", self)
@@ -371,6 +387,12 @@ class DispecerMainWindow(QMainWindow):
             lambda: threading.Thread(target=self.engine.enter_cb_from_city, daemon=True).start()
         )
         menu.addAction(act_enter)
+        act_ki = QAction("⚡ Zapnout / Pozastavit KI Automat (F6)", self)
+        act_ki.triggered.connect(self._toggle_ki_auto)
+        menu.addAction(act_ki)
+        act_enter_ki = QAction("🌀 Vstoupit do KI z města", self)
+        act_enter_ki.triggered.connect(self._enter_ki_async)
+        menu.addAction(act_enter_ki)
         act_restart = QAction("🔄 Restartovat FoE v Chrome (→ CB)", self)
         act_restart.triggered.connect(self._trigger_tray_browser_restart)
         menu.addAction(act_restart)
@@ -391,6 +413,22 @@ class DispecerMainWindow(QMainWindow):
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
+    def _toggle_ki_auto(self) -> None:
+        ki = getattr(self.engine, "ki", None)
+        if ki is not None:
+            ki.set_active(None, world=self.engine.active_world)
+            self.refresh_ui()
+
+    def _enter_ki_async(self) -> None:
+        ki = getattr(self.engine, "ki", None)
+        if ki is not None:
+            threading.Thread(target=ki.enter_ki_from_city, args=(self.engine.active_world,), daemon=True).start()
+
+    def _calibrate_ki_async(self) -> None:
+        ki = getattr(self.engine, "ki", None)
+        if ki is not None:
+            threading.Thread(target=ki.calibrate_ki_portal, args=(self.engine.active_world,), daemon=True).start()
+
     def _on_extra_world_picked(self, idx: int) -> None:
         if self._updating_combo or idx <= 0:
             return
@@ -409,9 +447,7 @@ class DispecerMainWindow(QMainWindow):
 
     def _confirm_restart_browser(self) -> None:
         wd = getattr(self.engine, "watchdog", None)
-        if wd is None:
-            return
-        if wd.get_status_dict().get("restarting"):
+        if wd is None or wd.get_status_dict().get("restarting"):
             return
         act_spec = get_world_spec(self.engine.active_world)
         ans = QMessageBox.question(
@@ -482,7 +518,9 @@ class DispecerMainWindow(QMainWindow):
         s = self.engine.get_status_snapshot()
         t = s.get("telemetry") or {}
         wd = s.get("watchdog") or {}
+        ki = s.get("ki") or {}
         on = bool(s.get("autoToggle"))
+        ki_on = bool(ki.get("active"))
         cfg = s.get("config") or {}
         act_w = str(s.get("activeWorld") or "H")
         act_spec = get_world_spec(act_w)
@@ -510,6 +548,9 @@ class DispecerMainWindow(QMainWindow):
         self.btn_new_win.setText(f"🪟 Nové okno ({act_spec['czCode']})")
 
         self.b_f9.setText("🟢 F9: ZAPNUTO" if on else "⏸ F9: VYPNUTO")
+        ki_fights = int(ki.get("sessionFights") or 0)
+        self.b_ki.setText(f"🟢 KI: ZAP ({ki_fights})" if ki_on else f"⚡ KI: VYP ({ki_fights})")
+
         if s.get("bridgeOnline"):
             self.b_bridge.setText(f"🔗 Most: {t.get('worldLabel') or act_spec['title']}")
         elif s.get("foeWindowFound"):
@@ -522,14 +563,19 @@ class DispecerMainWindow(QMainWindow):
         sea = f" • 🏁 {t['seasonRemainingTxt']}" if t.get("seasonRemainingTxt") else ""
         self.b_att.setText(f"Oslabení: {att}/{lim}{sea}")
         camps = f" • 🏰 {t['sessionCampsBuilt']}" if t.get("sessionCampsBuilt") else ""
-        self.b_fights.setText(f"Bojů: {t.get('sessionFights') or 0}{camps}")
+        self.b_fights.setText(f"CB bojů: {t.get('sessionFights') or 0}{camps}")
 
-        self.lbl_status.setText(str(t.get("statusText") or s.get("engineNote") or s.get("cmd")))
+        if ki_on:
+            self.lbl_status.setText(str(ki.get("note") or "⚡ KI Automat běží (filtr Artilerie + 10/10 zdraví)"))
+        else:
+            self.lbl_status.setText(str(t.get("statusText") or s.get("engineNote") or s.get("cmd")))
+
         mon = s.get("monitor") or {}
         fg_txt = "v popředí" if s.get("foeForeground") else ("na pozadí" if s.get("foeWindowFound") else "neběží")
         cb_xy = f"{cfg.get('cb_entry_x', 1353)},{cfg.get('cb_entry_y', 342)}"
+        ki_xy = f"{ki.get('kiEntryX', 1486)},{ki.get('kiEntryY', 379)}"
         self.lbl_sub.setText(
-            f"{act_spec['title']}: {fg_txt} • CB bod ({cb_xy}) • Monitor ({mon.get('x', 0)},{mon.get('y', 0)}) • {s.get('cmd')}"
+            f"{act_spec['title']}: {fg_txt} • CB ({cb_xy}) • KI ({ki_xy}) • Monitor ({mon.get('x', 0)},{mon.get('y', 0)}) • {s.get('cmd')}"
         )
 
         iv_min = int(wd.get("intervalMin", cfg.get("watchdog_interval_min", 60)) or 0)
@@ -576,6 +622,19 @@ class DispecerMainWindow(QMainWindow):
         else:
             self.btn_f9.setText(f"⏸ Pozastavit F9 ({act_spec['title']})" if on else f"▶ Zapnout F9 ({act_spec['title']})")
 
+        if (self.btn_ki_auto.property("armed") == "true") != ki_on:
+            self.btn_ki_auto.setProperty("armed", "true" if ki_on else "false")
+            self.btn_ki_auto.setText("⏸ Pozastavit KI (F6)" if ki_on else "⚡ Zapnout KI Automat (F6)")
+            self.btn_ki_auto.style().unpolish(self.btn_ki_auto)
+            self.btn_ki_auto.style().polish(self.btn_ki_auto)
+        else:
+            self.btn_ki_auto.setText("⏸ Pozastavit KI (F6)" if ki_on else "⚡ Zapnout KI Automat (F6)")
+        self.btn_ki_auto.setToolTip(str(ki.get("note") or ""))
+
+        in_ki = bool(ki.get("inKiMap"))
+        self.btn_enter_ki.setText(f"✅ Mapa KI ({act_spec['title']})" if in_ki else f"🌀 Vstoupit do KI ({act_spec['title']})")
+        self.btn_calib_ki.setToolTip(f"Aktuální bod portálu KI po srovnání na RT: {ki_xy} (Shift+F7)")
+
         in_cb = bool(s.get("inCbMap"))
         self.btn_enter_cb.setText(
             f"✅ Mapa CB otevřená ({act_spec['title']})" if in_cb else f"⚔️ Vstoupit do CB ({act_spec['title']})"
@@ -605,7 +664,7 @@ class DispecerMainWindow(QMainWindow):
         self.hide()
         self.tray.showMessage(
             "PM CB Dispečer běží na pozadí",
-            "Server pro mobilní APK i klávesy F9/F7 zůstávají aktivní v liště u hodin.",
+            "Server pro mobilní APK i klávesy F9/F6/F7 zůstávají aktivní v liště u hodin.",
             QSystemTrayIcon.MessageIcon.Information,
             2200,
         )

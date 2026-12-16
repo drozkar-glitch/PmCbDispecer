@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""HTML, PWA Service Worker a 3D SVG sablona pro mobilni webovy dispecink vice svetu FoE pres Wi-Fi a VPN."""
+"""HTML, PWA Service Worker a 3D SVG sablona pro mobilni webovy dispecink CB + KI pres Wi-Fi a VPN."""
 
 FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <defs>
@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v4';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v5';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -112,7 +112,10 @@ body {
 .lim-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 8px 0; }
 .lim-grid label { display: block; font-size: 11px; color: var(--sub); font-weight: 600; margin-bottom: 4px; }
 .inp { width: 100%; padding: 8px; border-radius: 9px; border: 1px solid var(--brd); background: var(--inp); color: var(--text); font-weight: 700; }
-#preview-img { width: 100%; border-radius: 10px; border: 1px solid var(--brd); margin-top: 8px; display: none; }
+.prev-wrap { position: relative; margin-top: 8px; display: none; }
+#preview-img { width: 100%; display: block; border-radius: 10px; border: 1px solid var(--brd); user-select: none; -webkit-user-drag: none; }
+#preview-img.clickable { border: 2px solid var(--warn); cursor: crosshair; }
+.tap-dot { position: absolute; width: 18px; height: 18px; border-radius: 50%; border: 2px solid #fff; background: rgba(245,158,11,0.75); transform: translate(-50%,-50%); pointer-events: none; display: none; }
 .foot { text-align: center; font-size: 12px; color: var(--sub); padding: 8px 0 14px; }
 </style>
 </head>
@@ -145,6 +148,7 @@ body {
 <div class="card">
   <div class="badges">
     <span class="badge" id="b-auto">F9: VYPNUTO</span>
+    <span class="badge" id="b-ki">⚡ KI: VYP</span>
     <span class="badge" id="b-att">Oslabení: ?</span>
     <span class="badge" id="b-season" style="display:none"></span>
     <span class="badge" id="b-fights">Bojů: 0</span>
@@ -163,6 +167,18 @@ body {
     <button class="btn" id="btn-wake">🌐 Probudit FoE</button>
     <button class="btn" id="btn-lt">🧭 Srovnat (LT)</button>
   </div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
+    <b style="font-size:13px;">🌀 Kvantové invaze (KI • Artilerie)</b>
+    <span class="badge" id="b-ki-fights">KI bojů: 0</span>
+  </div>
+  <div class="grid2" style="margin-bottom:7px;">
+    <button class="btn btn-main" id="btn-ki-toggle">⚡ Zapnout KI (F6)</button>
+    <button class="btn btn-acc" id="btn-enter-ki">🌀 Vstoupit do KI</button>
+  </div>
+  <div class="sub" id="ki-note">Otevři bojový uzel v KI (nebo ťukni v náhledu níže) a zapni KI Automat.</div>
 </div>
 
 <div class="card">
@@ -208,8 +224,15 @@ body {
   </div>
   <button class="btn" id="btn-restart-foe" style="margin-bottom:8px;">🔄 Restartovat FoE hned (→ CB)</button>
   <div class="sub" id="wd-note" style="margin-bottom:8px;"></div>
-  <button class="btn" id="btn-prev">📺 Živý náhled obrazovky PC</button>
-  <img id="preview-img" alt="Náhled FoE">
+  <div class="grid2">
+    <button class="btn" id="btn-prev">📺 Živý náhled PC</button>
+    <button class="btn" id="btn-remote-arm" style="display:none;">👆 Klik do PC: VYP</button>
+  </div>
+  <div class="prev-wrap" id="prev-wrap">
+    <img id="preview-img" alt="Náhled FoE">
+    <span class="tap-dot" id="tap-dot"></span>
+  </div>
+  <div class="sub" id="click-note" style="margin-top:6px;display:none;"></div>
 </div>
 
 <div class="foot">© 2026 Created by Pavel Mareš</div>
@@ -218,7 +241,7 @@ body {
 const PRIMARY_W = [{l:'A',c:'cz1'},{l:'B',c:'cz2'},{l:'H',c:'cz8'}];
 const EXTRA_W = [{l:'C',c:'cz3'},{l:'D',c:'cz4'},{l:'E',c:'cz5'},{l:'F',c:'cz6'},{l:'G',c:'cz7'}];
 let selectedWorld = localStorage.getItem('pmcb_sel_world') || 'H';
-let syncedFirst = false, showExtraW = false, showPreview = false, lastState = null, editingInputs = false;
+let syncedFirst = false, showExtraW = false, showPreview = false, remoteClickArmed = false, lastState = null, editingInputs = false;
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
@@ -248,13 +271,15 @@ applyTheme(localStorage.getItem('pmcb_vpn_theme') || 'auto');
 
 async function postAction(payload) {
   try {
-    await fetch('/api/action', {
+    const r = await fetch('/api/action', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
     });
+    const j = await r.json().catch(() => ({}));
     await refreshStatus();
-  } catch (_) {}
+    return j;
+  } catch (_) { return {}; }
 }
 
 function pickWorld(ltr) {
@@ -274,6 +299,8 @@ document.getElementById('btn-stop').onclick = () => postAction({action: 'emergen
 document.getElementById('btn-enter-cb').onclick = () => postAction({action: 'enter_cb', world: selectedWorld});
 document.getElementById('btn-wake').onclick = () => postAction({action: 'wake_foe', world: selectedWorld});
 document.getElementById('btn-lt').onclick = () => postAction({action: 'align_lt', world: selectedWorld});
+document.getElementById('btn-ki-toggle').onclick = () => postAction({action: 'toggle_ki', world: selectedWorld});
+document.getElementById('btn-enter-ki').onclick = () => postAction({action: 'enter_ki', world: selectedWorld});
 document.getElementById('btn-mode').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
 document.getElementById('btn-unl').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {ignoreLimits: !Boolean(lastState?.telemetry?.ignoreLimits)}});
 document.getElementById('btn-camps').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {autoBuildCamps: !Boolean(lastState?.telemetry?.autoBuildCamps)}});
@@ -300,12 +327,56 @@ document.getElementById('btn-restart-foe').onclick = () => {
     postAction({action: 'restart_browser_now', world: selectedWorld});
   }
 };
+
+const prevWrap = document.getElementById('prev-wrap');
+const prevImg = document.getElementById('preview-img');
+const btnRemoteArm = document.getElementById('btn-remote-arm');
+const clickNote = document.getElementById('click-note');
+const tapDot = document.getElementById('tap-dot');
+
+function syncRemoteArmUi() {
+  btnRemoteArm.style.display = showPreview ? 'block' : 'none';
+  clickNote.style.display = (showPreview && remoteClickArmed) ? 'block' : 'none';
+  btnRemoteArm.textContent = remoteClickArmed ? '👆 Klik do PC: ZAP' : '👆 Klik do PC: VYP';
+  btnRemoteArm.classList.toggle('active', remoteClickArmed);
+  prevImg.classList.toggle('clickable', remoteClickArmed);
+  if (showPreview && remoteClickArmed && !clickNote.textContent) {
+    clickNote.textContent = 'Ťukni do náhledu pro kliknutí myší na PC (např. na uzel v KI).';
+  }
+}
+
 document.getElementById('btn-prev').onclick = () => {
   showPreview = !showPreview;
-  const img = document.getElementById('preview-img');
-  img.style.display = showPreview ? 'block' : 'none';
-  if (showPreview) img.src = '/api/screenshot.jpg?t=' + Date.now();
+  if (!showPreview) remoteClickArmed = false;
+  prevWrap.style.display = showPreview ? 'block' : 'none';
+  document.getElementById('btn-prev').classList.toggle('active', showPreview);
+  syncRemoteArmUi();
+  if (showPreview) prevImg.src = '/api/screenshot.jpg?t=' + Date.now();
 };
+
+btnRemoteArm.onclick = () => {
+  remoteClickArmed = !remoteClickArmed;
+  syncRemoteArmUi();
+};
+
+prevImg.addEventListener('click', async (ev) => {
+  if (!showPreview || !remoteClickArmed) return;
+  const rect = prevImg.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+  const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+  tapDot.style.left = (nx * 100) + '%';
+  tapDot.style.top = (ny * 100) + '%';
+  tapDot.style.display = 'block';
+  setTimeout(() => { tapDot.style.display = 'none'; }, 650);
+  clickNote.textContent = '👆 Odesílám klik na PC...';
+  const res = await postAction({action: 'remote_click', world: selectedWorld, nx, ny});
+  if (res && res.x !== undefined) {
+    clickNote.textContent = `👆 Kliknuto na PC: X=${res.x}, Y=${res.y}`;
+  }
+  setTimeout(() => { if (showPreview) prevImg.src = '/api/screenshot.jpg?t=' + Date.now(); }, 320);
+  setTimeout(() => { if (showPreview) prevImg.src = '/api/screenshot.jpg?t=' + Date.now(); }, 900);
+});
 
 function renderWorldButtons(worldsArr) {
   const wMap = {};
@@ -331,15 +402,21 @@ async function refreshStatus() {
     if (!syncedFirst && s.activeWorld) { selectedWorld = s.activeWorld; syncedFirst = true; }
     const t = s.telemetry || {};
     const wd = s.watchdog || {};
+    const ki = s.ki || {};
     const on = Boolean(s.autoToggle);
+    const kiOn = Boolean(ki.active);
 
-    document.getElementById('dot').className = 'dot ' + (on ? 'ok' : (s.foeWindowFound ? 'warn' : 'err'));
+    document.getElementById('dot').className = 'dot ' + ((on || kiOn) ? 'ok' : (s.foeWindowFound ? 'warn' : 'err'));
     document.getElementById('hdr-title').textContent = `CB Dispečer • Svět ${selectedWorld}`;
     renderWorldButtons(s.worlds);
 
     const bAuto = document.getElementById('b-auto');
     bAuto.textContent = on ? '🟢 F9: ZAPNUTO' : '⏸ F9: VYPNUTO';
     bAuto.className = 'badge ' + (on ? 'ok' : 'warn');
+
+    const bKi = document.getElementById('b-ki');
+    bKi.textContent = kiOn ? '🟢 KI: ZAPNUTO' : '⏸ KI: VYP';
+    bKi.className = 'badge ' + (kiOn ? 'ok' : '');
 
     const att = (t.attrition !== undefined && t.attrition !== null) ? t.attrition : '?';
     const lim = t.ignoreLimits ? '∞' : (t.maxAttrition ?? '?');
@@ -354,9 +431,10 @@ async function refreshStatus() {
     }
 
     document.getElementById('b-fights').textContent = `Bojů: ${t.sessionFights || 0}`;
-    document.getElementById('st-main').textContent = t.statusText || s.engineNote || s.cmd;
+    document.getElementById('st-main').textContent = kiOn ? (ki.note || '⚡ KI Automat běží') : (t.statusText || s.engineNote || s.cmd);
     const winInfo = s.foeWindowFound ? (s.foeForeground ? 'Okno v popředí' : 'Okno na pozadí') : 'Okno neběží';
-    document.getElementById('st-sub').textContent = `Svět ${selectedWorld} • ${winInfo} • ${s.inCbMap ? 'Mapa CB' : 'Město'} • ${s.cmd}`;
+    const mapTxt = ki.inKiMap ? 'Mapa KI' : (s.inCbMap ? 'Mapa CB' : 'Město');
+    document.getElementById('st-sub').textContent = `Svět ${selectedWorld} • ${winInfo} • ${mapTxt} • ${s.cmd}`;
 
     const btnF9 = document.getElementById('btn-f9');
     btnF9.textContent = on ? '⏸ Pozastavit F9' : '▶ Zapnout F9';
@@ -364,6 +442,16 @@ async function refreshStatus() {
     document.getElementById('btn-enter-cb').textContent = s.inCbMap
       ? `✅ Mapa CB otevřená (Svět ${selectedWorld})`
       : `⚔️ Vstoupit do CB z města (Svět ${selectedWorld})`;
+
+    const btnKi = document.getElementById('btn-ki-toggle');
+    btnKi.textContent = kiOn ? '⏸ Pozastavit KI (F6)' : '⚡ Zapnout KI (F6)';
+    btnKi.classList.toggle('armed', kiOn);
+    document.getElementById('btn-enter-ki').textContent = ki.inKiMap
+      ? `✅ Mapa KI otevřená (${selectedWorld})`
+      : `🌀 Vstoupit do KI (${selectedWorld})`;
+    document.getElementById('b-ki-fights').textContent = `KI bojů: ${ki.sessionFights || 0}`;
+    document.getElementById('b-ki-fights').className = 'badge ' + (kiOn ? 'ok' : '');
+    if (ki.note) document.getElementById('ki-note').textContent = ki.note;
 
     document.getElementById('btn-mode').textContent = t.fightUnmarked ? '🗺️ Cíl: VŠECHNY OTEVŘENÉ' : '🎯 Cíl: JEN TERČE';
     document.getElementById('btn-unl').textContent = t.ignoreLimits ? '♾️ Bez limitů: ZAP' : '♾️ Bez limitů: VYP';
@@ -414,7 +502,7 @@ async function refreshStatus() {
 
 setInterval(refreshStatus, 850);
 setInterval(() => {
-  if (showPreview) document.getElementById('preview-img').src = '/api/screenshot.jpg?t=' + Date.now();
+  if (showPreview) prevImg.src = '/api/screenshot.jpg?t=' + Date.now();
 }, 1600);
 refreshStatus();
 </script>

@@ -303,6 +303,7 @@ jobs:
                   onProg(100, "Aplikace " + AppMeta.AppName + " byla čistě odinstalována.");
               }
           #endif
+
               [STAThread]
               public static void Main(string[] args) {
                   bool silent = false;

@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Vstupni bod aplikace PM CB Dispecer (Windows 11 Autopilot + lokalni VPN server pro FoE CB)."""
+"""Vstupni bod aplikace PM CB Dispecer (Windows 11 Autopilot CB + KI + lokalni VPN server pro FoE)."""
 
 from __future__ import annotations
 
@@ -65,6 +65,7 @@ def main() -> int:
     from src.autopilot_engine import AutopilotEngine
     from src.browser_watchdog import BrowserWatchdog
     from src.gui_window import DispecerMainWindow
+    from src.ki_autopilot import KiAutopilot
     from src.server_api import LocalDispatchServer
 
     app = QApplication(sys.argv)
@@ -79,6 +80,7 @@ def main() -> int:
 
     engine = AutopilotEngine()
     watchdog = BrowserWatchdog(engine)
+    ki_auto = KiAutopilot(engine)
     port = int(engine.config.get("port") or 17580)
 
     if is_port_already_active(port):
@@ -103,11 +105,13 @@ def main() -> int:
     engine.log(f"VPN web server bezi na portu {bound_port} ({', '.join(server.get_lan_urls())})")
     engine.start()
     watchdog.start()
+    ki_auto.start()
 
     win = DispecerMainWindow(engine, server, app_icon)
     win.show()
 
     exit_code = app.exec()
+    ki_auto.shutdown()
     watchdog.shutdown()
     server.shutdown()
     engine.shutdown()

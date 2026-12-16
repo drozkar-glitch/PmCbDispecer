@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Lokalni HTTP dispecer a Chrome PWA server pro most 127.0.0.1, spravu svetu A-H, udrzbu Chrome a mobilni APK."""
+"""Lokalni HTTP dispecer a Chrome PWA server pro most 127.0.0.1, spravu svetu A-H, CB, KI, udrzbu Chrome a mobilni APK."""
 
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ def _build_pwa_manifest() -> dict[str, Any]:
         "id": "/",
         "name": "PM CB Dispečer",
         "short_name": "CB Dispečer",
-        "description": "Dálkový dispečink více světů FoE Cechovních bitev přes domácí Wi-Fi a VPN.",
+        "description": "Dálkový dispečink více světů FoE Cechovních bitev a Kvantových invazí přes domácí Wi-Fi a VPN.",
         "lang": "cs",
         "start_url": "/",
         "scope": "/",
@@ -277,6 +277,7 @@ class LocalDispatchServer:
                     act = str(data.get("action") or "")
                     w_arg = str(data.get("world") or "").strip() or None
                     wd = getattr(engine_ref, "watchdog", None)
+                    ki = getattr(engine_ref, "ki", None)
 
                     if act == "select_world":
                         chosen = engine_ref.select_world(w_arg, focus_window=bool(data.get("focusWindow", True)))
@@ -320,6 +321,52 @@ class LocalDispatchServer:
                     if act == "align_lt":
                         threading.Thread(target=engine_ref.align_map_lt_manual, args=(w_arg,), daemon=True).start()
                         self._reply_json({"ok": True})
+                        return
+                    if act == "enter_ki":
+                        if ki is not None:
+                            threading.Thread(target=ki.enter_ki_from_city, args=(w_arg,), daemon=True).start()
+                            self._reply_json({"ok": True, "result": "entering_ki"})
+                        else:
+                            self._reply_json({"ok": False, "error": "KI module unavailable"}, code=503)
+                        return
+                    if act == "calibrate_ki":
+                        if ki is not None:
+                            threading.Thread(target=ki.calibrate_ki_portal, args=(w_arg,), daemon=True).start()
+                            self._reply_json({"ok": True, "result": "calibrating_ki"})
+                        else:
+                            self._reply_json({"ok": False, "error": "KI module unavailable"}, code=503)
+                        return
+                    if act == "toggle_ki":
+                        if ki is not None:
+                            st_ki = ki.set_active(None, world=w_arg)
+                            self._reply_json({"ok": True, "kiActive": st_ki, "ki": ki.get_status_dict(w_arg)})
+                        else:
+                            self._reply_json({"ok": False, "error": "KI module unavailable"}, code=503)
+                        return
+                    if act == "set_ki":
+                        if ki is not None:
+                            st_ki = ki.set_active(bool(data.get("enabled")), world=w_arg)
+                            self._reply_json({"ok": True, "kiActive": st_ki, "ki": ki.get_status_dict(w_arg)})
+                        else:
+                            self._reply_json({"ok": False, "error": "KI module unavailable"}, code=503)
+                        return
+                    if act == "remote_click":
+                        try:
+                            nx = float(data.get("nx", 0.5))
+                            ny = float(data.get("ny", 0.5))
+                        except Exception:
+                            nx, ny = 0.5, 0.5
+                        if ki is not None:
+                            res_rc = ki.perform_remote_click(nx, ny, world=w_arg)
+                            self._reply_json(res_rc)
+                        else:
+                            hwnd, _, _ = engine_ref.ctrl.find_foe_window(engine_ref.resolve_world(w_arg))
+                            mx, my, mw, mh = engine_ref.ctrl.get_monitor_rect(hwnd)
+                            lx = max(2, min(mw - 3, int(round(max(0.0, min(1.0, nx)) * mw))))
+                            ly = max(2, min(mh - 3, int(round(max(0.0, min(1.0, ny)) * mh))))
+                            engine_ref.ctrl.wake_displays()
+                            engine_ref.ctrl.click_at(mx + lx, my + ly, hold_ms=22)
+                            self._reply_json({"ok": True, "x": lx, "y": ly})
                         return
                     if act == "browser_patch":
                         patch = data.get("patch")
