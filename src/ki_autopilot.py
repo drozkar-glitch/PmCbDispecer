@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Kvantove invaze (KI) — vstup z mesta pres RT, kalibrace Shift+F7, KI automat uzlu (F6) a dalkovy klik."""
+"""Kvantove invaze (KI) — vstup z mesta pres RT, kalibrace Shift+F7, KI automat uzlu (F6), odmeny a dalkovy klik."""
 
 from __future__ import annotations
 
@@ -55,8 +55,16 @@ def _is_crimson(r: int, g: int, b: int) -> bool:
     return 55 <= r <= 168 and 12 <= g <= 70 and 5 <= b <= 60 and (r - g) >= 30 and (r - b) >= 35
 
 
+def _is_red_velvet(r: int, g: int, b: int) -> bool:
+    return r >= 85 and g <= 45 and b <= 48 and (r - g) >= 62 and (r - b) >= 58
+
+
+def _is_wood_bar(r: int, g: int, b: int) -> bool:
+    return 55 <= r <= 125 and 32 <= g <= 82 and 12 <= b <= 52 and (r - b) >= 22 and not _is_orange(r, g, b)
+
+
 class KiAutopilot:
-    """Stavovy automat Kvantovych invazi s pixelovou vymenou Artilerie (10/10 zdravi, 0 diamantu) a dalkovym klikem."""
+    """Stavovy automat Kvantovych invazi s pixelovou vymenou Artilerie (10/10 zdravi, 0 diamantu), odmenami a dalkovym klikem."""
 
     def __init__(self, engine: Any) -> None:
         self.engine = engine
@@ -73,6 +81,8 @@ class KiAutopilot:
         self._in_ki_map = False
         self._screen_state = "NONE"
         self._note = "Připraveno — otevři bojový uzel v KI a stiskni F6"
+        self._reward_close_x = 960
+        self._reward_close_y = 701
         self._art_clicks_in_open = 0
         self._pool_retry_count = 0
         self._disabled_streak = 0
@@ -400,8 +410,46 @@ class KiAutopilot:
         finally:
             self._calib_busy = False
 
+    def _find_reward_popup_close_btn(self) -> tuple[int, int]:
+        """Rozpozna okno 'Tve odmeny' (cervena sametova opona + pergamen + tlacitko Zavrit) i pri vice radcich odmen."""
+        sc = self.engine.scanner
+        hit_ys: list[int] = []
+        for sy in range(640, 845, 3):
+            if not (_is_orange(*sc.get_rgb(912, sy)) and _is_orange(*sc.get_rgb(1008, sy))):
+                continue
+            if not (_is_wood_bar(*sc.get_rgb(820, sy)) and _is_wood_bar(*sc.get_rgb(1100, sy))):
+                continue
+            py = sy - 65
+            if py < 300:
+                continue
+            parch_margins = sum(_is_parchment(*sc.get_rgb(px, py)) for px in (715, 760, 1160, 1205))
+            if parch_margins < 3:
+                continue
+            left_drape = any(
+                _is_red_velvet(*sc.get_rgb(cx, cy))
+                for cy in (sy, sy + 12, sy + 24, min(875, sy + 32))
+                for cx in (660, 682)
+            )
+            right_drape = any(
+                _is_red_velvet(*sc.get_rgb(cx, cy))
+                for cy in (sy, sy + 12, sy + 24, min(875, sy + 32))
+                for cx in (1238, 1260)
+            )
+            if left_drape and right_drape:
+                hit_ys.append(sy)
+
+        if len(hit_ys) >= 2:
+            return (960, int(round(sum(hit_ys) / len(hit_ys))))
+        return (0, 0)
+
     def _classify_ki_screen(self) -> str:
         sc = self.engine.scanner
+
+        rx, ry = self._find_reward_popup_close_btn()
+        if rx > 0 and ry > 0:
+            self._reward_close_x, self._reward_close_y = rx, ry
+            return "REWARD_POPUP"
+
         w2_rows = 0
         for sy in range(814, 833, 3):
             g_ok = sum(_is_green(*sc.get_rgb(sx, sy)) for sx in (715, 775, 840)) >= 2
@@ -576,13 +624,26 @@ class KiAutopilot:
                     self._screen_state = st
                     if st != "NONE":
                         self._in_ki_map = True
-                        self._ever_saw_ki_dialog = True
+                        if st != "REWARD_POPUP":
+                            self._ever_saw_ki_dialog = True
 
                 if st != "ARMY_MGMT":
                     self._art_clicks_in_open = 0
                     self._pool_retry_count = 0
                 if st != "NODE_DISABLED":
                     self._disabled_streak = 0
+
+                if st == "REWARD_POPUP":
+                    with self._lock:
+                        rx, ry = self._reward_close_x, self._reward_close_y
+                        if self._last_result_ok_at > 0 or self._ever_saw_ki_dialog:
+                            self._last_result_ok_at = now
+                        self._note = "🎁 Odměna v KI vybrána — zavírám okno Tvé odměny..."
+                    self.engine._click_local(rx + random.randint(-18, 18), ry + random.randint(-3, 3), hold_ms=22)
+                    time.sleep(0.035)
+                    self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
+                    time.sleep(0.42)
+                    continue
 
                 if st == "NODE_READY":
                     self._last_result_ok_at = 0.0
