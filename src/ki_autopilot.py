@@ -62,11 +62,15 @@ def _is_red_velvet(r: int, g: int, b: int) -> bool:
 
 
 def _is_red_ribbon(r: int, g: int, b: int) -> bool:
-    return r >= 125 and g <= 62 and b <= 62 and (r - g) >= 75 and (r - b) >= 72
+    return r >= 120 and g <= 66 and b <= 66 and (r - g) >= 70 and (r - b) >= 68
 
 
 def _is_card_cream(r: int, g: int, b: int) -> bool:
-    return r >= 195 and g >= 155 and b >= 85 and (r - b) >= 35 and r >= g >= b
+    return r >= 190 and g >= 150 and b >= 82 and (r - b) >= 32 and r >= g >= b
+
+
+def _is_teal_compass(r: int, g: int, b: int) -> bool:
+    return g >= 108 and b >= 82 and (g - r) >= 18
 
 
 def _is_wood_bar(r: int, g: int, b: int) -> bool:
@@ -277,7 +281,7 @@ class KiAutopilot:
         return {"ok": True, "world": target_world, "x": lx, "y": ly}
 
     def _probe_ki_hud_pixels(self, mx: int, my: int) -> bool:
-        """Overi charakteristickou horni a spodni listu mapy KI mimo stredovy vyrez (4 pixely pres GDI)."""
+        """Overi horni a spodni listu mapy KI pres GDI — funguje pri plnem i zcela prazdnem teplomeru Kvantovych akci."""
         if not IS_WIN:
             return False
         u32 = ctypes.windll.user32
@@ -292,15 +296,28 @@ class KiAutopilot:
                     return (0, 0, 0)
                 return (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
 
-            r_qa, g_qa, b_qa = _px(185, 136)
-            if not (r_qa <= 26 and 20 <= g_qa <= 54 and 10 <= b_qa <= 36 and g_qa > r_qa):
-                return False
             ko_hits = 0
             for kx in (70, 110, 150):
                 rk, gk, bk = _px(kx, 955)
-                if 92 <= rk <= 152 and 58 <= gk <= 110 and 14 <= bk <= 54 and (rk - bk) >= 55:
+                if 82 <= rk <= 162 and 48 <= gk <= 118 and 10 <= bk <= 60 and (rk - bk) >= 45:
                     ko_hits += 1
-            return ko_hits >= 2
+            if ko_hits < 2:
+                return False
+
+            teal_bar = any(
+                (r <= 34 and 18 <= g <= 125 and 8 <= b <= 95 and g > r)
+                for (r, g, b) in (_px(185, 136), _px(185, 140), _px(185, 144))
+            )
+            if teal_bar:
+                return True
+
+            r_tr, g_tr, b_tr = _px(215, 136)
+            empty_track = 10 <= r_tr <= 46 and 5 <= g_tr <= 34 and b_tr <= 24 and r_tr >= g_tr
+            banner_hits = sum(
+                (42 <= r <= 118 and 10 <= g <= 54 and 4 <= b <= 40 and (r - g) >= 22)
+                for (r, g, b) in (_px(185, 168), _px(215, 168), _px(245, 168))
+            )
+            return empty_track and banner_hits >= 2
         finally:
             u32.ReleaseDC(None, ctypes.c_void_p(hdc))
 
@@ -315,51 +332,65 @@ class KiAutopilot:
         u32.keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, 0)
 
     def _find_buy_actions_close_btn(self) -> tuple[int, int]:
-        """Detekuje okno 'Koupit Kvantove akce' (3 karty + cervene stuhy +25%/+38%) a vrati souradnice modreho krizku [X]."""
+        """Detekuje okno 'Koupit Kvantove akce' (3 karty + stuhy +25%/+38% + pergamen/kompasy) a vrati modry krizek [X]."""
         sc = self.engine.scanner
-        for hy in range(330, 405, 4):
+        for hy in range(295, 435, 3):
             if not (_is_crimson(*sc.get_rgb(745, hy)) and _is_crimson(*sc.get_rgb(1155, hy))):
                 continue
             cy_top = hy + 92
-            c1 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (750, 780, 810)) >= 2
-            c2 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (925, 955, 985)) >= 2
-            c3 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (1105, 1135, 1165)) >= 2
+            c1 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (745, 780, 815)) >= 2
+            c2 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (920, 955, 990)) >= 2
+            c3 = sum(_is_card_cream(*sc.get_rgb(x, cy_top)) for x in (1100, 1135, 1170)) >= 2
             if not (c1 and c2 and c3):
                 continue
-            if not (sc.get_rgb(870, cy_top)[0] < 175 and sc.get_rgb(1050, cy_top)[0] < 175):
+            if not (sc.get_rgb(870, cy_top)[0] < 178 and sc.get_rgb(1050, cy_top)[0] < 178):
                 continue
+
             rib2 = any(
                 _is_red_ribbon(*sc.get_rgb(rx, hy + dy))
-                for dy in (36, 46, 56, 66)
-                for rx in (998, 1012, 1026, 1035)
+                for dy in (34, 42, 50, 58, 66, 74)
+                for rx in (992, 1002, 1014, 1026, 1036)
             )
             rib3 = any(
                 _is_red_ribbon(*sc.get_rgb(rx, hy + dy))
-                for dy in (36, 46, 56, 66)
-                for rx in (1178, 1192, 1206, 1215)
+                for dy in (34, 42, 50, 58, 66, 74)
+                for rx in (1172, 1182, 1194, 1206, 1216)
             )
             if not (rib2 and rib3):
                 continue
-            btns_ok = any(
-                _is_orange(*sc.get_rgb(775, hy + bd))
-                and _is_orange(*sc.get_rgb(960, hy + bd))
-                and _is_orange(*sc.get_rgb(1145, hy + bd))
-                for bd in (362, 368, 374, 380, 386)
+
+            parch_ok = sum(
+                _is_parchment(*sc.get_rgb(px, hy + 412))
+                for px in (745, 830, 960, 1090, 1175)
+            ) >= 3
+            compass_cards = sum(
+                any(
+                    _is_teal_compass(*sc.get_rgb(cx + dx, hy + dy))
+                    for dy in (155, 168, 182, 195)
+                    for dx in (-22, -8, 8, 22)
+                )
+                for cx in (780, 960, 1140)
             )
-            if not btns_ok:
+            if not (parch_ok or compass_cards >= 2):
                 continue
 
             bxs: list[int] = []
             bys: list[int] = []
             for by in range(hy - 12, hy + 24, 2):
-                for bx in range(1208, 1230, 2):
+                for bx in range(1206, 1232, 2):
                     r, g, b = sc.get_rgb(bx, by)
-                    if b >= r + 10 and b >= 75:
+                    if b >= r + 8 and b >= 68:
                         bxs.append(bx)
                         bys.append(by)
-            if len(bxs) >= 6:
+            if len(bxs) >= 5:
                 return (int(round(sum(bxs) / len(bxs))), int(round(sum(bys) / len(bys))))
-            return (1219, hy + 5)
+
+            hdr_ys = [
+                y for y in range(hy - 10, hy + 22, 2)
+                if _is_crimson(*sc.get_rgb(745, y)) and _is_crimson(*sc.get_rgb(1155, y))
+            ]
+            cy_hdr = int(round(sum(hdr_ys) / len(hdr_ys))) if hdr_ys else (hy + 6)
+            return (1219, cy_hdr)
         return (0, 0)
 
     def _exit_ki_to_city_and_stop(self, hwnd: int, mx: int, my: int, reason_msg: str, from_buy_popup: bool) -> None:
@@ -401,25 +432,25 @@ class KiAutopilot:
             self._tap_escape_if_foe_foreground(hwnd)
             time.sleep(0.45)
 
-        if self._probe_ki_hud_pixels(mx, my):
-            self.engine._click_local(
-                KI_BACK_TO_CITY_X + random.randint(-2, 2),
-                KI_BACK_TO_CITY_Y + random.randint(-2, 2),
-                hold_ms=24,
-            )
-            time.sleep(0.04)
-            self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
-            wait_until = time.monotonic() + 3.8
-            retried_click = False
-            while time.monotonic() < wait_until and self._running:
-                time.sleep(0.30)
-                if not self._probe_ki_hud_pixels(mx, my):
-                    break
-                if not retried_click and (wait_until - time.monotonic()) < 1.8:
-                    retried_click = True
-                    self.engine._click_local(KI_BACK_TO_CITY_X, KI_BACK_TO_CITY_Y, hold_ms=24)
-                    time.sleep(0.04)
-                    self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
+        self.engine._click_local(
+            KI_BACK_TO_CITY_X + random.randint(-2, 2),
+            KI_BACK_TO_CITY_Y + random.randint(-2, 2),
+            hold_ms=24,
+        )
+        time.sleep(0.04)
+        self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
+
+        wait_until = time.monotonic() + 3.8
+        retried_click = False
+        while time.monotonic() < wait_until and self._running:
+            time.sleep(0.30)
+            if not self._probe_ki_hud_pixels(mx, my):
+                break
+            if not retried_click and (wait_until - time.monotonic()) < 1.8:
+                retried_click = True
+                self.engine._click_local(KI_BACK_TO_CITY_X, KI_BACK_TO_CITY_Y, hold_ms=24)
+                time.sleep(0.04)
+                self.engine._move_local(SAFE_PARK_X, SAFE_PARK_Y)
 
         still_in_ki = self._probe_ki_hud_pixels(mx, my)
         with self._lock:
