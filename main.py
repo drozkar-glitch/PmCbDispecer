@@ -64,6 +64,7 @@ def main() -> int:
 
     from src.autopilot_engine import AutopilotEngine
     from src.browser_watchdog import BrowserWatchdog
+    from src.cb_trial_starter import CbTrialStarter
     from src.gui_window import DispecerMainWindow
     from src.ki_autopilot import KiAutopilot
     from src.server_api import LocalDispatchServer
@@ -81,6 +82,7 @@ def main() -> int:
     engine = AutopilotEngine()
     watchdog = BrowserWatchdog(engine)
     ki_auto = KiAutopilot(engine)
+    cb_trial = CbTrialStarter(engine)
     port = int(engine.config.get("port") or 17580)
 
     if is_port_already_active(port):
@@ -106,11 +108,13 @@ def main() -> int:
     engine.start()
     watchdog.start()
     ki_auto.start()
+    cb_trial.start()
 
     win = DispecerMainWindow(engine, server, app_icon)
     win.show()
 
     exit_code = app.exec()
+    cb_trial.shutdown()
     ki_auto.shutdown()
     watchdog.shutdown()
     server.shutdown()

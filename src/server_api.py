@@ -278,6 +278,7 @@ class LocalDispatchServer:
                     w_arg = str(data.get("world") or "").strip() or None
                     wd = getattr(engine_ref, "watchdog", None)
                     ki = getattr(engine_ref, "ki", None)
+                    cbt = getattr(engine_ref, "cb_trial", None)
 
                     if act == "select_world":
                         chosen = engine_ref.select_world(w_arg, focus_window=bool(data.get("focusWindow", True)))
@@ -309,6 +310,27 @@ class LocalDispatchServer:
                             url=str(data.get("url") or "").strip() or None,
                         )
                         self._reply_json({"ok": True, "result": res_w})
+                        return
+                    if act == "save_cb_trial":
+                        if cbt is not None:
+                            ltr, tr = cbt.save_world_trial(w_arg, data.get("trial"))
+                            self._reply_json({"ok": True, "world": ltr, "trial": tr, "cbTrial": cbt.get_status_dict()})
+                        else:
+                            self._reply_json({"ok": False, "error": "CB Trial starter unavailable"}, code=503)
+                        return
+                    if act == "arm_cb_trial":
+                        if cbt is not None:
+                            st_cbt = cbt.arm(w_arg, data.get("trial"))
+                            self._reply_json({"ok": True, "cbTrial": st_cbt})
+                        else:
+                            self._reply_json({"ok": False, "error": "CB Trial starter unavailable"}, code=503)
+                        return
+                    if act == "disarm_cb_trial":
+                        if cbt is not None:
+                            st_cbt = cbt.disarm(reason="Zrušeno uživatelem")
+                            self._reply_json({"ok": True, "cbTrial": st_cbt})
+                        else:
+                            self._reply_json({"ok": False, "error": "CB Trial starter unavailable"}, code=503)
                         return
                     if act == "enter_cb":
                         threading.Thread(target=engine_ref.enter_cb_from_city, args=(w_arg,), daemon=True).start()

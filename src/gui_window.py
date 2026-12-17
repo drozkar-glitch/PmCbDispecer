@@ -97,6 +97,8 @@ def build_stylesheet(dark: bool) -> str:
     QPushButton#btnPrimary[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
     QPushButton#btnKi {{ background-color: #0d9488; color: #ffffff; border-color: #0d9488; font-weight: 700; }}
     QPushButton#btnKi[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
+    QPushButton#btnCbTrial {{ background-color: #059669; color: #ffffff; border-color: #059669; font-weight: 700; padding: 7px 13px; }}
+    QPushButton#btnCbTrial[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
     QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
     QPushButton#btnEnterCb {{ background-color: #0284c7; color: #ffffff; border-color: #0284c7; font-weight: 700; }}
     QPushButton.wdChip {{ padding: 6px 8px; font-size: 12px; font-weight: 700; }}
@@ -117,11 +119,13 @@ class DispecerMainWindow(QMainWindow):
         self._force_quit = False
         self._last_log_sig = ""
         self._updating_combo = False
+        self._updating_cbt_ui = False
+        self._last_server_cbt_sig: tuple[str, int] | None = None
 
         self.setWindowTitle("PM CB Dispečer — FoE Autopilot (CB + KI) & VPN Server")
         self.setWindowIcon(app_icon)
-        self.setMinimumSize(650, 835)
-        self.resize(695, 865)
+        self.setMinimumSize(655, 865)
+        self.resize(705, 925)
 
         self._build_ui()
         self._setup_tray()
@@ -198,13 +202,15 @@ class DispecerMainWindow(QMainWindow):
 
         badge_row = QHBoxLayout()
         self.b_f9 = QLabel("⏸ F9: VYPNUTO")
+        self.b_cbt = QLabel("🎯 Start CB: H (50)")
         self.b_ki = QLabel("⚡ KI: VYP")
         self.b_bridge = QLabel("Prohlížeč: čekám")
         self.b_att = QLabel("Oslabení: ?")
         self.b_fights = QLabel("Bojů: 0")
-        for b in (self.b_f9, self.b_ki, self.b_bridge, self.b_att, self.b_fights):
+        for b in (self.b_f9, self.b_cbt, self.b_ki, self.b_bridge, self.b_att, self.b_fights):
             b.setProperty("class", "badge")
             badge_row.addWidget(b)
+        self.b_cbt.setVisible(False)
         badge_row.addStretch(1)
         hdr_lay.addLayout(badge_row)
 
@@ -281,6 +287,49 @@ class DispecerMainWindow(QMainWindow):
             r3.addWidget(b, 1)
         act_lay.addLayout(r3)
         main.addWidget(act_card)
+
+        cbt_card, cbt_lay = self._make_card()
+        cbt_top = QHBoxLayout()
+        lbl_cbt_t = QLabel("🎯 Start kola CB & Zkouška (1–50)")
+        lbl_cbt_t.setProperty("class", "secTitle")
+        cbt_top.addWidget(lbl_cbt_t, 1)
+        self.lbl_cbt_badge = QLabel("⏸ VYPNUTO")
+        self.lbl_cbt_badge.setProperty("class", "badge")
+        cbt_top.addWidget(self.lbl_cbt_badge)
+        cbt_lay.addLayout(cbt_top)
+
+        cbt_row = QHBoxLayout()
+        cbt_row.addWidget(QLabel("Svět:"))
+        self.cmb_cbt_world = QComboBox()
+        for spec in sorted(FOE_WORLDS, key=lambda w: (0 if w["letter"] == "H" else 1, w["letter"])):
+            self.cmb_cbt_world.addItem(f"{spec['title']} ({spec['czCode']})", spec["letter"])
+        self.cmb_cbt_world.currentIndexChanged.connect(self._on_cbt_world_changed)
+        cbt_row.addWidget(self.cmb_cbt_world)
+
+        cbt_row.addWidget(QLabel("Zkouška:"))
+        self.sp_cbt_trial = QSpinBox()
+        self.sp_cbt_trial.setRange(1, 50)
+        self.sp_cbt_trial.setValue(50)
+        self.sp_cbt_trial.setFixedWidth(68)
+        cbt_row.addWidget(self.sp_cbt_trial)
+
+        self.btn_cbt_save = QPushButton("💾 Uložit")
+        self.btn_cbt_save.clicked.connect(self._save_cb_trial)
+        cbt_row.addWidget(self.btn_cbt_save)
+
+        self.btn_cbt_arm = QPushButton("🎯 Zapnout start CB")
+        self.btn_cbt_arm.setObjectName("btnCbTrial")
+        self.btn_cbt_arm.clicked.connect(self._toggle_cb_trial)
+        cbt_row.addWidget(self.btn_cbt_arm, 1)
+        cbt_lay.addLayout(cbt_row)
+
+        self.lbl_cbt_note = QLabel(
+            "Před 8:00 zkontroluje/restartuje Chrome (vyčistí cache), počká na start CB (i po 8:05), nastaví zkoušku a předá do F9."
+        )
+        self.lbl_cbt_note.setProperty("class", "sub")
+        self.lbl_cbt_note.setWordWrap(True)
+        cbt_lay.addWidget(self.lbl_cbt_note)
+        main.addWidget(cbt_card)
 
         cfg_card, cfg_lay = self._make_card()
         lbl_vpn_t = QLabel("📱 Mobilní dispečink (Wi-Fi / MikroTik VPN), Obrazovka & Údržba Chrome")
@@ -387,6 +436,9 @@ class DispecerMainWindow(QMainWindow):
             lambda: threading.Thread(target=self.engine.enter_cb_from_city, daemon=True).start()
         )
         menu.addAction(act_enter)
+        act_cbt = QAction("🎯 Zapnout / Zrušit Start kola CB & Zkoušku", self)
+        act_cbt.triggered.connect(self._toggle_cb_trial)
+        menu.addAction(act_cbt)
         act_ki = QAction("⚡ Zapnout / Pozastavit KI Automat (F6)", self)
         act_ki.triggered.connect(self._toggle_ki_auto)
         menu.addAction(act_ki)
@@ -412,6 +464,46 @@ class DispecerMainWindow(QMainWindow):
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+
+    def _selected_cbt_world(self) -> str:
+        idx = self.cmb_cbt_world.currentIndex()
+        ltr = str(self.cmb_cbt_world.itemData(idx) or "H").strip()
+        return ltr or "H"
+
+    def _on_cbt_world_changed(self, idx: int) -> None:
+        if self._updating_cbt_ui or idx < 0:
+            return
+        ltr = str(self.cmb_cbt_world.itemData(idx) or "H").strip() or "H"
+        cbt = getattr(self.engine, "cb_trial", None)
+        if cbt is not None:
+            self._updating_cbt_ui = True
+            self.sp_cbt_trial.setValue(int(cbt.get_world_trial(ltr)))
+            self._updating_cbt_ui = False
+
+    def _save_cb_trial(self) -> None:
+        cbt = getattr(self.engine, "cb_trial", None)
+        if cbt is None:
+            return
+        ltr = self._selected_cbt_world()
+        tr = int(self.sp_cbt_trial.value())
+        saved_w, saved_tr = cbt.save_world_trial(ltr, tr)
+        self._last_server_cbt_sig = (saved_w, saved_tr)
+        spec = get_world_spec(saved_w)
+        self.engine.log(f"💾 Uložena Zkouška {saved_tr} pro {spec['title']} ({spec['czCode']})")
+        self.refresh_ui()
+
+    def _toggle_cb_trial(self) -> None:
+        cbt = getattr(self.engine, "cb_trial", None)
+        if cbt is None:
+            return
+        if cbt.armed:
+            cbt.disarm(reason="Zrušeno uživatelem z PC")
+        else:
+            ltr = self._selected_cbt_world()
+            tr = int(self.sp_cbt_trial.value())
+            st = cbt.arm(ltr, tr)
+            self._last_server_cbt_sig = (str(st.get("targetWorld") or ltr), int(st.get("trial") or tr))
+        self.refresh_ui()
 
     def _toggle_ki_auto(self) -> None:
         ki = getattr(self.engine, "ki", None)
@@ -519,8 +611,10 @@ class DispecerMainWindow(QMainWindow):
         t = s.get("telemetry") or {}
         wd = s.get("watchdog") or {}
         ki = s.get("ki") or {}
+        cbt = s.get("cbTrial") or {}
         on = bool(s.get("autoToggle"))
         ki_on = bool(ki.get("active"))
+        cbt_on = bool(cbt.get("armed"))
         cfg = s.get("config") or {}
         act_w = str(s.get("activeWorld") or "H")
         act_spec = get_world_spec(act_w)
@@ -565,7 +659,44 @@ class DispecerMainWindow(QMainWindow):
         camps = f" • 🏰 {t['sessionCampsBuilt']}" if t.get("sessionCampsBuilt") else ""
         self.b_fights.setText(f"CB bojů: {t.get('sessionFights') or 0}{camps}")
 
-        if ki_on:
+        cbt_w = str(cbt.get("targetWorld") or "H")
+        cbt_tr = int(cbt.get("trial") or 50)
+        self.b_cbt.setVisible(cbt_on)
+        if cbt_on:
+            self.b_cbt.setText(f"🎯 Start CB: {cbt_w} (Zk. {cbt_tr})")
+
+        srv_sig = (cbt_w, cbt_tr)
+        if (
+            self._last_server_cbt_sig != srv_sig
+            and not self.sp_cbt_trial.hasFocus()
+            and not self.cmb_cbt_world.hasFocus()
+        ) or cbt_on:
+            self._updating_cbt_ui = True
+            idx_cbt = self.cmb_cbt_world.findData(cbt_w)
+            if idx_cbt >= 0:
+                self.cmb_cbt_world.setCurrentIndex(idx_cbt)
+            self.sp_cbt_trial.setValue(cbt_tr)
+            self._updating_cbt_ui = False
+            self._last_server_cbt_sig = srv_sig
+
+        self.cmb_cbt_world.setEnabled(not cbt_on)
+        self.sp_cbt_trial.setEnabled(not cbt_on)
+        self.btn_cbt_save.setEnabled(not cbt_on)
+        self.lbl_cbt_badge.setText(f"🟢 AKTIVNÍ ({cbt_w} • Zk. {cbt_tr})" if cbt_on else "⏸ VYPNUTO")
+        if cbt.get("note"):
+            self.lbl_cbt_note.setText(str(cbt["note"]))
+
+        if (self.btn_cbt_arm.property("armed") == "true") != cbt_on:
+            self.btn_cbt_arm.setProperty("armed", "true" if cbt_on else "false")
+            self.btn_cbt_arm.setText("⏹ Zrušit start CB" if cbt_on else "🎯 Zapnout start CB")
+            self.btn_cbt_arm.style().unpolish(self.btn_cbt_arm)
+            self.btn_cbt_arm.style().polish(self.btn_cbt_arm)
+        else:
+            self.btn_cbt_arm.setText("⏹ Zrušit start CB" if cbt_on else "🎯 Zapnout start CB")
+
+        if cbt_on:
+            self.lbl_status.setText(str(cbt.get("note") or "🎯 Čekám na start kola CB a nastavení zkoušky..."))
+        elif ki_on:
             self.lbl_status.setText(str(ki.get("note") or "⚡ KI Automat běží (filtr Artilerie + 10/10 zdraví)"))
         else:
             self.lbl_status.setText(str(t.get("statusText") or s.get("engineNote") or s.get("cmd")))

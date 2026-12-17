@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v5';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v6';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -148,6 +148,7 @@ body {
 <div class="card">
   <div class="badges">
     <span class="badge" id="b-auto">F9: VYPNUTO</span>
+    <span class="badge" id="b-cbt" style="display:none">🎯 Start CB</span>
     <span class="badge" id="b-ki">⚡ KI: VYP</span>
     <span class="badge" id="b-att">Oslabení: ?</span>
     <span class="badge" id="b-season" style="display:none"></span>
@@ -167,6 +168,37 @@ body {
     <button class="btn" id="btn-wake">🌐 Probudit FoE</button>
     <button class="btn" id="btn-lt">🧭 Srovnat (LT)</button>
   </div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
+    <b style="font-size:13px;">🎯 Start kola CB &amp; Zkouška (1–50)</b>
+    <span class="badge" id="b-cbt-state">⏸ VYPNUTO</span>
+  </div>
+  <div class="grid2" style="margin-bottom:8px;">
+    <div>
+      <label style="display:block;font-size:11px;color:var(--sub);font-weight:600;margin-bottom:4px;">Svět pro start CB</label>
+      <select class="inp" id="sel-cbt-world">
+        <option value="H">Svět H (cz8)</option>
+        <option value="A">Svět A (cz1)</option>
+        <option value="B">Svět B (cz2)</option>
+        <option value="C">Svět C (cz3)</option>
+        <option value="D">Svět D (cz4)</option>
+        <option value="E">Svět E (cz5)</option>
+        <option value="F">Svět F (cz6)</option>
+        <option value="G">Svět G (cz7)</option>
+      </select>
+    </div>
+    <div>
+      <label style="display:block;font-size:11px;color:var(--sub);font-weight:600;margin-bottom:4px;">Zkouška (1–50)</label>
+      <input type="number" class="inp" id="in-cbt-trial" min="1" max="50" value="50">
+    </div>
+  </div>
+  <div class="grid2" style="margin-bottom:7px;">
+    <button class="btn" id="btn-cbt-save">💾 Uložit zkoušku</button>
+    <button class="btn btn-main" id="btn-cbt-arm">🎯 Zapnout start CB</button>
+  </div>
+  <div class="sub" id="cbt-note">Před 8:00 zkontroluje/restartuje Chrome (vyčistí cache), počká na start CB (i po 8:05), nastaví zkoušku a předá do F9.</div>
 </div>
 
 <div class="card">
@@ -263,6 +295,12 @@ function applyTheme(mode) {
 document.querySelectorAll('[data-m]').forEach(b => b.onclick = () => applyTheme(b.dataset.m));
 applyTheme(localStorage.getItem('pmcb_vpn_theme') || 'auto');
 
+let editingCbt = false, cbtSyncedOnce = false;
+['sel-cbt-world', 'in-cbt-trial'].forEach(id => {
+  const el = document.getElementById(id);
+  el.addEventListener('focus', () => editingCbt = true);
+  el.addEventListener('blur', () => setTimeout(() => editingCbt = false, 1200));
+});
 ['in-pen', 'in-att', 'in-mar'].forEach(id => {
   const el = document.getElementById(id);
   el.addEventListener('focus', () => editingInputs = true);
@@ -299,6 +337,32 @@ document.getElementById('btn-stop').onclick = () => postAction({action: 'emergen
 document.getElementById('btn-enter-cb').onclick = () => postAction({action: 'enter_cb', world: selectedWorld});
 document.getElementById('btn-wake').onclick = () => postAction({action: 'wake_foe', world: selectedWorld});
 document.getElementById('btn-lt').onclick = () => postAction({action: 'align_lt', world: selectedWorld});
+document.getElementById('sel-cbt-world').onchange = (ev) => {
+  const w = ev.target.value || 'H';
+  const byW = lastState?.cbTrial?.trialsByWorld || {};
+  if (byW[w] !== undefined) document.getElementById('in-cbt-trial').value = byW[w];
+};
+document.getElementById('btn-cbt-save').onclick = () => {
+  editingCbt = false;
+  const w = document.getElementById('sel-cbt-world').value || 'H';
+  const tr = Math.max(1, Math.min(50, Number(document.getElementById('in-cbt-trial').value) || 50));
+  document.getElementById('in-cbt-trial').value = tr;
+  postAction({action: 'save_cb_trial', world: w, trial: tr});
+};
+document.getElementById('btn-cbt-arm').onclick = () => {
+  editingCbt = false;
+  const armed = Boolean(lastState?.cbTrial?.armed);
+  if (armed) {
+    postAction({action: 'disarm_cb_trial'});
+  } else {
+    const w = document.getElementById('sel-cbt-world').value || 'H';
+    const tr = Math.max(1, Math.min(50, Number(document.getElementById('in-cbt-trial').value) || 50));
+    document.getElementById('in-cbt-trial').value = tr;
+    selectedWorld = w;
+    localStorage.setItem('pmcb_sel_world', w);
+    postAction({action: 'arm_cb_trial', world: w, trial: tr});
+  }
+};
 document.getElementById('btn-ki-toggle').onclick = () => postAction({action: 'toggle_ki', world: selectedWorld});
 document.getElementById('btn-enter-ki').onclick = () => postAction({action: 'enter_ki', world: selectedWorld});
 document.getElementById('btn-mode').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
@@ -403,10 +467,12 @@ async function refreshStatus() {
     const t = s.telemetry || {};
     const wd = s.watchdog || {};
     const ki = s.ki || {};
+    const cbt = s.cbTrial || {};
     const on = Boolean(s.autoToggle);
     const kiOn = Boolean(ki.active);
+    const cbtOn = Boolean(cbt.armed);
 
-    document.getElementById('dot').className = 'dot ' + ((on || kiOn) ? 'ok' : (s.foeWindowFound ? 'warn' : 'err'));
+    document.getElementById('dot').className = 'dot ' + ((on || kiOn || cbtOn) ? 'ok' : (s.foeWindowFound ? 'warn' : 'err'));
     document.getElementById('hdr-title').textContent = `CB Dispečer • Svět ${selectedWorld}`;
     renderWorldButtons(s.worlds);
 
@@ -431,7 +497,7 @@ async function refreshStatus() {
     }
 
     document.getElementById('b-fights').textContent = `Bojů: ${t.sessionFights || 0}`;
-    document.getElementById('st-main').textContent = kiOn ? (ki.note || '⚡ KI Automat běží') : (t.statusText || s.engineNote || s.cmd);
+    document.getElementById('st-main').textContent = cbtOn ? (cbt.note || '🎯 Čekám na start kola CB...') : (kiOn ? (ki.note || '⚡ KI Automat běží') : (t.statusText || s.engineNote || s.cmd));
     const winInfo = s.foeWindowFound ? (s.foeForeground ? 'Okno v popředí' : 'Okno na pozadí') : 'Okno neběží';
     const mapTxt = ki.inKiMap ? 'Mapa KI' : (s.inCbMap ? 'Mapa CB' : 'Město');
     document.getElementById('st-sub').textContent = `Svět ${selectedWorld} • ${winInfo} • ${mapTxt} • ${s.cmd}`;
@@ -442,6 +508,30 @@ async function refreshStatus() {
     document.getElementById('btn-enter-cb').textContent = s.inCbMap
       ? `✅ Mapa CB otevřená (Svět ${selectedWorld})`
       : `⚔️ Vstoupit do CB z města (Svět ${selectedWorld})`;
+
+    const bCbtTop = document.getElementById('b-cbt');
+    if (cbtOn) {
+      bCbtTop.style.display = 'inline-block';
+      bCbtTop.className = 'badge ok';
+      bCbtTop.textContent = `🎯 Start CB: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`;
+    } else {
+      bCbtTop.style.display = 'none';
+    }
+    const bCbtState = document.getElementById('b-cbt-state');
+    bCbtState.textContent = cbtOn ? `🟢 AKTIVNÍ (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})` : '⏸ VYPNUTO';
+    bCbtState.className = 'badge ' + (cbtOn ? 'ok' : '');
+    if (!editingCbt && (!cbtSyncedOnce || cbtOn)) {
+      if (cbt.targetWorld) document.getElementById('sel-cbt-world').value = cbt.targetWorld;
+      if (cbt.trial !== undefined) document.getElementById('in-cbt-trial').value = cbt.trial;
+      cbtSyncedOnce = true;
+    }
+    document.getElementById('sel-cbt-world').disabled = cbtOn;
+    document.getElementById('in-cbt-trial').disabled = cbtOn;
+    document.getElementById('btn-cbt-save').disabled = cbtOn;
+    const btnCbtArm = document.getElementById('btn-cbt-arm');
+    btnCbtArm.textContent = cbtOn ? '⏹ Zrušit start CB' : '🎯 Zapnout start CB';
+    btnCbtArm.classList.toggle('armed', cbtOn);
+    if (cbt.note) document.getElementById('cbt-note').textContent = cbt.note;
 
     const btnKi = document.getElementById('btn-ki-toggle');
     btnKi.textContent = kiOn ? '⏸ Pozastavit KI (F6)' : '⚡ Zapnout KI (F6)';
@@ -454,7 +544,7 @@ async function refreshStatus() {
     if (ki.note) document.getElementById('ki-note').textContent = ki.note;
 
     document.getElementById('btn-mode').textContent = t.fightUnmarked ? '🗺️ Cíl: VŠECHNY OTEVŘENÉ' : '🎯 Cíl: JEN TERČE';
-    document.getElementById('btn-unl').textContent = t.ignoreLimits ? '♾️ Bez limitů: ZAP' : '♾️ Bez limitů: VYP';
+    document.getElementById('btn-unl').onclick && (document.getElementById('btn-unl').textContent = t.ignoreLimits ? '♾️ Bez limitů: ZAP' : '♾️ Bez limitů: VYP');
     document.getElementById('btn-camps').textContent = t.autoBuildCamps ? '🏰 Oblehy: ZAP' : '🏰 Oblehy: VYP';
 
     if (!editingInputs && s.bridgeOnline) {
