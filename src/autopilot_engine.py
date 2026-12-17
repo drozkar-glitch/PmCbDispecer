@@ -257,7 +257,91 @@ class AutopilotEngine(AutopilotActionsMixin):
                 self.ctrl.wake_displays()
                 self._sync_monitor_for_hwnd(hwnd)
                 self.ctrl.bring_to_foreground(hwnd)
+            else:
+                _, tel_at = self._get_world_tel_pair(ltr)
+                if (time.time() - tel_at) < 8.5:
+                    threading.Thread(
+                        target=self.ensure_world_window_ready,
+                        args=(ltr, False, False),
+                        daemon=True,
+                    ).start()
         return ltr
+
+    def ensure_world_window_ready(
+        self,
+        world: str | None = None,
+        launch_if_missing: bool = False,
+        wait_city_load: bool = False,
+        custom_url: str | None = None,
+    ) -> tuple[int, bool]:
+        """Najde okno [W:X], pripadne prepne zalozku pres Ctrl+Tab nebo spusti nove okno pro dany svet."""
+        ltr = self.resolve_world(world)
+        spec = get_world_spec(ltr)
+
+        hwnd, _, _ = self.ctrl.find_foe_window(ltr)
+        if hwnd:
+            self.ctrl.wake_displays()
+            self._sync_monitor_for_hwnd(hwnd)
+            self.ctrl.bring_to_foreground(hwnd)
+            return hwnd, False
+
+        _, tel_at = self._get_world_tel_pair(ltr)
+        if (time.time() - tel_at) < 8.5:
+            self.ctrl.wake_displays()
+            tab_h, _, _ = self.ctrl.switch_chrome_tab_to_world(ltr)
+            if tab_h:
+                self._sync_monitor_for_hwnd(tab_h)
+                self.ctrl.bring_to_foreground(tab_h)
+                self.log(f"Prepnuta zalozka Chrome na {spec['title']} ({spec['czCode']})")
+                return tab_h, False
+
+        if not launch_if_missing:
+            return 0, False
+
+        self.ctrl.wake_displays()
+        existing_hwnds = {w["hwnd"] for w in self.ctrl.list_foe_windows()}
+        launch_epoch = time.time()
+        target_url = (custom_url or "").strip() or get_world_url(ltr)
+        self.ctrl.launch_browser_foe(target_url, new_window=True)
+        self.log(f"Spoustim {spec['title']} ({spec['czCode']}) v novem maximalizovanem okne Chrome...")
+
+        new_hwnd, bridge_ready, maximized_early = 0, False, False
+        first_seen_at = 0.0
+        deadline = time.monotonic() + 28.0
+        while time.monotonic() < deadline and self._running:
+            time.sleep(0.45)
+            for w in self.ctrl.list_foe_windows():
+                if w["world"] == ltr or (w["hwnd"] not in existing_hwnds and w["world"] in ("", ltr)):
+                    new_hwnd = int(w["hwnd"])
+                    self.ctrl.world_hwnds[ltr] = new_hwnd
+                    if first_seen_at <= 0.0:
+                        first_seen_at = time.monotonic()
+                    break
+            if new_hwnd and not maximized_early:
+                self.ctrl.ensure_maximized(new_hwnd)
+                maximized_early = True
+            if self._get_world_tel_pair(ltr)[1] >= launch_epoch:
+                bridge_ready = True
+                if new_hwnd:
+                    break
+            if new_hwnd and not wait_city_load:
+                break
+            if new_hwnd and first_seen_at > 0.0 and (time.monotonic() - first_seen_at) >= 13.0:
+                break
+
+        if not new_hwnd:
+            new_hwnd, _, _ = self.ctrl.find_foe_window(ltr)
+        if new_hwnd:
+            self._sync_monitor_for_hwnd(new_hwnd)
+            self.ctrl.bring_to_foreground(new_hwnd)
+            if wait_city_load and self._running:
+                settle_s = 7.5 if bridge_ready else 5.5
+                self.log(f"Cekam na dokresleni mesta ({spec['title']})...")
+                end_settle = time.monotonic() + settle_s
+                while time.monotonic() < end_settle and self._running:
+                    time.sleep(0.35)
+                self.ctrl.bring_to_foreground(new_hwnd)
+        return new_hwnd, True
 
     def open_world_window(
         self, world: str | None = None, url: str | None = None, new_window: bool = True
@@ -267,12 +351,13 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.ctrl.wake_displays()
         target_url = (url or "").strip() or get_world_url(ltr)
         if not new_window:
-            hwnd, _, _ = self.ctrl.find_foe_window(ltr)
-            if hwnd:
-                self._sync_monitor_for_hwnd(hwnd)
-                self.ctrl.bring_to_foreground(hwnd)
+            hwnd, launched = self.ensure_world_window_ready(
+                ltr, launch_if_missing=True, wait_city_load=False, custom_url=target_url
+            )
+            if hwnd and not launched:
                 self.log(f"Okno {spec['title']} ({spec['czCode']}) vytazeno do popredi")
                 return "woken"
+            return "launched"
         self.ctrl.launch_browser_foe(target_url, new_window=True)
         self.log(f"Oteviram {spec['title']} ({spec['czCode']}) v novem okne Chrome")
         return "launched"
@@ -281,6 +366,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         now = time.time()
         in_cmd = str(payload.get("cmd") or "").strip()
         preview_w = detect_world_from_payload(payload, self.active_world)
+        self.ctrl.note_world_telemetry(preview_w, now)
         if in_cmd.startswith(("CALIB:", "TEST:")) and preview_w != self.active_world:
             self.last_helper_cmd = ""
             self.select_world(preview_w, focus_window=False)
@@ -291,6 +377,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                 self.active_world = first_w
                 self.config["active_world"] = first_w
             w_ltr = detect_world_from_payload(payload, self.active_world)
+            self.ctrl.note_world_telemetry(w_ltr, now)
             enriched = dict(payload)
             enriched["worldLetter"] = w_ltr
             if not enriched.get("worldLabel"):
@@ -342,14 +429,14 @@ class AutopilotEngine(AutopilotActionsMixin):
                 if w_online:
                     any_live_world = True
                 win_item = win_by_world.get(ltr)
-                w_win = bool(win_item) or (w_online and bool(wins))
+                w_win = bool(win_item) or w_online
                 w_cmd = (str(wtel.get("cmd") or "") if w_online else "") or (
                     str(win_item["cmd"]) if win_item and win_item.get("cmd") else "IDLE"
                 )
                 w_incb = (
                     (str(wtel.get("activeMap") or "") == "gg")
                     if w_online
-                    else bool(w_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
+                    else bool(win_item and w_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
                 )
                 cx, cy = self.get_world_cb_entry(ltr)
                 worlds_out.append(
@@ -389,13 +476,13 @@ class AutopilotEngine(AutopilotActionsMixin):
             hwnd, title, title_cmd = 0, "", ""
 
         mon_x, mon_y, mon_w, mon_h = self.ctrl.get_monitor_rect(hwnd)
-        cmd = (str(tel.get("cmd") or "") if bridge_online else "") or title_cmd or (
-            fallback_cmd if hwnd else "IDLE"
-        )
+        cmd = (str(tel.get("cmd") or "") if bridge_online else "") or (
+            title_cmd if (view_w in win_by_world or not any_live_world) else ""
+        ) or (fallback_cmd if (hwnd and view_w in win_by_world) else "IDLE")
         in_cb = (
             (str(tel.get("activeMap") or "") == "gg")
             if bridge_online
-            else bool(hwnd and cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
+            else bool(view_w in win_by_world and title_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
         )
         if not tel:
             v_spec = get_world_spec(view_w)
@@ -423,7 +510,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         }
 
     def capture_preview_jpeg(self) -> bytes:
-        hwnd, _, _ = self.ctrl.find_foe_window(self.active_world)
+        hwnd = self.ctrl.find_foe_window(self.active_world)[0] or self.ctrl.find_foe_window(None)[0]
         mx, my, mw, mh = self.ctrl.get_monitor_rect(hwnd)
         return self.scanner.capture_monitor_jpeg(mx, my, mw, mh, max_w=960)
 
@@ -503,32 +590,30 @@ class AutopilotEngine(AutopilotActionsMixin):
     def align_map_lt_manual(self, world: str | None = None) -> None:
         if world:
             self.select_world(world, focus_window=False)
-        hwnd, _, _ = self.ctrl.find_foe_window(self.active_world)
-        if hwnd:
-            self.ctrl.wake_displays()
-            self._sync_monitor_for_hwnd(hwnd)
-            self.ctrl.bring_to_foreground(hwnd)
+        ltr = self.active_world
+        spec = get_world_spec(ltr)
+        hwnd, _ = self.ensure_world_window_ready(ltr, launch_if_missing=False)
+        if not hwnd:
+            self.ctrl.beep(360, 120)
+            self.log(f"Srovnani LT (F8): Okno pro {spec['title']} neni otevrene")
+            return
         self.ctrl.release_r()
         self.invalidate_camera_state()
         self.close_any_center_dialogs(5)
         self.zoom_out_map()
         self.move_camera_to_stop("LT")
         self.ctrl.beep(760, 70)
-        self.log(f"Mapa ({get_world_spec(self.active_world)['title']}) srovnana na doraz LT (F8)")
+        self.log(f"Mapa ({spec['title']}) srovnana na doraz LT (F8)")
 
     def wake_or_launch_foe(self, world: str | None = None, url: str | None = None) -> str:
         ltr = self.select_world(world, focus_window=False) if world else self.active_world
         spec = get_world_spec(ltr)
-        self.ctrl.wake_displays()
-        hwnd, _, _ = self.ctrl.find_foe_window(ltr)
-        if hwnd:
-            self._sync_monitor_for_hwnd(hwnd)
-            self.ctrl.bring_to_foreground(hwnd)
+        hwnd, launched = self.ensure_world_window_ready(
+            ltr, launch_if_missing=True, wait_city_load=False, custom_url=url
+        )
+        if hwnd and not launched:
             self.log(f"Okno prohlizece ({spec['title']}) vytazeno do popredi")
             return "woken"
-        target_url = (url or "").strip() or get_world_url(ltr)
-        self.ctrl.launch_browser_foe(target_url, new_window=True)
-        self.log(f"Spoustim Chrome ({spec['title']}) v novem okne na {target_url}")
         return "launched"
 
     def turn_off_pc_displays(self) -> bool:
@@ -563,7 +648,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             spec = get_world_spec(ltr)
             if self.auto_toggle:
                 self.set_auto_toggle(False)
-            hwnd, _, _ = self.ctrl.find_foe_window(ltr)
+            hwnd, _ = self.ensure_world_window_ready(ltr, launch_if_missing=False)
             if not hwnd:
                 self.log(f"Kalibrace CB (F7): Nejprve otevri {spec['title']} ve meste")
                 self.ctrl.beep(360, 140)
@@ -571,7 +656,8 @@ class AutopilotEngine(AutopilotActionsMixin):
             mx, my, _, _ = self._sync_monitor_for_hwnd(hwnd)
             self.ctrl.bring_to_foreground(hwnd)
             time.sleep(0.22)
-            if self._is_already_in_cb(self._get_current_command()[1], ltr):
+            self.ctrl.reset_browser_zoom_100(hwnd)
+            if self._is_already_in_cb("", ltr, hwnd=hwnd):
                 self.log(f"Kalibrace CB (F7): Prepni {spec['title']} do mesta (mimo CB) a stiskni F7 znovu")
                 self.ctrl.beep(380, 140)
                 return
@@ -629,7 +715,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         bridge_fresh = (time.time() - tel_at) < 3.2
         tel_cmd = str(tel.get("cmd") or "") if bridge_fresh else ""
         next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if bridge_fresh else 0.0
-        cmd = tel_cmd or title_cmd
+        cmd = tel_cmd or (title_cmd if hwnd else "")
         if not cmd.startswith(("CALIB:", "TEST:")):
             other_w, other_hwnd, other_cmd = self._find_calib_or_test_on_other_world()
             if other_cmd:
@@ -825,6 +911,8 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self.manual_dialog_latched = False
                     if hwnd and self.ctrl.is_foe_foreground(hwnd):
                         self._sync_monitor_for_hwnd(hwnd)
+                        if self.was_in_fight:
+                            time.sleep(0.32)
                         self.close_after_fight()
                     self.auto_toggle = False
                     self.sync_wake_lock()
@@ -836,11 +924,15 @@ class AutopilotEngine(AutopilotActionsMixin):
 
                 if self.was_in_fight and hwnd and self.ctrl.is_foe_foreground(hwnd):
                     self._sync_monitor_for_hwnd(hwnd)
+                    time.sleep(0.24)
                     self.close_after_fight()
                 if self.ctrl.is_lbutton_pressed():
                     self.known_camera_stop = ""
 
-                if cmd.startswith("WAIT:") and cmd not in ("WAIT:MIMO_CB", "WAIT:OSLABENI_NEZNAME") and hwnd:
+                if (
+                    (cmd.startswith("WAIT:") and cmd not in ("WAIT:MIMO_CB", "WAIT:OSLABENI_NEZNAME"))
+                    or cmd == "IDLE:JEN_OBLEHY"
+                ) and hwnd:
                     self._sync_monitor_for_hwnd(hwnd)
                     if self._try_click_manual_province_attack(hwnd):
                         continue

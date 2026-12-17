@@ -24,6 +24,9 @@ MOUSEEVENTF_WHEEL = 0x0800
 KEYEVENTF_KEYUP = 0x0002
 VK_R = 0x52
 VK_LBUTTON = 0x01
+VK_TAB = 0x09
+VK_CONTROL = 0x11
+VK_0 = 0x30
 SW_MAXIMIZE = 3
 SW_RESTORE = 9
 SW_MINIMIZE = 6
@@ -113,6 +116,7 @@ class Win32Controller:
         self._last_wake_refresh = 0.0
         self.last_foe_hwnd = 0
         self.world_hwnds: dict[str, int] = {}
+        self.telemetry_seen_at: dict[str, float] = {}
 
         if IS_WIN:
             self._u32 = ctypes.windll.user32
@@ -245,6 +249,8 @@ class Win32Controller:
             w_ltr = m_w.group(1) if m_w else ""
             h_int = int(hwnd)
             if w_ltr:
+                for stale_k in [k for k, v in self.world_hwnds.items() if v == h_int and k != w_ltr]:
+                    self.world_hwnds.pop(stale_k, None)
                 self.world_hwnds[w_ltr] = h_int
             items.append(
                 {
@@ -261,8 +267,14 @@ class Win32Controller:
         items.sort(key=lambda x: (0 if x["foreground"] else 1, 0 if x["cmd"] else 1))
         return items
 
+    def note_world_telemetry(self, world: str, ts: float | None = None) -> None:
+        """Zaznamena cas posledni telemetrie sveta, aby neoznacene okno jineho sveta nebylo zameno."""
+        ltr = (world or "").strip().upper()
+        if ltr:
+            self.telemetry_seen_at[ltr] = float(ts if ts is not None else time.time())
+
     def find_foe_window(self, preferred_world: str | None = None) -> tuple[int, str, str]:
-        """Najde okno prohlizece pro zadany svet (nebo aktivni okno FoE, pokud svet neni urcen)."""
+        """Najde okno prohlizece pro zadany svet — NIKDY nevrati okno jineho beziciho sveta."""
         if not IS_WIN:
             return (0, "", "")
 
@@ -277,15 +289,17 @@ class Win32Controller:
                     self.last_foe_hwnd = item["hwnd"]
                     return (item["hwnd"], item["title"], item["cmd"])
 
-            cached_hwnd = self.world_hwnds.get(want, 0)
-            if cached_hwnd:
-                for item in wins:
-                    if item["hwnd"] == cached_hwnd and item["world"] in ("", want):
-                        self.last_foe_hwnd = item["hwnd"]
-                        return (item["hwnd"], item["title"], item["cmd"])
+            now = time.time()
+            other_live = any(
+                (w != want and (now - ts) < 15.0) for w, ts in self.telemetry_seen_at.items()
+            )
+            other_tagged = any((item["world"] and item["world"] != want) for item in wins)
+            if other_live or other_tagged:
+                return (0, "", "")
 
+            want_live = (now - self.telemetry_seen_at.get(want, 0.0)) < 8.5
             untagged = [item for item in wins if not item["world"]]
-            if untagged:
+            if len(untagged) == 1 and len(wins) == 1 and (want_live or not self.telemetry_seen_at):
                 pick = untagged[0]
                 self.last_foe_hwnd = pick["hwnd"]
                 return (pick["hwnd"], pick["title"], pick["cmd"])
@@ -295,6 +309,76 @@ class Win32Controller:
         pick = wins[0]
         self.last_foe_hwnd = pick["hwnd"]
         return (pick["hwnd"], pick["title"], pick["cmd"])
+
+    def reset_browser_zoom_100(self, hwnd: int) -> None:
+        """Srovna lupu aktivni zalozky Chrome na 100 % (Ctrl+0)."""
+        if not IS_WIN or not hwnd or not self.is_foe_foreground(hwnd):
+            return
+        try:
+            self._send_vk(VK_CONTROL, key_up=False)
+            time.sleep(0.02)
+            self._send_vk(VK_0, key_up=False)
+            time.sleep(0.02)
+            self._send_vk(VK_0, key_up=True)
+        finally:
+            time.sleep(0.02)
+            self._send_vk(VK_CONTROL, key_up=True)
+        time.sleep(0.06)
+
+    def switch_chrome_tab_to_world(
+        self, target_world: str, max_tabs: int = 9
+    ) -> tuple[int, str, str]:
+        """Pokud svet bezi na pozadi jako vedlejsi zalozka v otevrenem okne Chrome, prepne na nej pres Ctrl+Tab."""
+        if not IS_WIN:
+            return (0, "", "")
+        want = (target_world or "").strip().upper()
+        if not want:
+            return (0, "", "")
+
+        direct = self.find_foe_window(want)
+        if direct[0]:
+            return direct
+
+        wins = self.list_foe_windows()
+        for item in wins:
+            hwnd = int(item["hwnd"])
+            if not hwnd or not self._u32.IsWindow(wintypes.HWND(hwnd)):
+                continue
+            if not self.bring_to_foreground(hwnd):
+                continue
+            time.sleep(0.10)
+            start_title = self._get_window_title(hwnd)
+            m_start = WORLD_TAG_RE.search(start_title)
+            if m_start and m_start.group(1) == want:
+                m_cb = CB_TITLE_RE.search(start_title)
+                self.world_hwnds[want] = hwnd
+                self.last_foe_hwnd = hwnd
+                return (hwnd, start_title, m_cb.group(1) if m_cb else "")
+
+            for step in range(max(1, int(max_tabs))):
+                try:
+                    self._send_vk(VK_CONTROL, key_up=False)
+                    time.sleep(0.02)
+                    self._send_vk(VK_TAB, key_up=False)
+                    time.sleep(0.02)
+                    self._send_vk(VK_TAB, key_up=True)
+                finally:
+                    time.sleep(0.02)
+                    self._send_vk(VK_CONTROL, key_up=True)
+                time.sleep(0.17)
+
+                cur_title = self._get_window_title(hwnd)
+                m_w = WORLD_TAG_RE.search(cur_title)
+                if m_w and m_w.group(1) == want:
+                    for stale_k in [k for k, v in self.world_hwnds.items() if v == hwnd and k != want]:
+                        self.world_hwnds.pop(stale_k, None)
+                    self.world_hwnds[want] = hwnd
+                    self.last_foe_hwnd = hwnd
+                    m_cb = CB_TITLE_RE.search(cur_title)
+                    return (hwnd, cur_title, m_cb.group(1) if m_cb else "")
+                if step >= 1 and cur_title and cur_title == start_title:
+                    break
+        return (0, "", "")
 
     def is_foe_foreground(self, hwnd: int) -> bool:
         if not IS_WIN or not hwnd:

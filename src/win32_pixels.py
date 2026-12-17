@@ -56,6 +56,8 @@ class ScreenScanner:
         self.modal_click_y = 0
         self.postavit_click_x = 1265
         self.postavit_click_y = 691
+        self.wave2_retreat_x = 1143
+        self.wave2_retreat_y = 820
         self.army_hdr_y = 305
         self.budovy_hdr_y = 338
 
@@ -440,10 +442,32 @@ class ScreenScanner:
                 hits += 1
         return hits >= 3
 
+    def is_battle_wave2_open(self) -> bool:
+        """Detekuje mezikolove okno 'Vysledek bitvy' pred 2. vlnou (Zelene | Oranzove | Cervene Ustoupit)."""
+        hdr_ok = any(
+            self.is_crimson_header(745, hy) and self.is_crimson_header(1175, hy)
+            for hy in range(274, 309, 4)
+        )
+        if not hdr_ok:
+            return False
+        row_hits, y_sum = 0, 0
+        for sy in range(810, 833, 3):
+            g_ok = sum(self.is_green_modal_btn(sx, sy) for sx in (708, 736, 825, 848)) >= 2
+            o_ok = sum(self.is_orange_modal_btn(sx, sy) for sx in (888, 916, 1008, 1032)) >= 2
+            r_ok = sum(self.is_red_modal_btn(sx, sy) for sx in (1072, 1098, 1188, 1214)) >= 2
+            if g_ok and o_ok and r_ok:
+                row_hits += 1
+                y_sum += sy
+        if row_hits >= 2:
+            self.wave2_retreat_x = 1143
+            self.wave2_retreat_y = int(round(y_sum / row_hits))
+            return True
+        return False
+
     def is_province_parchment_open(self) -> bool:
         if self.is_provincni_budovy_open() or self.is_army_management_open() or self.is_parchment(600, 625):
             return False
-        if self.find_modal_popup() > 0 or self.is_battle_result_ok_open():
+        if self.find_modal_popup() > 0 or self.is_battle_result_ok_open() or self.is_battle_wave2_open():
             return False
         upper_hits, lower_hits = 0, 0
         for sx in (840, 900, 960, 1020, 1080):
@@ -486,12 +510,13 @@ class ScreenScanner:
         return False
 
     def is_center_dialog_open(self) -> bool:
-        """Detekuje Provincie, Spravu armady, Provincni budovy, Vysledek bitvy i modalni hlasky (imunni vuci lave)."""
+        """Detekuje Provincie, Spravu armady, Provincni budovy, Vysledek bitvy (OK i 2. vlna) a modalni hlasky."""
         if (
             self.is_provincni_budovy_open()
             or self.is_army_management_open()
             or self.find_modal_popup() > 0
             or self.is_battle_result_ok_open()
+            or self.is_battle_wave2_open()
         ):
             return True
         hits = 0

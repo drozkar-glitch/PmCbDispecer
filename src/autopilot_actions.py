@@ -8,7 +8,7 @@ import random
 import re
 import time
 
-from src.win32_input import IS_WIN
+from src.win32_input import CB_TITLE_RE, IS_WIN, WORLD_TAG_RE
 
 FIGHT_X1, FIGHT_X2 = 941, 946
 FIGHT_Y1, FIGHT_Y2 = 823, 826
@@ -45,11 +45,28 @@ class AutopilotActionsMixin:
         gx, gy = self.scanner.to_global(lx, ly)
         self.ctrl.move_mouse(gx, gy)
 
-    def _is_already_in_cb(self, cmd: str, world: str | None = None) -> bool:
-        tel, tel_at = self._get_world_tel_pair(world)
-        fresh = (time.time() - tel_at) < 3.5
-        active_map = str(tel.get("activeMap") or "") if fresh else ""
-        return active_map == "gg" or bool(cmd and cmd not in ("WAIT:MIMO_CB", "IDLE"))
+    def _is_already_in_cb(self, cmd: str, world: str | None = None, hwnd: int = 0) -> bool:
+        """Overi, zda je ZADANY svet v mape CB — nepouzije titulek okna jineho sveta."""
+        target_w = self.resolve_world(world)
+        tel, tel_at = self._get_world_tel_pair(target_w)
+        if (time.time() - tel_at) < 4.8:
+            return str(tel.get("activeMap") or "") == "gg"
+
+        check_h = hwnd or self.ctrl.find_foe_window(target_w)[0]
+        if not check_h:
+            return False
+        title = self.ctrl._get_window_title(check_h)
+        m_w = WORLD_TAG_RE.search(title)
+        if m_w and m_w.group(1) != target_w:
+            return False
+        if not m_w:
+            now = time.time()
+            other_live = any((w != target_w and (now - ts) < 15.0) for w, ts in self.ctrl.telemetry_seen_at.items())
+            if other_live:
+                return False
+        m_cb = CB_TITLE_RE.search(title)
+        t_cmd = m_cb.group(1) if m_cb else (cmd if not world else "")
+        return bool(t_cmd and t_cmd not in ("WAIT:MIMO_CB", "IDLE"))
 
     def _dismiss_dimmed_city_splash_if_any(self, mx: int, my: int) -> bool:
         """Zavre pripadny ztmaveny uvitaci banner ve meste (napr. start mistrovstvi/udalosti) klikem mimo nej."""
@@ -87,8 +104,10 @@ class AutopilotActionsMixin:
         if cx > 0 and cy > 0:
             self._click_local(cx, cy, hold_ms=16)
             time.sleep(0.18)
-        self.scanner.refresh_snapshot()
-        self._dismiss_dimmed_city_splash_if_any(mx, my)
+        for _ in range(3):
+            self.scanner.refresh_snapshot()
+            if not self._dismiss_dimmed_city_splash_if_any(mx, my):
+                break
         self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
         time.sleep(0.03)
         self.ctrl.wheel_down(12)
@@ -98,7 +117,7 @@ class AutopilotActionsMixin:
         time.sleep(0.18)
 
     def enter_cb_from_city(self, world: str | None = None) -> str:
-        """Probudi/spusti zvoleny svet FoE v maximalizovanem okne a z mesta (WAIT:MIMO_CB) srovna RT a klikne na CB."""
+        """Najde/prepne/spusti okno ZVOLENEHO sveta (ne cizi svet), z mesta srovna RT a klikne na budovu CB."""
         if getattr(self, "_cb_nav_busy", False):
             return "busy"
         self._cb_nav_busy = True
@@ -108,27 +127,19 @@ class AutopilotActionsMixin:
                 self.select_world(target_world, focus_window=False)
             self.ctrl.wake_displays()
 
-            hwnd, _, _ = self.ctrl.find_foe_window(target_world)
+            hwnd, _ = self.ensure_world_window_ready(
+                target_world, launch_if_missing=True, wait_city_load=True
+            )
             if not hwnd:
-                url = self.get_world_foe_url(target_world)
-                self.ctrl.launch_browser_foe(url, new_window=True)
-                self.log(f"Spoustim Svet {target_world} v novem maximalizovanem okne Chrome — cekam na nacteni...")
-                deadline_launch = time.monotonic() + 18.0
-                while time.monotonic() < deadline_launch and self._running:
-                    time.sleep(0.5)
-                    hwnd, _, _ = self.ctrl.find_foe_window(target_world)
-                    if hwnd:
-                        self.ctrl.ensure_maximized(hwnd)
-                        time.sleep(3.5)
-                        break
-                if not hwnd:
-                    self.log(f"Okno pro Svet {target_world} se zatim nenacetlo — zkus Vstoupit do CB za chvili znovu")
-                    return "launched_waiting"
+                self.log(f"Okno pro Svet {target_world} se zatim nenacetlo — zkus Vstoupit do CB za chvili znovu")
+                return "launched_waiting"
 
             self._sync_monitor_for_hwnd(hwnd)
             self.ctrl.bring_to_foreground(hwnd)
-            time.sleep(0.28)
-            if self._is_already_in_cb(self._get_current_command()[1], target_world):
+            time.sleep(0.24)
+            self.ctrl.reset_browser_zoom_100(hwnd)
+
+            if self._is_already_in_cb("", target_world, hwnd=hwnd):
                 self.log(f"Mapa Cechovnich bitev (Svet {target_world}) uz je otevrena")
                 return "already_in_cb"
 
@@ -137,10 +148,10 @@ class AutopilotActionsMixin:
             self._align_city_to_rt_for_cb(hwnd)
             self._click_local(cb_x, cb_y, hold_ms=24)
 
-            wait_until = time.monotonic() + 4.8
+            wait_until = time.monotonic() + 5.2
             while time.monotonic() < wait_until and self._running:
-                time.sleep(0.22)
-                if self._is_already_in_cb(self._get_current_command()[1], target_world):
+                time.sleep(0.24)
+                if self._is_already_in_cb("", target_world, hwnd=hwnd):
                     self.invalidate_camera_state()
                     self.ctrl.beep(880, 90)
                     self.log(f"Vstup do Cechovnich bitev (Svet {target_world}) uspesny — mapa CB aktivni")
@@ -166,7 +177,40 @@ class AutopilotActionsMixin:
         time.sleep(0.26 if kind == 3 else 0.135)
         return kind
 
-    def close_any_center_dialogs(self, max_attempts: int = 7) -> None:
+    def _retreat_from_wave2_result(self) -> bool:
+        """Klikne v mezikolovem okne 'Vysledek bitvy' na cervene Ustoupit a potvrdi Vzdat se."""
+        self.ctrl.release_r()
+        self.reset_prep_state()
+        rx = int(self.scanner.wave2_retreat_x or 1143) + random.randint(-18, 18)
+        ry = int(self.scanner.wave2_retreat_y or 820) + random.randint(-3, 3)
+        self.log("Zaviram mezikolove okno 2. vlny (Ustoupit -> Vzdat se)...")
+        self._click_local(rx, ry, hold_ms=20)
+
+        wait_end = time.monotonic() + 1.15
+        wave2_gone_at = 0.0
+        time.sleep(0.14)
+        while time.monotonic() < wait_end:
+            self.scanner.refresh_snapshot()
+            kind = self.scanner.find_modal_popup()
+            if kind > 0:
+                confirm_x = 1075 if kind in (2, 3) else int(self.scanner.modal_click_x or 960)
+                confirm_y = int(self.scanner.modal_click_y or 675)
+                self._click_local(
+                    confirm_x + random.randint(-16, 16),
+                    confirm_y + random.randint(-2, 2),
+                    hold_ms=random.randint(16, 22),
+                )
+                time.sleep(0.28)
+                return True
+            if not self.scanner.is_battle_wave2_open():
+                if wave2_gone_at <= 0.0:
+                    wave2_gone_at = time.monotonic()
+                elif (time.monotonic() - wave2_gone_at) >= 0.36:
+                    return True
+            time.sleep(0.045)
+        return False
+
+    def close_any_center_dialogs(self, max_attempts: int = 8) -> None:
         self.ctrl.release_r()
         for _ in range(max(1, max_attempts)):
             cmd = self._get_current_command()[1]
@@ -178,6 +222,9 @@ class AutopilotActionsMixin:
             if self.scanner.is_battle_result_ok_open():
                 self._click_local(random.randint(935, 985), random.randint(821, 827), hold_ms=16)
                 time.sleep(0.145)
+                continue
+            if self.scanner.is_battle_wave2_open():
+                self._retreat_from_wave2_result()
                 continue
             close_x, close_y = self.scanner.find_top_right_close_btn()
             if close_x > 0 and close_y > 0:
@@ -428,8 +475,12 @@ class AutopilotActionsMixin:
             self.manual_dialog_latched = False
             return False
         if self.scanner.is_provincni_budovy_open() or self.scanner.is_army_management_open() or not self.scanner.is_province_parchment_open():
-            if self.scanner.is_battle_result_ok_open() or (self.scanner.is_army_management_open() and (time.monotonic() - self.last_manual_click_at) > 1.8):
-                self.close_any_center_dialogs(6)
+            if (
+                self.scanner.is_battle_result_ok_open()
+                or self.scanner.is_battle_wave2_open()
+                or (self.scanner.is_army_management_open() and (time.monotonic() - self.last_manual_click_at) > 1.8)
+            ):
+                self.close_any_center_dialogs(8)
             self.manual_dialog_latched = False
             return False
         if not self.scanner.is_middle_attack_btn_enabled() or self.manual_dialog_latched or (time.monotonic() - self.last_manual_click_at) < 1.4:
