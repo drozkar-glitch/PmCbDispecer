@@ -279,6 +279,12 @@ class AutopilotEngine(AutopilotActionsMixin):
 
     def ingest_telemetry(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = time.time()
+        in_cmd = str(payload.get("cmd") or "").strip()
+        preview_w = detect_world_from_payload(payload, self.active_world)
+        if in_cmd.startswith(("CALIB:", "TEST:")) and preview_w != self.active_world:
+            self.last_helper_cmd = ""
+            self.select_world(preview_w, focus_window=False)
+
         with self._lock:
             if not self._worlds_telemetry and self.telemetry_at == 0.0:
                 first_w = detect_world_from_payload(payload, self.active_world)
@@ -599,6 +605,23 @@ class AutopilotEngine(AutopilotActionsMixin):
         finally:
             self._cb_calib_busy = False
 
+    def _find_calib_or_test_on_other_world(self) -> tuple[str, int, str]:
+        """Zkontroluje, zda v jinem otevrenem okne FoE prave nebezi pruvodce CALIB: nebo TEST:."""
+        now = time.time()
+        for item in self.ctrl.list_foe_windows():
+            t_cmd = str(item.get("cmd") or "").strip()
+            w_ltr = str(item.get("world") or "").strip()
+            if t_cmd.startswith(("CALIB:", "TEST:")):
+                return w_ltr, int(item["hwnd"]), t_cmd
+        with self._lock:
+            for w_ltr, w_tel in self._worlds_telemetry.items():
+                if (now - float(self._worlds_telemetry_at.get(w_ltr, 0.0))) < 3.2:
+                    t_cmd = str(w_tel.get("cmd") or "").strip()
+                    if t_cmd.startswith(("CALIB:", "TEST:")):
+                        h_cand, _, _ = self.ctrl.find_foe_window(w_ltr)
+                        return w_ltr, h_cand, t_cmd
+        return "", 0, ""
+
     def _get_current_command(self) -> tuple[int, str]:
         act_w = self.active_world
         hwnd, _, title_cmd = self.ctrl.find_foe_window(act_w)
@@ -607,6 +630,14 @@ class AutopilotEngine(AutopilotActionsMixin):
         tel_cmd = str(tel.get("cmd") or "") if bridge_fresh else ""
         next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if bridge_fresh else 0.0
         cmd = tel_cmd or title_cmd
+        if not cmd.startswith(("CALIB:", "TEST:")):
+            other_w, other_hwnd, other_cmd = self._find_calib_or_test_on_other_world()
+            if other_cmd:
+                if other_w and other_w != act_w:
+                    self.last_helper_cmd = ""
+                    self.select_world(other_w, focus_window=False)
+                hwnd = other_hwnd or hwnd
+                cmd = other_cmd
         if cmd:
             self.last_cmd_seen = cmd
         if (

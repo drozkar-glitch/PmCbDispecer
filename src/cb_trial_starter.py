@@ -19,7 +19,10 @@ from src.cb_trial_pixels import (
     probe_cb_map_zpet_button,
     restart_and_clean_world_browser,
 )
+from src.win32_input import IS_WIN
 from src.worlds_meta import get_world_spec, normalize_world_letter
+
+VK_CONTROL, VK_0 = 0x11, 0x30
 
 
 class CbTrialStarter:
@@ -29,6 +32,9 @@ class CbTrialStarter:
     POLL_WINDOW_START_SEC = 7 * 3600 + 59 * 60 + 40
     POLL_WINDOW_END_SEC = 8 * 3600 + 40 * 60
     POLL_INTERVAL_SEC = 20.0
+    BURST_RETRY_INTERVAL_SEC = 15.0
+    BURST_MAX_ATTEMPTS_DAYTIME = 6
+    BURST_MAX_ATTEMPTS_PRE8 = 2
 
     def __init__(self, engine: Any) -> None:
         self.engine = engine
@@ -47,7 +53,8 @@ class CbTrialStarter:
 
         self._phase = "IDLE"
         self._armed_at_mono = 0.0
-        self._initial_probe_done = False
+        self._burst_attempts_done = 0
+        self._burst_exhausted = False
         self._pre8_check_done_day = ""
         self._next_poll_mono = 0.0
         self._last_done_txt = ""
@@ -166,7 +173,8 @@ class CbTrialStarter:
             self.armed = True
             self._phase = "ARMED"
             self._armed_at_mono = time.monotonic()
-            self._initial_probe_done = False
+            self._burst_attempts_done = 0
+            self._burst_exhausted = False
             self._pre8_check_done_day = ""
             self._next_poll_mono = 0.0
             self._note = f"🎯 Aktivováno pro {spec['title']} ({spec['czCode']}) • Zkouška {tr} — kontroluji Chrome a stav CB..."
@@ -183,6 +191,8 @@ class CbTrialStarter:
             tr = self.get_world_trial(ltr)
             self.armed = False
             self._phase = "IDLE"
+            self._burst_attempts_done = 0
+            self._burst_exhausted = False
             if reason:
                 self._note = reason
             elif was_armed:
@@ -193,6 +203,21 @@ class CbTrialStarter:
         if was_armed:
             self.engine.log(f"⏹ Start CB & Zkouška VYPNUTO (Svět {ltr})" + (f" — {reason}" if reason else ""))
         return self.get_status_dict()
+
+    def _reset_browser_zoom_100(self, hwnd: int) -> None:
+        """Srovna lupu stranky v Chrome na 100 % (Ctrl+0), aby se neposouvala pozice budovy CB."""
+        if not IS_WIN or not hwnd or not self.engine.ctrl.is_foe_foreground(hwnd):
+            return
+        try:
+            self.engine.ctrl._send_vk(VK_CONTROL, key_up=False)
+            time.sleep(0.02)
+            self.engine.ctrl._send_vk(VK_0, key_up=False)
+            time.sleep(0.02)
+            self.engine.ctrl._send_vk(VK_0, key_up=True)
+        finally:
+            time.sleep(0.02)
+            self.engine.ctrl._send_vk(VK_CONTROL, key_up=True)
+        time.sleep(0.08)
 
     def _ensure_healthy_browser(self, world: str, is_pre8_window: bool) -> int:
         spec = get_world_spec(world)
@@ -243,6 +268,8 @@ class CbTrialStarter:
         with self._lock:
             self.armed = False
             self._phase = "DONE"
+            self._burst_attempts_done = 0
+            self._burst_exhausted = False
             self._last_done_txt = f"{spec['title']} • Zkouška {trial_num} ({stamp})"
             self._note = msg
 
@@ -264,7 +291,8 @@ class CbTrialStarter:
 
         mx, my, _, _ = self.engine._sync_monitor_for_hwnd(hwnd)
         self.engine.ctrl.bring_to_foreground(hwnd)
-        time.sleep(0.25)
+        time.sleep(0.22)
+        self._reset_browser_zoom_100(hwnd)
 
         self.engine.scanner.refresh_snapshot()
         if classify_cb_trial_screen(self.engine.scanner)[0] != "NONE":
@@ -275,6 +303,14 @@ class CbTrialStarter:
             self._finish_and_handover_to_f9(world, trial_num, already_active=True)
             return "already_in_cb"
 
+        dismiss_splash = getattr(self.engine, "_dismiss_dimmed_city_splash_if_any", None)
+        if callable(dismiss_splash):
+            for _ in range(3):
+                self.engine.scanner.refresh_snapshot()
+                if not dismiss_splash(mx, my):
+                    break
+                time.sleep(0.22)
+
         cb_x, cb_y = self.engine.get_world_cb_entry(world)
         self._set_phase_note("OPENING_CB", f"⚔️ {spec['title']}: Srovnávám město na RT a zkouším otevřít CB ({cb_x}, {cb_y})...")
         self.engine._align_city_to_rt_for_cb(hwnd)
@@ -282,7 +318,7 @@ class CbTrialStarter:
         time.sleep(0.04)
         self.engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
 
-        wait_until = time.monotonic() + 4.8
+        wait_until = time.monotonic() + 5.2
         while time.monotonic() < wait_until and self._is_active_run():
             time.sleep(0.26)
             self.engine.scanner.refresh_snapshot()
@@ -311,33 +347,14 @@ class CbTrialStarter:
                 with self._lock:
                     world = self.target_world
                     trial_num = self.get_world_trial(world)
-                    init_done = self._initial_probe_done
+                    burst_done = self._burst_attempts_done
+                    burst_exhausted = self._burst_exhausted
 
                 spec = get_world_spec(world)
                 lt = time.localtime()
                 today_key = f"{lt.tm_year}-{lt.tm_mon:02d}-{lt.tm_mday:02d}"
                 sec_of_day = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
                 now_mono = time.monotonic()
-
-                if not init_done:
-                    self._busy = True
-                    try:
-                        if self.PRECHECK_START_SEC <= sec_of_day < self.POLL_WINDOW_START_SEC:
-                            self._ensure_healthy_browser(world, is_pre8_window=True)
-                            with self._lock:
-                                self._pre8_check_done_day = today_key
-                                self._initial_probe_done = True
-                                self._phase = "WAITING_8AM"
-                        else:
-                            res = self._attempt_cb_entry_and_trial(world, trial_num)
-                            with self._lock:
-                                self._initial_probe_done = True
-                                if self.armed and res == "not_started_yet":
-                                    self._next_poll_mono = time.monotonic() + self.POLL_INTERVAL_SEC
-                                    self._phase = "WAITING_START"
-                    finally:
-                        self._busy = False
-                    continue
 
                 if self.PRECHECK_START_SEC <= sec_of_day < self.POLL_WINDOW_START_SEC:
                     if self._pre8_check_done_day != today_key:
@@ -350,12 +367,8 @@ class CbTrialStarter:
                         finally:
                             self._busy = False
                         continue
-                    rem_s = max(0, self.POLL_WINDOW_START_SEC - sec_of_day)
-                    m_rem, s_rem = divmod(rem_s, 60)
-                    self._set_phase_note(
-                        "WAITING_8AM",
-                        f"✅ {spec['title']} připraven (cache čistá) — start CB za {m_rem}m {s_rem:02d}s -> Zkouška {trial_num}",
-                    )
+                    m_rem, s_rem = divmod(max(0, self.POLL_WINDOW_START_SEC - sec_of_day), 60)
+                    self._set_phase_note("WAITING_8AM", f"✅ {spec['title']} připraven (cache čistá) — start CB za {m_rem}m {s_rem:02d}s -> Zkouška {trial_num}")
                     time.sleep(0.8)
                     continue
 
@@ -364,7 +377,7 @@ class CbTrialStarter:
                         self._busy = True
                         try:
                             res = self._attempt_cb_entry_and_trial(world, trial_num)
-                            if self.armed and res == "not_started_yet":
+                            if self.armed and res in ("not_started_yet", "no_window"):
                                 with self._lock:
                                     self._next_poll_mono = time.monotonic() + self.POLL_INTERVAL_SEC
                                     self._phase = "POLLING_CB"
@@ -373,17 +386,40 @@ class CbTrialStarter:
                             self._busy = False
                     else:
                         rem_p = max(1, int(round(self._next_poll_mono - now_mono)))
-                        self._set_phase_note(
-                            "POLLING_CB",
-                            f"⏳ {spec['title']}: Čekám na otevření nového kola CB (další pokus za {rem_p} s) -> Zkouška {trial_num}",
-                        )
+                        self._set_phase_note("POLLING_CB", f"⏳ {spec['title']}: Čekám na otevření nového kola CB (další pokus za {rem_p} s) -> Zkouška {trial_num}")
                     time.sleep(0.6)
                     continue
 
-                self._set_phase_note(
-                    "STANDBY_FOR_0755",
-                    f"🕒 Čekám na 07:55 (kontrola/restart Chrome) a start CB po 08:00 • {spec['title']} ({spec['czCode']}) -> Zkouška {trial_num}",
-                )
+                max_burst = self.BURST_MAX_ATTEMPTS_PRE8 if sec_of_day < self.PRECHECK_START_SEC else self.BURST_MAX_ATTEMPTS_DAYTIME
+                if not burst_exhausted and burst_done < max_burst:
+                    if now_mono >= self._next_poll_mono:
+                        attempt_no = burst_done + 1
+                        self._busy = True
+                        try:
+                            res = self._attempt_cb_entry_and_trial(world, trial_num)
+                            if self.armed and res in ("not_started_yet", "no_window"):
+                                with self._lock:
+                                    self._burst_attempts_done = attempt_no
+                                    if attempt_no >= max_burst:
+                                        self._burst_exhausted = True
+                                        if max_burst >= self.BURST_MAX_ATTEMPTS_DAYTIME:
+                                            self.engine.log(f"⚠️ {spec['title']}: Po {max_burst} pokusech se CB neotevřely — zkontroluj F7 bod budovy CB.")
+                                    else:
+                                        self._next_poll_mono = time.monotonic() + self.BURST_RETRY_INTERVAL_SEC
+                                        self._phase = "RETRYING_ENTRY"
+                                        self._note = f"⏳ {spec['title']}: Vstup do CB se zatím nepotvrdil (pokus {attempt_no}/{max_burst}) — další za {int(self.BURST_RETRY_INTERVAL_SEC)} s..."
+                        finally:
+                            self._busy = False
+                    else:
+                        rem_b = max(1, int(round(self._next_poll_mono - now_mono)))
+                        self._set_phase_note("RETRYING_ENTRY", f"⏳ {spec['title']}: Opakuji pokus o vstup do CB ({burst_done + 1}/{max_burst}) za {rem_b} s -> Zkouška {trial_num}")
+                    time.sleep(0.6)
+                    continue
+
+                if sec_of_day > self.POLL_WINDOW_END_SEC:
+                    self._set_phase_note("STANDBY_FOR_0755", f"⚠️ {spec['title']} ({spec['czCode']}): CB se po {max_burst} pokusech neotevřely (zkontroluj F7 bod CB, nebo čekám na 07:55 -> Zkouška {trial_num}).")
+                else:
+                    self._set_phase_note("STANDBY_FOR_0755", f"🕒 Čekám na 07:55 (kontrola/restart Chrome) a start CB po 08:00 • {spec['title']} ({spec['czCode']}) -> Zkouška {trial_num}")
                 time.sleep(1.2)
             except Exception as exc:
                 self._busy = False
