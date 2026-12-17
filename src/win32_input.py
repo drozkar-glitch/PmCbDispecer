@@ -24,6 +24,7 @@ MOUSEEVENTF_WHEEL = 0x0800
 KEYEVENTF_KEYUP = 0x0002
 VK_R = 0x52
 VK_LBUTTON = 0x01
+SW_MAXIMIZE = 3
 SW_RESTORE = 9
 SW_MINIMIZE = 6
 MONITOR_DEFAULTTONEAREST = 2
@@ -315,32 +316,70 @@ class Win32Controller:
                     return (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
         return (0, 0, self._u32.GetSystemMetrics(0) or 1920, self._u32.GetSystemMetrics(1) or 1080)
 
-    def bring_to_foreground(self, hwnd: int) -> bool:
-        """Spolehlive vytahne minimalizovane nebo zakryte okno Chrome s FoE do popredi."""
+    def ensure_maximized(
+        self, hwnd: int, mon_rect: tuple[int, int, int, int] | None = None
+    ) -> bool:
+        """Zajisti, ze okno Chrome neni minimalizovane ani zmensene — vzdy ho maximalizuje na cilovem monitoru."""
         if not IS_WIN or not hwnd or not self._u32.IsWindow(wintypes.HWND(hwnd)):
             return False
-        if self.is_foe_foreground(hwnd) and not self._u32.IsIconic(wintypes.HWND(hwnd)):
-            return True
-
         try:
             if self._u32.IsIconic(wintypes.HWND(hwnd)):
                 self._u32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
                 time.sleep(0.08)
 
-            fg = self._u32.GetForegroundWindow()
-            cur_tid = self._k32.GetCurrentThreadId()
-            fg_tid = self._u32.GetWindowThreadProcessId(wintypes.HWND(fg), None) if fg else 0
+            if mon_rect is not None:
+                mx, my, mw, mh = mon_rect
+                if self.get_monitor_rect(hwnd)[:2] != (mx, my):
+                    if self._u32.IsZoomed(wintypes.HWND(hwnd)):
+                        self._u32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
+                        time.sleep(0.05)
+                    self._u32.MoveWindow(
+                        wintypes.HWND(hwnd), mx + 40, my + 40, min(1280, mw), min(800, mh), True
+                    )
+                    time.sleep(0.06)
 
-            attached = False
-            if fg_tid and fg_tid != cur_tid:
-                attached = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
-            try:
-                self._u32.BringWindowToTop(wintypes.HWND(hwnd))
-                self._u32.SetForegroundWindow(wintypes.HWND(hwnd))
-            finally:
-                if attached:
-                    self._u32.AttachThreadInput(cur_tid, fg_tid, False)
-            time.sleep(0.06)
+            if not self._u32.IsZoomed(wintypes.HWND(hwnd)):
+                _, _, mw_cur, mh_cur = self.get_monitor_rect(hwnd)
+                rc = RECT()
+                is_fullscreen = False
+                if self._u32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
+                    is_fullscreen = (rc.right - rc.left) >= mw_cur and (rc.bottom - rc.top) >= mh_cur
+                if not is_fullscreen:
+                    self._u32.ShowWindow(wintypes.HWND(hwnd), SW_MAXIMIZE)
+                    time.sleep(0.10)
+            return bool(self._u32.IsZoomed(wintypes.HWND(hwnd)))
+        except Exception:
+            return False
+
+    def bring_to_foreground(self, hwnd: int) -> bool:
+        """Spolehlive vytahne minimalizovane, zmensene nebo zakryte okno Chrome s FoE do popredi a maximalizuje ho."""
+        if not IS_WIN or not hwnd or not self._u32.IsWindow(wintypes.HWND(hwnd)):
+            return False
+        if (
+            self.is_foe_foreground(hwnd)
+            and not self._u32.IsIconic(wintypes.HWND(hwnd))
+            and bool(self._u32.IsZoomed(wintypes.HWND(hwnd)))
+        ):
+            return True
+
+        try:
+            self.ensure_maximized(hwnd)
+            if not self.is_foe_foreground(hwnd):
+                fg = self._u32.GetForegroundWindow()
+                cur_tid = self._k32.GetCurrentThreadId()
+                fg_tid = self._u32.GetWindowThreadProcessId(wintypes.HWND(fg), None) if fg else 0
+
+                attached = False
+                if fg_tid and fg_tid != cur_tid:
+                    attached = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
+                try:
+                    self._u32.BringWindowToTop(wintypes.HWND(hwnd))
+                    self._u32.SetForegroundWindow(wintypes.HWND(hwnd))
+                finally:
+                    if attached:
+                        self._u32.AttachThreadInput(cur_tid, fg_tid, False)
+                time.sleep(0.06)
+            self.ensure_maximized(hwnd)
         except Exception:
             pass
         return self.is_foe_foreground(hwnd)
@@ -364,7 +403,11 @@ class Win32Controller:
             for exe in candidates:
                 if os.path.isfile(exe):
                     try:
-                        args = [exe, "--new-window", clean_url] if new_window else [exe, clean_url]
+                        args = (
+                            [exe, "--new-window", "--start-maximized", clean_url]
+                            if new_window
+                            else [exe, "--start-maximized", clean_url]
+                        )
                         subprocess.Popen(args)
                         return True
                     except Exception:

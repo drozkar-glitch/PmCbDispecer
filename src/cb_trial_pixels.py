@@ -14,16 +14,12 @@ from src.win32_input import IS_WIN
 from src.worlds_meta import get_world_spec
 
 WM_CLOSE, WM_NULL = 0x0010, 0x0000
-SMTO_ABORTIFHUNG, SW_MAXIMIZE = 0x0002, 3
+SMTO_ABORTIFHUNG = 0x0002
 VK_CONTROL, VK_F5 = 0x11, 0x74
 
 PAG_FIRST_X, PAG_PREV_X, PAG_NEXT_X, PAG_LAST_X = 866, 892, 1028, 1054
 CARDS3_BTN_XS = (712, 960, 1210)
 CARDS2_BTN_XS = (836, 1084)
-
-
-class _WRECT(ctypes.Structure):
-    _fields_ = [("left", ctypes.c_int32), ("top", ctypes.c_int32), ("right", ctypes.c_int32), ("bottom", ctypes.c_int32)]
 
 
 class _FILETIME(ctypes.Structure):
@@ -114,7 +110,7 @@ def find_strict_world_hwnd(engine: Any, world: str) -> tuple[int, bool]:
 
 
 def send_hard_cache_reload(engine: Any, hwnd: int) -> None:
-    """Posle Ctrl+F5 do aktivniho okna FoE (vycisti cache prohlizece bez ztraty prihlaseni)."""
+    """Posle Ctrl+F5 do aktivniho maximalizovaneho okna FoE (vycisti cache prohlizece bez ztraty prihlaseni)."""
     if not IS_WIN or not hwnd or not engine.ctrl.bring_to_foreground(hwnd):
         return
     time.sleep(0.16)
@@ -132,7 +128,7 @@ def send_hard_cache_reload(engine: Any, hwnd: int) -> None:
 
 
 def restart_and_clean_world_browser(starter: Any, world: str, reason: str) -> int:
-    """Ciste zavre okno ciloveho sveta, otevre cerstvy Chrome na spravnem svete a provede Ctrl+F5 obnovu cache."""
+    """Ciste zavre okno ciloveho sveta, otevre cerstvy maximalizovany Chrome na spravnem svete a provede Ctrl+F5."""
     engine = starter.engine
     spec = get_world_spec(world)
     starter._set_phase_note("BROWSER_RESTART", f"♻️ Restartuji a čistím cache Chrome pro {spec['title']} ({reason})...")
@@ -145,22 +141,13 @@ def restart_and_clean_world_browser(starter: Any, world: str, reason: str) -> in
     if not old_hwnd:
         old_hwnd, _, _ = engine.ctrl.find_foe_window(world)
     mon_rect = engine.ctrl.get_monitor_rect(old_hwnd)
-    was_zoomed, saved_rect = True, None
     wd = getattr(engine, "watchdog", None)
 
     if IS_WIN and old_hwnd:
-        u32 = ctypes.windll.user32
-        was_zoomed = bool(u32.IsZoomed(wintypes.HWND(old_hwnd)))
-        rc = _WRECT()
-        if u32.GetWindowRect(wintypes.HWND(old_hwnd), ctypes.byref(rc)):
-            rw, rh = rc.right - rc.left, rc.bottom - rc.top
-            saved_rect = (rc.left, rc.top, rw, rh)
-            if rw >= mon_rect[2] and rh >= mon_rect[3]:
-                was_zoomed = True
         if wd is not None and hasattr(wd, "_close_foe_tab_or_window"):
             wd._close_foe_tab_or_window(old_hwnd, world)
         else:
-            u32.PostMessageW(wintypes.HWND(old_hwnd), WM_CLOSE, 0, 0)
+            ctypes.windll.user32.PostMessageW(wintypes.HWND(old_hwnd), WM_CLOSE, 0, 0)
 
     with engine._lock:
         engine.ctrl.world_hwnds.pop(world, None)
@@ -177,7 +164,7 @@ def restart_and_clean_world_browser(starter: Any, world: str, reason: str) -> in
     launch_epoch = time.time()
     engine.ctrl.launch_browser_foe(engine.get_world_foe_url(world), new_window=True)
 
-    new_hwnd = 0
+    new_hwnd, maximized_early = 0, False
     deadline = time.monotonic() + 34.0
     while time.monotonic() < deadline and starter._is_active_run():
         time.sleep(0.5)
@@ -186,23 +173,27 @@ def restart_and_clean_world_browser(starter: Any, world: str, reason: str) -> in
                 new_hwnd = int(w["hwnd"])
                 engine.ctrl.world_hwnds[world] = new_hwnd
                 break
+        if new_hwnd and not maximized_early:
+            engine.ctrl.ensure_maximized(new_hwnd, mon_rect=mon_rect)
+            maximized_early = True
         if new_hwnd and engine._get_world_tel_pair(world)[1] >= launch_epoch:
             break
 
     if not new_hwnd:
         new_hwnd, _, _ = engine.ctrl.find_foe_window(world)
-    if new_hwnd and wd is not None and hasattr(wd, "_restore_window_geometry"):
-        wd._restore_window_geometry(new_hwnd, mon_rect, was_zoomed, saved_rect)
-    elif IS_WIN and new_hwnd:
-        ctypes.windll.user32.ShowWindow(wintypes.HWND(new_hwnd), SW_MAXIMIZE)
+    if new_hwnd:
+        engine.ctrl.ensure_maximized(new_hwnd, mon_rect=mon_rect)
+        engine.ctrl.bring_to_foreground(new_hwnd)
 
     if new_hwnd and starter._is_active_run():
         time.sleep(3.2)
+        engine.ctrl.ensure_maximized(new_hwnd, mon_rect=mon_rect)
         send_hard_cache_reload(engine, new_hwnd)
         starter._set_phase_note("BROWSER_RESTART", f"⏳ Čekám na čisté dokreslení města ({spec['title']}) po obnově cache...")
         wait_render = time.monotonic() + 11.5
         while time.monotonic() < wait_render and starter._is_active_run():
             time.sleep(0.4)
+        engine.ctrl.ensure_maximized(new_hwnd, mon_rect=mon_rect)
     return new_hwnd
 
 

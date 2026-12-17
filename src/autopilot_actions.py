@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import random
 import re
 import time
+
+from src.win32_input import IS_WIN
 
 FIGHT_X1, FIGHT_X2 = 941, 946
 FIGHT_Y1, FIGHT_Y2 = 823, 826
@@ -48,16 +51,44 @@ class AutopilotActionsMixin:
         active_map = str(tel.get("activeMap") or "") if fresh else ""
         return active_map == "gg" or bool(cmd and cmd not in ("WAIT:MIMO_CB", "IDLE"))
 
+    def _dismiss_dimmed_city_splash_if_any(self, mx: int, my: int) -> bool:
+        """Zavre pripadny ztmaveny uvitaci banner ve meste (napr. start mistrovstvi/udalosti) klikem mimo nej."""
+        if not IS_WIN or self.scanner.is_center_dialog_open():
+            return False
+        u32, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+        hdc = u32.GetDC(None)
+        if not hdc:
+            return False
+        dim_icons = 0
+        try:
+            for lx in (30, 72, 114, 156, 198):
+                c = int(gdi.GetPixel(ctypes.c_void_p(hdc), int(mx + lx), int(my + 885)))
+                if c >= 0:
+                    r, g, b = (c & 0xFF), ((c >> 8) & 0xFF), ((c >> 16) & 0xFF)
+                    if 38 <= r <= 94 and 24 <= g <= 66 and 10 <= b <= 38 and (r - b) >= 14 and r > g > b:
+                        dim_icons += 1
+        finally:
+            u32.ReleaseDC(None, ctypes.c_void_p(hdc))
+        if dim_icons >= 4:
+            self._click_local(SAFE_MAP_X, SAFE_MAP_Y, hold_ms=18)
+            time.sleep(0.26)
+            return True
+        return False
+
     def _align_city_to_rt_for_cb(self, hwnd: int) -> None:
-        """Oddali kameru mesta a 3 tahy ji dorazi do praveho horniho rohu (RT), kde stoji budova CB."""
+        """Maximalizuje okno, zavre pripadne bannery, oddali kameru mesta a 3 tahy ji dorazi do rohu RT."""
         self.ctrl.release_r()
-        self._sync_monitor_for_hwnd(hwnd)
+        if hwnd:
+            self.ctrl.ensure_maximized(hwnd)
+        mx, my, _, _ = self._sync_monitor_for_hwnd(hwnd)
         self.scanner.refresh_snapshot()
         self.dismiss_modal_popup_if_open(False)
         cx, cy = self.scanner.find_top_right_close_btn()
         if cx > 0 and cy > 0:
             self._click_local(cx, cy, hold_ms=16)
             time.sleep(0.18)
+        self.scanner.refresh_snapshot()
+        self._dismiss_dimmed_city_splash_if_any(mx, my)
         self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
         time.sleep(0.03)
         self.ctrl.wheel_down(12)
@@ -67,7 +98,7 @@ class AutopilotActionsMixin:
         time.sleep(0.18)
 
     def enter_cb_from_city(self, world: str | None = None) -> str:
-        """Probudi/spusti zvoleny svet FoE a pokud je hra ve meste (WAIT:MIMO_CB), srovna RT a klikne na budovu CB."""
+        """Probudi/spusti zvoleny svet FoE v maximalizovanem okne a z mesta (WAIT:MIMO_CB) srovna RT a klikne na CB."""
         if getattr(self, "_cb_nav_busy", False):
             return "busy"
         self._cb_nav_busy = True
@@ -81,12 +112,13 @@ class AutopilotActionsMixin:
             if not hwnd:
                 url = self.get_world_foe_url(target_world)
                 self.ctrl.launch_browser_foe(url, new_window=True)
-                self.log(f"Spoustim Svet {target_world} v novem okne Chrome — cekam na nacteni...")
+                self.log(f"Spoustim Svet {target_world} v novem maximalizovanem okne Chrome — cekam na nacteni...")
                 deadline_launch = time.monotonic() + 18.0
                 while time.monotonic() < deadline_launch and self._running:
                     time.sleep(0.5)
                     hwnd, _, _ = self.ctrl.find_foe_window(target_world)
                     if hwnd:
+                        self.ctrl.ensure_maximized(hwnd)
                         time.sleep(3.5)
                         break
                 if not hwnd:

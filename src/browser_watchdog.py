@@ -235,29 +235,12 @@ class BrowserWatchdog:
         self,
         hwnd: int,
         mon_rect: tuple[int, int, int, int],
-        was_zoomed: bool,
-        win_rect: tuple[int, int, int, int] | None,
+        was_zoomed: bool = True,
+        win_rect: tuple[int, int, int, int] | None = None,
     ) -> None:
-        if not IS_WIN or not hwnd:
-            return
-        u32 = ctypes.windll.user32
-        if not u32.IsWindow(wintypes.HWND(hwnd)):
-            return
-        mx, my, mw, mh = mon_rect
-        try:
-            if u32.IsIconic(wintypes.HWND(hwnd)):
-                u32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
-                time.sleep(0.08)
-            if was_zoomed:
-                if self.engine.ctrl.get_monitor_rect(hwnd)[:2] != (mx, my):
-                    u32.MoveWindow(wintypes.HWND(hwnd), mx + 40, my + 40, min(1280, mw), min(800, mh), True)
-                    time.sleep(0.06)
-                if not u32.IsZoomed(wintypes.HWND(hwnd)):
-                    u32.ShowWindow(wintypes.HWND(hwnd), SW_MAXIMIZE)
-            elif win_rect is not None and win_rect[2] >= 600 and win_rect[3] >= 400:
-                u32.MoveWindow(wintypes.HWND(hwnd), win_rect[0], win_rect[1], win_rect[2], win_rect[3], True)
-        except Exception:
-            pass
+        """Vzdy presune okno FoE na cilovy monitor a plne ho maximalizuje (1920x1080)."""
+        _ = (was_zoomed, win_rect)
+        self.engine.ctrl.ensure_maximized(hwnd, mon_rect=mon_rect)
 
     def _perform_browser_recycle(self, world: str | None, reason: str, is_manual: bool) -> None:
         target_world = self.engine.resolve_world(world)
@@ -317,7 +300,7 @@ class BrowserWatchdog:
                 self._note = f"🌐 Spouštím čerstvé okno {spec['title']}..."
             self.engine.ctrl.launch_browser_foe(self.engine.get_world_foe_url(target_world), new_window=True)
 
-            new_hwnd, bridge_ready = 0, False
+            new_hwnd, bridge_ready, maximized_early = 0, False, False
             wait_deadline = time.monotonic() + 38.0
             while time.monotonic() < wait_deadline and self._running:
                 time.sleep(0.55)
@@ -330,6 +313,9 @@ class BrowserWatchdog:
                     cand_h, _, _ = self.engine.ctrl.find_foe_window(target_world)
                     if cand_h and cand_h != old_hwnd:
                         new_hwnd = cand_h
+                if new_hwnd and not maximized_early:
+                    self._restore_window_geometry(new_hwnd, mon_rect)
+                    maximized_early = True
                 _, tel_at = self.engine._get_world_tel_pair(target_world)
                 if tel_at >= launch_epoch:
                     bridge_ready = True
@@ -339,7 +325,8 @@ class BrowserWatchdog:
             if not new_hwnd:
                 new_hwnd, _, _ = self.engine.ctrl.find_foe_window(target_world)
             if new_hwnd:
-                self._restore_window_geometry(new_hwnd, mon_rect, was_zoomed, saved_rect)
+                self._restore_window_geometry(new_hwnd, mon_rect)
+                self.engine.ctrl.bring_to_foreground(new_hwnd)
 
             if not bridge_ready:
                 extra_wait = time.monotonic() + 10.0
