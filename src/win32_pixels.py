@@ -12,11 +12,11 @@ from PIL import Image
 IS_WIN = sys.platform == "win32"
 SRCCOPY = 0x00CC0020
 
-# Stredovy vyrez pro 1920x1080 (X=520..1399, Y=225..879) — pokryva i sirokou Spravu armady a krizek [X]
+# Stredovy vyrez pro 1920x1080 (X=520..1399, Y=225..889) — pokryva i posunute Provincni budovy a krizek [X]
 CAP_X = 520
 CAP_Y = 225
 CAP_W = 880
-CAP_H = 655
+CAP_H = 665
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -54,7 +54,7 @@ class ScreenScanner:
         self.modal_kind = 0
         self.modal_click_x = 0
         self.modal_click_y = 0
-        self.postavit_click_x = 1265
+        self.postavit_click_x = 1268
         self.postavit_click_y = 691
         self.wave2_retreat_x = 1143
         self.wave2_retreat_y = 820
@@ -264,7 +264,7 @@ class ScreenScanner:
         return 100 <= r <= 220 and 15 <= g <= 75 and 8 <= b <= 58 and (r - g) >= 60 and (r - b) >= 68 and (g - b) <= 28
 
     def is_provincni_budovy_open(self) -> bool:
-        """Detekuje okno Provincni budovy a ulozi skutecny svisly stred vinoveho zahlavi (nikoliv jen horni hranu)."""
+        """Detekuje okno Provincni budovy a ulozi skutecny svisly stred vinoveho zahlavi."""
         hdr_ys: list[int] = []
         for sy in range(295, 412, 3):
             if self.is_crimson_header(620, sy) and self.is_crimson_header(1280, sy):
@@ -277,13 +277,65 @@ class ScreenScanner:
             return False
 
         mid_hdr_y = int(round(sum(hdr_ys) / len(hdr_ys)))
-        p_start = max(575, mid_hdr_y + 245)
-        p_end = min(735, mid_hdr_y + 335)
+        p_start = max(565, mid_hdr_y + 235)
+        p_end = min(745, mid_hdr_y + 355)
         for py in range(p_start, p_end, 5):
             if self.is_parchment(585, py) and self.is_parchment(960, py) and self.is_parchment(1265, py):
+                # Odfiltruje okno napovedy 'Budovy provincii bitvy', ktere ma dole zelene tlacitko OK
+                grn_ok = any(
+                    self.is_green_modal_btn(928, gy) and self.is_green_modal_btn(992, gy)
+                    for gy in range(735, 845, 4)
+                )
+                if grn_ok:
+                    return False
                 self.budovy_hdr_y = mid_hdr_y
                 return True
         return False
+
+    def find_provincni_budovy_ok_btn(self) -> tuple[int, int]:
+        """Najde spodni stredove oranzove tlacitko 'OK' (X=960) okna Provincni budovy."""
+        if not self.is_provincni_budovy_open():
+            return (0, 0)
+        hdr_y = self.budovy_hdr_y or 338
+        y_min = max(725, hdr_y + 380)
+        y_max = min(CAP_Y + CAP_H - 4, hdr_y + 505)
+        ys_hit: list[int] = []
+        for sy in range(y_min, y_max, 2):
+            if (
+                self.is_orange_modal_btn(925, sy)
+                and self.is_orange_modal_btn(995, sy)
+                and not self.is_orange_modal_btn(835, sy)
+                and not self.is_orange_modal_btn(1085, sy)
+            ):
+                ys_hit.append(sy)
+        if len(ys_hit) >= 3:
+            return (960, int(round(sum(ys_hit) / len(ys_hit))))
+        return (0, 0)
+
+    def find_lower_green_ok_btn(self) -> tuple[int, int]:
+        """Detekuje spodni zelene tlacitko 'OK' (napoveda 'Budovy provincii bitvy' i 1kolovy Vysledek bitvy)."""
+        if self.is_battle_wave2_open():
+            return (0, 0)
+        has_hdr = any(
+            self.is_crimson_header(760, hy) and self.is_crimson_header(1160, hy)
+            for hy in range(268, 415, 4)
+        )
+        if not has_hdr:
+            return (0, 0)
+        ys_hit: list[int] = []
+        for sy in range(735, 848, 3):
+            if (
+                self.is_green_modal_btn(925, sy)
+                and self.is_green_modal_btn(995, sy)
+                and not self.is_green_modal_btn(830, sy)
+                and not self.is_green_modal_btn(1090, sy)
+                and not self.is_orange_modal_btn(830, sy)
+                and not self.is_red_modal_btn(1100, sy)
+            ):
+                ys_hit.append(sy)
+        if len(ys_hit) >= 2:
+            return (960, int(round(sum(ys_hit) / len(ys_hit))))
+        return (0, 0)
 
     def is_army_management_open(self) -> bool:
         """Detekuje okno Sprava armady (tmave drevo bez pergamenu, vinova lista + 3 spodni tlacitka / modry krizek)."""
@@ -327,42 +379,56 @@ class ScreenScanner:
                 if btn_rows >= 2:
                     return True
 
-        cyan_xs = [sx for sx in range(1255, 1358, 3) if self.is_cyan_close_btn(sx, hdr_y)]
-        if 3 <= len(cyan_xs) <= 16 and not self.is_cyan_close_btn(cyan_xs[0], hdr_y - 26):
+        cyan_xs = [sx for sx in range(1255, 1364, 3) if self.is_cyan_close_btn(sx, hdr_y)]
+        if 3 <= len(cyan_xs) <= 18 and not self.is_cyan_close_btn(cyan_xs[0], hdr_y - 26):
             return True
         return False
 
     def find_top_right_close_btn(self) -> tuple[int, int]:
-        """Vrati presne (x, y) modreho zaviraciho krizku [X] uvnitr zahlavi bez modreho pozadi mapy za oknem."""
+        """Vrati presne (x, y) praveho zaviraciho krizku [X] — vynecha sousedni otaznik [?] vlevo."""
         is_bud = self.is_provincni_budovy_open()
         is_arm = False if is_bud else self.is_army_management_open()
         if not is_bud and not is_arm:
             return (0, 0)
 
         base_y = self.budovy_hdr_y if is_bud else self.army_hdr_y
-        x_min, x_max = (1310, 1360) if is_bud else (1268, 1354)
+        x_min, x_max = (1285, 1372) if is_bud else (1255, 1362)
         y_min = max(255, base_y - 9)
         y_max = min(425, base_y + 10)
 
-        xs_acc: list[int] = []
-        ys_acc: list[int] = []
-        for sy in range(y_min, y_max, 2):
-            for sx in range(x_min, x_max, 2):
-                if self.is_cyan_close_btn(sx, sy):
-                    xs_acc.append(sx)
-                    ys_acc.append(sy)
+        col_ys: dict[int, list[int]] = {}
+        for sx in range(x_min, x_max, 2):
+            ys_col = [sy for sy in range(y_min, y_max, 2) if self.is_cyan_close_btn(sx, sy)]
+            if ys_col:
+                col_ys[sx] = ys_col
 
-        if len(xs_acc) >= 4:
-            cx = int(round(sum(xs_acc) / len(xs_acc)))
-            cy = int(round(sum(ys_acc) / len(ys_acc)))
-            if abs(cy - base_y) <= 10:
-                return (cx, cy)
-        return (1334, base_y) if is_bud else (1292, base_y)
+        if col_ys:
+            clusters: list[list[int]] = []
+            for sx in sorted(col_ys.keys()):
+                if not clusters or (sx - clusters[-1][-1]) >= 5:
+                    clusters.append([sx])
+                else:
+                    clusters[-1].append(sx)
+
+            right_cluster = clusters[-1]
+            pts_x: list[int] = []
+            pts_y: list[int] = []
+            for sx in right_cluster:
+                for sy in col_ys[sx]:
+                    pts_x.append(sx)
+                    pts_y.append(sy)
+            if len(pts_x) >= 3:
+                cx = int(round(sum(pts_x) / len(pts_x)))
+                cy = int(round(sum(pts_y) / len(pts_y)))
+                if (not is_bud or cx >= 1340) and abs(cy - base_y) <= 10:
+                    return (cx, cy)
+
+        return (1349, base_y) if is_bud else (1292, base_y)
 
     def count_occupied_camp_slots(self) -> int:
         hdr_y = self.budovy_hdr_y or 338
-        y_top = max(348, hdr_y + 24)
-        y_bot = min(448, hdr_y + 66)
+        y_top = max(295, hdr_y + 20)
+        y_bot = min(455, hdr_y + 68)
         count = 0
         last_hit_x = -999
         for sx in range(650, 1311, 4):
@@ -378,33 +444,54 @@ class ScreenScanner:
         return count
 
     def find_polni_tabor_postavit(self) -> int:
+        """Najde 2. tlacitko 'Postavit' shora (Polni tabor -40 %) pred i po vykresleni pruhu '50 Nyni'."""
         if not self.is_provincni_budovy_open():
             return 0
         hdr_y = self.budovy_hdr_y or 338
-        y_start = max(645, hdr_y + 312)
-        y_end = min(768, hdr_y + 402)
-        ora_sum, ora_cnt = 0, 0
-        gry_sum, gry_cnt = 0, 0
-        for sy in range(y_start, y_end, 3):
-            r1, g1, b1 = self.get_rgb(1225, sy)
-            r2, g2, b2 = self.get_rgb(1300, sy)
-            ora1 = 125 <= r1 <= 225 and 68 <= g1 <= 170 and 10 <= b1 <= 82 and (r1 - b1) >= 72 and (r1 - g1) >= 30
-            ora2 = 125 <= r2 <= 225 and 68 <= g2 <= 170 and 10 <= b2 <= 82 and (r2 - b2) >= 72 and (r2 - g2) >= 30
-            if ora1 and ora2:
-                ora_sum += sy
-                ora_cnt += 1
+        y_start = max(515, hdr_y + 180)
+        y_end = min(CAP_Y + CAP_H - 6, hdr_y + 515)
+
+        row_kinds: list[tuple[int, int]] = []
+        for sy in range(y_start, y_end, 2):
+            ora_hits = 0
+            gry_hits = 0
+            for sx in (1232, 1268, 1308):
+                r, g, b = self.get_rgb(sx, sy)
+                if 122 <= r <= 235 and 62 <= g <= 175 and 8 <= b <= 86 and (r - b) >= 68 and (r - g) >= 28:
+                    ora_hits += 1
+                elif 84 <= r <= 175 and 80 <= g <= 170 and 70 <= b <= 160 and abs(r - g) <= 14 and 2 <= (r - b) <= 28:
+                    gry_hits += 1
+            if ora_hits >= 2:
+                row_kinds.append((sy, 1))
+            elif gry_hits >= 2:
+                row_kinds.append((sy, -1))
+
+        clusters: list[list[tuple[int, int]]] = []
+        for sy, kind in row_kinds:
+            if not clusters or (sy - clusters[-1][-1][0]) > 24:
+                clusters.append([(sy, kind)])
             else:
-                gry1 = 88 <= r1 <= 172 and 83 <= g1 <= 168 and 73 <= b1 <= 158 and abs(r1 - g1) <= 14 and 3 <= (r1 - b1) <= 26
-                gry2 = 88 <= r2 <= 172 and 83 <= g2 <= 168 and 73 <= b2 <= 158 and abs(r2 - g2) <= 14 and 3 <= (r2 - b2) <= 26
-                if gry1 and gry2:
-                    gry_sum += sy
-                    gry_cnt += 1
-        if ora_cnt >= 3:
-            self.postavit_click_x, self.postavit_click_y = 1265, int(round(ora_sum / ora_cnt))
-            return 1
-        if gry_cnt >= 3:
-            self.postavit_click_x, self.postavit_click_y = 1265, int(round(gry_sum / gry_cnt))
-            return -1
+                clusters[-1].append((sy, kind))
+
+        valid_btns: list[tuple[int, int, int]] = []
+        for cl in clusters:
+            if len(cl) >= 4:
+                cy = int(round(sum(item[0] for item in cl) / len(cl)))
+                o_cnt = sum(1 for item in cl if item[1] == 1)
+                g_cnt = sum(1 for item in cl if item[1] == -1)
+                valid_btns.append((cy, o_cnt, g_cnt))
+
+        if len(valid_btns) >= 2 and 70 <= (valid_btns[1][0] - valid_btns[0][0]) <= 138:
+            cy, o_cnt, g_cnt = valid_btns[1]
+            self.postavit_click_x, self.postavit_click_y = 1268, cy
+            return 1 if o_cnt >= max(2, g_cnt) else -1
+
+        for cy, o_cnt, g_cnt in valid_btns:
+            rel_y = cy - hdr_y
+            if 315 <= rel_y <= 418:
+                self.postavit_click_x, self.postavit_click_y = 1268, cy
+                return 1 if o_cnt >= max(2, g_cnt) else -1
+
         return 0
 
     def has_wide_modal_parchment(self, sy: int) -> bool:
@@ -492,7 +579,12 @@ class ScreenScanner:
     def is_province_parchment_open(self) -> bool:
         if self.is_provincni_budovy_open() or self.is_army_management_open() or self.is_parchment(600, 625):
             return False
-        if self.find_modal_popup() > 0 or self.is_battle_result_ok_open() or self.is_battle_wave2_open():
+        if (
+            self.find_modal_popup() > 0
+            or self.is_battle_result_ok_open()
+            or self.is_battle_wave2_open()
+            or self.find_lower_green_ok_btn()[0] > 0
+        ):
             return False
         upper_hits, lower_hits = 0, 0
         for sx in (840, 900, 960, 1020, 1080):
@@ -535,13 +627,14 @@ class ScreenScanner:
         return False
 
     def is_center_dialog_open(self) -> bool:
-        """Detekuje Provincie, Spravu armady, Provincni budovy, Vysledek bitvy (OK i 2. vlna) a modalni hlasky."""
+        """Detekuje Provincie, Spravu armady, Provincni budovy, napovedu, Vysledek bitvy i modalni hlasky."""
         if (
             self.is_provincni_budovy_open()
             or self.is_army_management_open()
             or self.find_modal_popup() > 0
             or self.is_battle_result_ok_open()
             or self.is_battle_wave2_open()
+            or self.find_lower_green_ok_btn()[0] > 0
         ):
             return True
         hits = 0
