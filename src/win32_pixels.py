@@ -264,17 +264,24 @@ class ScreenScanner:
         return 100 <= r <= 220 and 15 <= g <= 75 and 8 <= b <= 58 and (r - g) >= 60 and (r - b) >= 68 and (g - b) <= 28
 
     def is_provincni_budovy_open(self) -> bool:
-        hdr_ok = False
-        for sy in range(305, 376, 6):
+        """Detekuje okno Provincni budovy a ulozi skutecny svisly stred vinoveho zahlavi (nikoliv jen horni hranu)."""
+        hdr_ys: list[int] = []
+        for sy in range(295, 412, 3):
             if self.is_crimson_header(620, sy) and self.is_crimson_header(1280, sy):
-                if abs(self.get_rgb(620, sy)[0] - self.get_rgb(1280, sy)[0]) <= 20:
-                    self.budovy_hdr_y = sy
-                    hdr_ok = True
-                    break
-        if not hdr_ok:
+                if abs(self.get_rgb(620, sy)[0] - self.get_rgb(1280, sy)[0]) <= 22:
+                    hdr_ys.append(sy)
+                    continue
+            if len(hdr_ys) >= 2 and (sy - hdr_ys[-1]) >= 9:
+                break
+        if not hdr_ys:
             return False
-        for py in range(600, 656, 6):
+
+        mid_hdr_y = int(round(sum(hdr_ys) / len(hdr_ys)))
+        p_start = max(575, mid_hdr_y + 245)
+        p_end = min(735, mid_hdr_y + 335)
+        for py in range(p_start, p_end, 5):
             if self.is_parchment(585, py) and self.is_parchment(960, py) and self.is_parchment(1265, py):
+                self.budovy_hdr_y = mid_hdr_y
                 return True
         return False
 
@@ -283,19 +290,23 @@ class ScreenScanner:
         if self.is_provincni_budovy_open() or self.is_parchment(960, 520) or self.is_parchment(960, 690):
             return False
 
-        hdr_y = 0
-        for sy in range(268, 342, 4):
+        hdr_ys: list[int] = []
+        for sy in range(262, 365, 3):
             if self.is_crimson_header(655, sy) and self.is_crimson_header(765, sy):
                 if abs(self.get_rgb(655, sy)[0] - self.get_rgb(765, sy)[0]) <= 22:
-                    if not self.is_crimson_header(700, sy - 28):
-                        hdr_y = sy
-                        self.army_hdr_y = sy
-                        break
-        if hdr_y <= 0:
+                    if hdr_ys or not self.is_crimson_header(700, sy - 28):
+                        hdr_ys.append(sy)
+                        continue
+            if len(hdr_ys) >= 2 and (sy - hdr_ys[-1]) >= 9:
+                break
+        if not hdr_ys:
             return False
 
+        hdr_y = int(round(sum(hdr_ys) / len(hdr_ys)))
+        self.army_hdr_y = hdr_y
+
         btn_rows = 0
-        for sy in range(804, 829, 4):
+        for sy in range(796, 845, 4):
             left_ok = (
                 (self.is_orange_modal_btn(755, sy) and self.is_orange_modal_btn(850, sy))
                 or (self.is_green_modal_btn(755, sy) and self.is_green_modal_btn(850, sy))
@@ -316,37 +327,48 @@ class ScreenScanner:
                 if btn_rows >= 2:
                     return True
 
-        cyan_xs = [sx for sx in range(1255, 1358, 4) if self.is_cyan_close_btn(sx, hdr_y)]
-        if 3 <= len(cyan_xs) <= 13 and not self.is_cyan_close_btn(cyan_xs[0], hdr_y - 26):
+        cyan_xs = [sx for sx in range(1255, 1358, 3) if self.is_cyan_close_btn(sx, hdr_y)]
+        if 3 <= len(cyan_xs) <= 16 and not self.is_cyan_close_btn(cyan_xs[0], hdr_y - 26):
             return True
         return False
 
     def find_top_right_close_btn(self) -> tuple[int, int]:
-        """Vrati (x, y) modreho zaviraciho krizku [X] pro Spravu armady nebo Provincni budovy."""
+        """Vrati presne (x, y) modreho zaviraciho krizku [X] uvnitr zahlavi bez modreho pozadi mapy za oknem."""
         is_bud = self.is_provincni_budovy_open()
         is_arm = False if is_bud else self.is_army_management_open()
         if not is_bud and not is_arm:
             return (0, 0)
 
         base_y = self.budovy_hdr_y if is_bud else self.army_hdr_y
+        x_min, x_max = (1310, 1360) if is_bud else (1268, 1354)
+        y_min = max(255, base_y - 9)
+        y_max = min(425, base_y + 10)
+
         xs_acc: list[int] = []
         ys_acc: list[int] = []
-        for sy in range(max(255, base_y - 16), min(385, base_y + 18), 3):
-            for sx in range(1250, 1368, 3):
+        for sy in range(y_min, y_max, 2):
+            for sx in range(x_min, x_max, 2):
                 if self.is_cyan_close_btn(sx, sy):
                     xs_acc.append(sx)
                     ys_acc.append(sy)
+
         if len(xs_acc) >= 4:
-            return (int(round(sum(xs_acc) / len(xs_acc))), int(round(sum(ys_acc) / len(ys_acc))))
-        return (1332, base_y) if is_bud else (1292, base_y)
+            cx = int(round(sum(xs_acc) / len(xs_acc)))
+            cy = int(round(sum(ys_acc) / len(ys_acc)))
+            if abs(cy - base_y) <= 10:
+                return (cx, cy)
+        return (1334, base_y) if is_bud else (1292, base_y)
 
     def count_occupied_camp_slots(self) -> int:
+        hdr_y = self.budovy_hdr_y or 338
+        y_top = max(348, hdr_y + 24)
+        y_bot = min(448, hdr_y + 66)
         count = 0
         last_hit_x = -999
         for sx in range(650, 1311, 4):
             if (sx - last_hit_x) >= 120:
                 col_hits = 0
-                for sy in range(368, 397, 4):
+                for sy in range(y_top, y_bot, 4):
                     r, g, b = self.get_rgb(sx, sy)
                     if r >= 120 and g <= 58 and b <= 58 and (r - g) >= 70 and (r - b) >= 70:
                         col_hits += 1
@@ -358,19 +380,22 @@ class ScreenScanner:
     def find_polni_tabor_postavit(self) -> int:
         if not self.is_provincni_budovy_open():
             return 0
+        hdr_y = self.budovy_hdr_y or 338
+        y_start = max(645, hdr_y + 312)
+        y_end = min(768, hdr_y + 402)
         ora_sum, ora_cnt = 0, 0
         gry_sum, gry_cnt = 0, 0
-        for sy in range(660, 727, 3):
+        for sy in range(y_start, y_end, 3):
             r1, g1, b1 = self.get_rgb(1225, sy)
             r2, g2, b2 = self.get_rgb(1300, sy)
-            ora1 = 125 <= r1 <= 220 and 70 <= g1 <= 165 and 12 <= b1 <= 78 and (r1 - b1) >= 72 and (r1 - g1) >= 32
-            ora2 = 125 <= r2 <= 220 and 70 <= g2 <= 165 and 12 <= b2 <= 78 and (r2 - b2) >= 72 and (r2 - g2) >= 32
+            ora1 = 125 <= r1 <= 225 and 68 <= g1 <= 170 and 10 <= b1 <= 82 and (r1 - b1) >= 72 and (r1 - g1) >= 30
+            ora2 = 125 <= r2 <= 225 and 68 <= g2 <= 170 and 10 <= b2 <= 82 and (r2 - b2) >= 72 and (r2 - g2) >= 30
             if ora1 and ora2:
                 ora_sum += sy
                 ora_cnt += 1
             else:
-                gry1 = 90 <= r1 <= 168 and 85 <= g1 <= 165 and 75 <= b1 <= 155 and abs(r1 - g1) <= 12 and 4 <= (r1 - b1) <= 24
-                gry2 = 90 <= r2 <= 168 and 85 <= g2 <= 165 and 75 <= b2 <= 155 and abs(r2 - g2) <= 12 and 4 <= (r2 - b2) <= 24
+                gry1 = 88 <= r1 <= 172 and 83 <= g1 <= 168 and 73 <= b1 <= 158 and abs(r1 - g1) <= 14 and 3 <= (r1 - b1) <= 26
+                gry2 = 88 <= r2 <= 172 and 83 <= g2 <= 168 and 73 <= b2 <= 158 and abs(r2 - g2) <= 14 and 3 <= (r2 - b2) <= 26
                 if gry1 and gry2:
                     gry_sum += sy
                     gry_cnt += 1

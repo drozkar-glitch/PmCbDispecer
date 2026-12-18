@@ -212,11 +212,14 @@ class AutopilotActionsMixin:
 
     def close_any_center_dialogs(self, max_attempts: int = 8) -> None:
         self.ctrl.release_r()
+        close_btn_tries = 0
         for _ in range(max(1, max_attempts)):
             cmd = self._get_current_command()[1]
-            if not cmd or cmd == "WAIT:MIMO_CB":
+            if cmd == "WAIT:MIMO_CB":
                 return
             self.scanner.refresh_snapshot()
+            if not cmd and not self.scanner.is_center_dialog_open():
+                return
             if self.dismiss_modal_popup_if_open(False) > 0:
                 continue
             if self.scanner.is_battle_result_ok_open():
@@ -228,8 +231,24 @@ class AutopilotActionsMixin:
                 continue
             close_x, close_y = self.scanner.find_top_right_close_btn()
             if close_x > 0 and close_y > 0:
-                self._click_local(close_x + random.randint(-4, 4), close_y + random.randint(-3, 3), hold_ms=16)
-                time.sleep(0.155)
+                close_btn_tries += 1
+                if close_btn_tries in (3, 6):
+                    self._click_local(
+                        SAFE_MAP_X + random.randint(-8, 8),
+                        SAFE_MAP_Y + random.randint(-12, 12),
+                        hold_ms=18,
+                    )
+                    time.sleep(0.16)
+                    continue
+                if close_btn_tries >= 2 and self.scanner.is_provincni_budovy_open():
+                    fx = 1334 if close_btn_tries % 2 == 0 else close_x
+                    fy = int(self.scanner.budovy_hdr_y or close_y)
+                    self._click_local(fx + random.randint(-2, 2), fy + random.randint(-2, 2), hold_ms=20)
+                else:
+                    self._click_local(close_x + random.randint(-3, 3), close_y + random.randint(-2, 2), hold_ms=18)
+                time.sleep(0.175)
+                self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+                time.sleep(0.03)
                 continue
             if not self.scanner.is_center_dialog_open():
                 return
@@ -387,14 +406,25 @@ class AutopilotActionsMixin:
         self.last_auto_action_at = time.monotonic()
         return False
 
-    def build_camp_in_sector(self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int, need_clicks: int = 1) -> bool:
+    def _should_abort_open_camp_build(self) -> bool:
+        """Prerusi rozestaveny druhy tabor jen pri vypnuti F9 nebo pri okamzite bojove akci."""
+        if not self.auto_toggle:
+            return True
+        cur_cmd = self._get_current_command()[1]
+        if cur_cmd == "WAIT:MIMO_CB":
+            return True
+        return cur_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "STOP:", "CALIB:", "TEST:"))
+
+    def build_camp_in_sector(
+        self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int, need_clicks: int = 1
+    ) -> bool:
         self.ctrl.release_r()
         self.reset_prep_state()
         self.last_auto_action_at = time.monotonic()
         gx, gy = self._resolve_target_xy(tx, ty, hwnd)
         self.scanner.refresh_snapshot()
         if self.scanner.is_center_dialog_open():
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
         if not self.auto_toggle or not self._get_current_command()[1].startswith("BUILD:"):
             return False
         now = time.monotonic()
@@ -405,7 +435,7 @@ class AutopilotActionsMixin:
         opened = self._click_sector_and_wait_dialog(gx, gy, 0.48 if can_reuse else 0.66)
         if not opened and can_reuse and self.auto_toggle:
             self.invalidate_camera_state()
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
             self.ensure_zoomed_out(True)
             self.move_camera_to_stop(stop_code)
             opened = self._click_sector_and_wait_dialog(gx, gy, 0.66)
@@ -418,19 +448,20 @@ class AutopilotActionsMixin:
         self.scanner.refresh_snapshot()
         bud_y = self.scanner.find_own_budova_btn_y()
         if bud_y <= 0:
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
             return False
         self._click_local(random.randint(1042, 1078), bud_y + random.randint(-4, 4), hold_ms=18)
-        bld_opened, wait_deadline = False, time.monotonic() + 0.95
+        self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+        bld_opened, wait_deadline = False, time.monotonic() + 1.05
         time.sleep(0.085)
         while time.monotonic() < wait_deadline and self.auto_toggle:
-            if not self._get_current_command()[1].startswith("BUILD:"):
-                self.close_any_center_dialogs(5)
+            if self._should_abort_open_camp_build():
+                self.close_any_center_dialogs(6)
                 return False
             self.scanner.refresh_snapshot()
             if self.dismiss_modal_popup_if_open(False) > 0:
-                self.close_any_center_dialogs(5)
+                self.close_any_center_dialogs(6)
                 self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
                 return False
             if self.scanner.is_provincni_budovy_open():
@@ -438,26 +469,54 @@ class AutopilotActionsMixin:
                 break
             time.sleep(0.028)
         if not bld_opened:
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
             return False
+
         built_now = 0
-        for _ in range(2 if need_clicks >= 2 else 1):
-            if not self.auto_toggle or not self._get_current_command()[1].startswith("BUILD:"):
+        max_builds = 2 if need_clicks >= 2 else 1
+        for slot_idx in range(max_builds):
+            if self._should_abort_open_camp_build():
                 break
-            time.sleep(0.075)
-            self.scanner.refresh_snapshot()
-            if self.scanner.count_occupied_camp_slots() >= 2 or self.scanner.find_polni_tabor_postavit() != 1:
+
+            btn_state = 0
+            ready_deadline = time.monotonic() + (0.45 if slot_idx == 0 else 0.95)
+            while time.monotonic() < ready_deadline and not self._should_abort_open_camp_build():
+                time.sleep(0.055)
+                self.scanner.refresh_snapshot()
+                if self.dismiss_modal_popup_if_open(False) > 0:
+                    btn_state = -2
+                    break
+                if not self.scanner.is_provincni_budovy_open():
+                    btn_state = -2
+                    break
+                if self.scanner.count_occupied_camp_slots() >= 2:
+                    btn_state = -2
+                    break
+                btn_state = self.scanner.find_polni_tabor_postavit()
+                if btn_state == 1:
+                    break
+
+            if btn_state != 1:
                 break
-            self._click_local(self.scanner.postavit_click_x + random.randint(-18, 18), self.scanner.postavit_click_y + random.randint(-3, 3), hold_ms=18)
+
+            self._click_local(
+                self.scanner.postavit_click_x + random.randint(-16, 16),
+                self.scanner.postavit_click_y + random.randint(-3, 3),
+                hold_ms=20,
+            )
             built_now += 1
             self.last_auto_action_at = time.monotonic()
+            time.sleep(0.035)
+            self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
             time.sleep(0.28)
             self.scanner.refresh_snapshot()
             if self.dismiss_modal_popup_if_open(False) > 0:
                 break
+
         self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
-        self.close_any_center_dialogs(5)
+        time.sleep(0.08)
+        self.close_any_center_dialogs(8)
         self.last_auto_action_at = time.monotonic()
         return built_now > 0
 
@@ -466,7 +525,7 @@ class AutopilotActionsMixin:
             return False
         self.scanner.refresh_snapshot()
         if self.dismiss_modal_popup_if_open(False) > 0:
-            self.close_any_center_dialogs(5)
+            self.close_any_center_dialogs(6)
             self.manual_dialog_latched = False
             return False
         if (time.monotonic() - self.last_auto_action_at) < 1.9:
@@ -478,6 +537,11 @@ class AutopilotActionsMixin:
             if (
                 self.scanner.is_battle_result_ok_open()
                 or self.scanner.is_battle_wave2_open()
+                or (
+                    self.scanner.is_provincni_budovy_open()
+                    and not self.ctrl.is_lbutton_pressed()
+                    and (time.monotonic() - self.last_manual_click_at) > 2.2
+                )
                 or (self.scanner.is_army_management_open() and (time.monotonic() - self.last_manual_click_at) > 1.8)
             ):
                 self.close_any_center_dialogs(8)
