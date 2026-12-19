@@ -12,11 +12,11 @@ from PIL import Image
 IS_WIN = sys.platform == "win32"
 SRCCOPY = 0x00CC0020
 
-# Stredovy vyrez pro 1920x1080 (X=520..1399, Y=225..889) — pokryva i posunute Provincni budovy a krizek [X]
+# Stredovy vyrez pro 1920x1080 (X=520..1399, Y=225..909) — pokryva cele Provincni budovy vcetne spodniho OK i [X]
 CAP_X = 520
 CAP_Y = 225
 CAP_W = 880
-CAP_H = 665
+CAP_H = 685
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -59,7 +59,7 @@ class ScreenScanner:
         self.wave2_retreat_x = 1143
         self.wave2_retreat_y = 820
         self.army_hdr_y = 305
-        self.budovy_hdr_y = 338
+        self.budovy_hdr_y = 335
 
         if IS_WIN:
             self._user32 = ctypes.windll.user32
@@ -245,7 +245,7 @@ class ScreenScanner:
 
     def is_cyan_close_btn(self, sx: int, sy: int) -> bool:
         r, g, b = self.get_rgb(sx, sy)
-        return 55 <= r <= 205 and 128 <= g <= 245 and 148 <= b <= 255 and (b - r) >= 22 and (g - r) >= 12
+        return 45 <= r <= 205 and 58 <= g <= 245 and 82 <= b <= 255 and (b - r) >= 18 and (b - g) >= 8 and (g - r) >= 5
 
     def is_grey_action_btn(self, sx: int, sy: int) -> bool:
         r, g, b = self.get_rgb(sx, sy)
@@ -281,10 +281,9 @@ class ScreenScanner:
         p_end = min(745, mid_hdr_y + 355)
         for py in range(p_start, p_end, 5):
             if self.is_parchment(585, py) and self.is_parchment(960, py) and self.is_parchment(1265, py):
-                # Odfiltruje okno napovedy 'Budovy provincii bitvy', ktere ma dole zelene tlacitko OK
                 grn_ok = any(
                     self.is_green_modal_btn(928, gy) and self.is_green_modal_btn(992, gy)
-                    for gy in range(735, 845, 4)
+                    for gy in range(735, 865, 4)
                 )
                 if grn_ok:
                     return False
@@ -293,12 +292,12 @@ class ScreenScanner:
         return False
 
     def find_provincni_budovy_ok_btn(self) -> tuple[int, int]:
-        """Najde spodni stredove oranzove tlacitko 'OK' (X=960) okna Provincni budovy."""
+        """Najde spodni stredove oranzove tlacitko 'OK' (X=960, Y~841) okna Provincni budovy."""
         if not self.is_provincni_budovy_open():
             return (0, 0)
-        hdr_y = self.budovy_hdr_y or 338
+        hdr_y = self.budovy_hdr_y or 335
         y_min = max(725, hdr_y + 380)
-        y_max = min(CAP_Y + CAP_H - 4, hdr_y + 505)
+        y_max = min(CAP_Y + CAP_H - 4, hdr_y + 540)
         ys_hit: list[int] = []
         for sy in range(y_min, y_max, 2):
             if (
@@ -323,7 +322,7 @@ class ScreenScanner:
         if not has_hdr:
             return (0, 0)
         ys_hit: list[int] = []
-        for sy in range(735, 848, 3):
+        for sy in range(735, 865, 3):
             if (
                 self.is_green_modal_btn(925, sy)
                 and self.is_green_modal_btn(995, sy)
@@ -385,27 +384,27 @@ class ScreenScanner:
         return False
 
     def find_top_right_close_btn(self) -> tuple[int, int]:
-        """Vrati presne (x, y) praveho zaviraciho krizku [X] — vynecha sousedni otaznik [?] vlevo."""
+        """Vrati presne (x, y) praveho zaviraciho krizku [X] (X~1344) — vynecha sousedni otaznik [?] vlevo."""
         is_bud = self.is_provincni_budovy_open()
         is_arm = False if is_bud else self.is_army_management_open()
         if not is_bud and not is_arm:
             return (0, 0)
 
         base_y = self.budovy_hdr_y if is_bud else self.army_hdr_y
-        x_min, x_max = (1285, 1372) if is_bud else (1255, 1362)
+        x_min, x_max = (1295, 1360) if is_bud else (1255, 1358)
         y_min = max(255, base_y - 9)
         y_max = min(425, base_y + 10)
 
         col_ys: dict[int, list[int]] = {}
-        for sx in range(x_min, x_max, 2):
+        for sx in range(x_min, x_max):
             ys_col = [sy for sy in range(y_min, y_max, 2) if self.is_cyan_close_btn(sx, sy)]
-            if ys_col:
+            if len(ys_col) >= 2:
                 col_ys[sx] = ys_col
 
         if col_ys:
             clusters: list[list[int]] = []
             for sx in sorted(col_ys.keys()):
-                if not clusters or (sx - clusters[-1][-1]) >= 5:
+                if not clusters or (sx - clusters[-1][-1]) >= 4:
                     clusters.append([sx])
                 else:
                     clusters[-1].append(sx)
@@ -417,16 +416,16 @@ class ScreenScanner:
                 for sy in col_ys[sx]:
                     pts_x.append(sx)
                     pts_y.append(sy)
-            if len(pts_x) >= 3:
+            if len(pts_x) >= 6:
                 cx = int(round(sum(pts_x) / len(pts_x)))
                 cy = int(round(sum(pts_y) / len(pts_y)))
-                if (not is_bud or cx >= 1340) and abs(cy - base_y) <= 10:
+                if (not is_bud or 1336 <= cx <= 1351) and abs(cy - base_y) <= 10:
                     return (cx, cy)
 
-        return (1349, base_y) if is_bud else (1292, base_y)
+        return (1344, base_y) if is_bud else (1292, base_y)
 
     def count_occupied_camp_slots(self) -> int:
-        hdr_y = self.budovy_hdr_y or 338
+        hdr_y = self.budovy_hdr_y or 335
         y_top = max(295, hdr_y + 20)
         y_bot = min(455, hdr_y + 68)
         count = 0
@@ -444,10 +443,10 @@ class ScreenScanner:
         return count
 
     def find_polni_tabor_postavit(self) -> int:
-        """Najde 2. tlacitko 'Postavit' shora (Polni tabor -40 %) pred i po vykresleni pruhu '50 Nyni'."""
+        """Najde 2. tlacitko 'Postavit' shora (Polni tabor -40 %, X~1268, Y~691)."""
         if not self.is_provincni_budovy_open():
             return 0
-        hdr_y = self.budovy_hdr_y or 338
+        hdr_y = self.budovy_hdr_y or 335
         y_start = max(515, hdr_y + 180)
         y_end = min(CAP_Y + CAP_H - 6, hdr_y + 515)
 

@@ -243,10 +243,10 @@ class AutopilotActionsMixin:
                 self._retreat_from_wave2_result()
                 continue
             ok_bx, ok_by = self.scanner.find_provincni_budovy_ok_btn()
-            if ok_bx > 0 and ok_by > 0 and budovy_ok_tries < 2:
+            if ok_bx > 0 and ok_by > 0 and budovy_ok_tries < 3:
                 budovy_ok_tries += 1
                 self._click_local(ok_bx + random.randint(-22, 22), ok_by + random.randint(-3, 3), hold_ms=18)
-                time.sleep(0.175)
+                time.sleep(0.18)
                 self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
                 time.sleep(0.03)
                 continue
@@ -262,7 +262,7 @@ class AutopilotActionsMixin:
                     time.sleep(0.16)
                     continue
                 if self.scanner.is_provincni_budovy_open():
-                    fx = 1349 if close_btn_tries % 2 == 0 else max(1342, close_x)
+                    fx = 1344 if close_btn_tries % 2 == 0 else max(1338, min(1350, close_x))
                     fy = int(self.scanner.budovy_hdr_y or close_y)
                     self._click_local(fx + random.randint(-2, 2), fy + random.randint(-2, 2), hold_ms=20)
                 else:
@@ -439,6 +439,8 @@ class AutopilotActionsMixin:
     def build_camp_in_sector(
         self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int, need_clicks: int = 1
     ) -> bool:
+        """Otevre Provincni budovy a v overene smycce dostavi Polni tabor (-40 %) az do 2 obsazenych slotu."""
+        _ = need_clicks
         self.ctrl.release_r()
         self.reset_prep_state()
         self.last_auto_action_at = time.monotonic()
@@ -474,7 +476,7 @@ class AutopilotActionsMixin:
             return False
         self._click_local(random.randint(1042, 1078), bud_y + random.randint(-4, 4), hold_ms=18)
         self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
-        bld_opened, wait_deadline = False, time.monotonic() + 1.05
+        bld_opened, wait_deadline = False, time.monotonic() + 1.15
         time.sleep(0.085)
         while time.monotonic() < wait_deadline and self.auto_toggle:
             if self._should_abort_open_camp_build():
@@ -494,54 +496,76 @@ class AutopilotActionsMixin:
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
             return False
 
-        self.scanner.refresh_snapshot()
-        prev_occupied = self.scanner.count_occupied_camp_slots()
         built_now = 0
-        max_builds = 2 if need_clicks >= 2 else 1
-
-        for slot_idx in range(max_builds):
-            if self._should_abort_open_camp_build():
+        abort_all = False
+        for attempt in range(4):
+            if abort_all or self._should_abort_open_camp_build():
                 break
 
             btn_state = 0
-            layout_settle_until = (time.monotonic() + 0.30) if slot_idx > 0 else 0.0
-            ready_deadline = time.monotonic() + (0.50 if slot_idx == 0 else 1.25)
+            occ_before = 0
+            ready_deadline = time.monotonic() + (0.65 if attempt == 0 else 1.10)
             while time.monotonic() < ready_deadline and not self._should_abort_open_camp_build():
                 time.sleep(0.055)
                 self.scanner.refresh_snapshot()
                 if self.dismiss_modal_popup_if_open(False) > 0:
+                    abort_all = True
                     btn_state = -2
                     break
                 if not self.scanner.is_provincni_budovy_open():
+                    abort_all = True
                     btn_state = -2
                     break
-                cur_occ = self.scanner.count_occupied_camp_slots()
-                if cur_occ >= 2:
+                occ_before = self.scanner.count_occupied_camp_slots()
+                if occ_before >= 2:
+                    abort_all = True
                     btn_state = -2
                     break
-                if slot_idx > 0 and cur_occ <= prev_occupied and time.monotonic() < layout_settle_until:
-                    continue
                 btn_state = self.scanner.find_polni_tabor_postavit()
                 if btn_state == 1:
-                    prev_occupied = max(prev_occupied, cur_occ)
                     break
 
-            if btn_state != 1:
+            if abort_all or btn_state != 1:
                 break
 
             self._click_local(
                 self.scanner.postavit_click_x + random.randint(-16, 16),
                 self.scanner.postavit_click_y + random.randint(-3, 3),
-                hold_ms=20,
+                hold_ms=22,
             )
-            built_now += 1
             self.last_auto_action_at = time.monotonic()
             time.sleep(0.035)
             self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
-            time.sleep(0.32)
-            self.scanner.refresh_snapshot()
-            if self.dismiss_modal_popup_if_open(False) > 0:
+
+            slot_confirmed = False
+            confirm_deadline = time.monotonic() + 1.15
+            while time.monotonic() < confirm_deadline and not self._should_abort_open_camp_build():
+                time.sleep(0.06)
+                self.scanner.refresh_snapshot()
+                if self.dismiss_modal_popup_if_open(False) > 0:
+                    abort_all = True
+                    break
+                if not self.scanner.is_provincni_budovy_open():
+                    abort_all = True
+                    break
+                cur_occ = self.scanner.count_occupied_camp_slots()
+                if cur_occ > occ_before:
+                    built_now += max(1, cur_occ - occ_before)
+                    self.last_auto_action_at = time.monotonic()
+                    slot_confirmed = True
+                    if cur_occ >= 2:
+                        abort_all = True
+                    break
+
+            if abort_all:
                 break
+            if slot_confirmed:
+                # Po 1. taboru dame FoE cas na odemceni tlacitka Postavit pred klikem na 2. tabor
+                cooldown_end = time.monotonic() + 0.55
+                while time.monotonic() < cooldown_end and not self._should_abort_open_camp_build():
+                    time.sleep(0.06)
+            else:
+                time.sleep(0.15)
 
         self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
         time.sleep(0.10)
