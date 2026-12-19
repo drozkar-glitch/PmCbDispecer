@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v6';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v7';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -84,10 +84,12 @@ body {
 .theme-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .tbtn { border: 1px solid var(--brd); background: var(--inp); color: var(--sub); border-radius: 10px; padding: 7px 6px; font-size: 12px; font-weight: 700; cursor: pointer; }
 .tbtn.active { border-color: var(--acc); color: var(--acc); }
+.tbtn.armed-w { border-color: var(--ok); color: var(--ok); }
 .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin-bottom: 8px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .grid5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 8px 0; }
 .wbtn { border: 1px solid var(--brd); background: var(--inp); color: var(--text); border-radius: 11px; padding: 8px 6px; font-size: 13px; font-weight: 700; cursor: pointer; text-align: center; }
+.wbtn.armed-w { border-color: var(--ok); background: rgba(16, 185, 129, 0.10); }
 .wbtn.sel { border: 2px solid var(--acc); }
 .wbtn small { display: block; font-size: 11px; color: var(--sub); font-weight: 600; margin-top: 2px; }
 .wbtn.live small { color: var(--ok); }
@@ -134,7 +136,7 @@ body {
 
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-    <b style="font-size:13px;">🌍 Světy FoE</b>
+    <b style="font-size:13px;">🌍 Světy FoE (priorita H)</b>
     <button class="tbtn" id="btn-extra-w" style="padding:4px 9px;">⋯ Další (C až G)</button>
   </div>
   <div class="grid3" id="w-primary"></div>
@@ -323,7 +325,8 @@ async function postAction(payload) {
 function pickWorld(ltr) {
   selectedWorld = ltr;
   localStorage.setItem('pmcb_sel_world', ltr);
-  postAction({action: 'select_world', world: ltr, focusWindow: true});
+  const autoRunning = Boolean(lastState?.autoToggle || (Array.isArray(lastState?.watchedWorlds) && lastState.watchedWorlds.length > 0));
+  postAction({action: 'select_world', world: ltr, focusWindow: !autoRunning});
 }
 
 document.getElementById('btn-extra-w').onclick = () => {
@@ -442,19 +445,27 @@ prevImg.addEventListener('click', async (ev) => {
   setTimeout(() => { if (showPreview) prevImg.src = '/api/screenshot.jpg?t=' + Date.now(); }, 900);
 });
 
-function renderWorldButtons(worldsArr) {
+function renderWorldButtons(worldsArr, watchedArr) {
   const wMap = {};
   (worldsArr || []).forEach(w => wMap[w.letter] = w);
+  const wSet = new Set(Array.isArray(watchedArr) ? watchedArr : []);
   document.getElementById('w-primary').innerHTML = PRIMARY_W.map(spec => {
     const rt = wMap[spec.l] || {};
     const live = Boolean(rt.online);
-    const sub = live ? (rt.attrition != null ? `Osl. ${rt.attrition}` : (rt.inCbMap ? 'Mapa CB' : 'Ve městě')) : `${spec.c} • vyp`;
-    return `<button class="wbtn ${selectedWorld === spec.l ? 'sel' : ''} ${live ? 'live' : ''}" onclick="pickWorld('${spec.l}')">` +
-      `${live ? '🟢' : '⚪'} Svět ${spec.l}<small>${sub}</small></button>`;
+    const armed = Boolean(rt.f9Armed || wSet.has(spec.l));
+    const sub = armed
+      ? (live && rt.attrition != null ? `F9 • Osl. ${rt.attrition}` : 'F9 hlídá')
+      : (live ? (rt.attrition != null ? `Osl. ${rt.attrition}` : (rt.inCbMap ? 'Mapa CB' : 'Ve městě')) : `${spec.c} • vyp`);
+    const ic = armed ? '🎯' : (live ? '🟢' : '⚪');
+    return `<button class="wbtn ${selectedWorld === spec.l ? 'sel' : ''} ${armed ? 'armed-w' : ''} ${(live || armed) ? 'live' : ''}" onclick="pickWorld('${spec.l}')">` +
+      `${ic} Svět ${spec.l}<small>${sub}</small></button>`;
   }).join('');
   document.getElementById('w-extra').innerHTML = EXTRA_W.map(spec => {
-    const live = Boolean((wMap[spec.l] || {}).online);
-    return `<button class="tbtn ${selectedWorld === spec.l ? 'active' : ''}" onclick="pickWorld('${spec.l}')">${live ? '🟢 ' : ''}${spec.l} (${spec.c})</button>`;
+    const rt = wMap[spec.l] || {};
+    const live = Boolean(rt.online);
+    const armed = Boolean(rt.f9Armed || wSet.has(spec.l));
+    const ic = armed ? '🎯 ' : (live ? '🟢 ' : '');
+    return `<button class="tbtn ${selectedWorld === spec.l ? 'active' : ''} ${armed ? 'armed-w' : ''}" onclick="pickWorld('${spec.l}')">${ic}${spec.l} (${spec.c})</button>`;
   }).join('');
 }
 
@@ -468,16 +479,21 @@ async function refreshStatus() {
     const wd = s.watchdog || {};
     const ki = s.ki || {};
     const cbt = s.cbTrial || {};
-    const on = Boolean(s.autoToggle);
+    const watchedList = Array.isArray(s.watchedWorlds) ? s.watchedWorlds : (s.autoToggle && s.activeWorld ? [s.activeWorld] : []);
+    const on = Boolean(s.autoToggle || watchedList.length > 0);
+    const thisWatched = (typeof s.worldWatched === 'boolean') ? s.worldWatched : (watchedList.includes(selectedWorld) || (Boolean(s.autoToggle) && !Array.isArray(s.watchedWorlds)));
     const kiOn = Boolean(ki.active);
     const cbtOn = Boolean(cbt.armed);
 
     document.getElementById('dot').className = 'dot ' + ((on || kiOn || cbtOn) ? 'ok' : (s.foeWindowFound ? 'warn' : 'err'));
-    document.getElementById('hdr-title').textContent = `CB Dispečer • Svět ${selectedWorld}`;
-    renderWorldButtons(s.worlds);
+    const execSuffix = (on && s.execWorld && watchedList.length > 1) ? ` (běží ${s.execWorld})` : '';
+    document.getElementById('hdr-title').textContent = `CB Dispečer • Svět ${selectedWorld}${execSuffix}`;
+    renderWorldButtons(s.worlds, watchedList);
 
     const bAuto = document.getElementById('b-auto');
-    bAuto.textContent = on ? '🟢 F9: ZAPNUTO' : '⏸ F9: VYPNUTO';
+    bAuto.textContent = watchedList.length > 1
+      ? `🟢 F9: ${watchedList.join(', ')}`
+      : (watchedList.length === 1 ? `🟢 F9: Svět ${watchedList[0]}` : (on ? '🟢 F9: ZAPNUTO' : '⏸ F9: VYPNUTO'));
     bAuto.className = 'badge ' + (on ? 'ok' : 'warn');
 
     const bKi = document.getElementById('b-ki');
@@ -503,8 +519,10 @@ async function refreshStatus() {
     document.getElementById('st-sub').textContent = `Svět ${selectedWorld} • ${winInfo} • ${mapTxt} • ${s.cmd}`;
 
     const btnF9 = document.getElementById('btn-f9');
-    btnF9.textContent = on ? '⏸ Pozastavit F9' : '▶ Zapnout F9';
-    btnF9.classList.toggle('armed', on);
+    btnF9.textContent = thisWatched
+      ? `⏸ Odebrat F9 (Svět ${selectedWorld})`
+      : (on ? `▶ Přidat do F9 (Svět ${selectedWorld})` : `▶ Zapnout F9 (Svět ${selectedWorld})`);
+    btnF9.classList.toggle('armed', thisWatched);
     document.getElementById('btn-enter-cb').textContent = s.inCbMap
       ? `✅ Mapa CB otevřená (Svět ${selectedWorld})`
       : `⚔️ Vstoupit do CB z města (Svět ${selectedWorld})`;

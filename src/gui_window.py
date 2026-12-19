@@ -102,6 +102,7 @@ def build_stylesheet(dark: bool) -> str:
     QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
     QPushButton#btnEnterCb {{ background-color: #0284c7; color: #ffffff; border-color: #0284c7; font-weight: 700; }}
     QPushButton.wdChip {{ padding: 6px 8px; font-size: 12px; font-weight: 700; }}
+    QPushButton[f9Armed="true"] {{ border: 1.5px solid #10b981; }}
     QPushButton[activeMode="true"] {{ border: 2px solid {acc}; color: {acc}; }}
     QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 8px; padding: 5px 8px; }}
     QCheckBox {{ color: {txt}; spacing: 8px; font-weight: 600; }}
@@ -230,7 +231,7 @@ class DispecerMainWindow(QMainWindow):
         r1 = QHBoxLayout()
         self.btn_f9 = QPushButton("▶ Zapnout F9 Autopilota")
         self.btn_f9.setObjectName("btnPrimary")
-        self.btn_f9.clicked.connect(lambda: self.engine.set_auto_toggle(None, from_remote=True))
+        self.btn_f9.clicked.connect(lambda: self.engine.set_auto_toggle(None, from_remote=True, world=self.engine.active_world))
         self.btn_stop = QPushButton("🛑 Nouzový STOP (Ctrl+Esc)")
         self.btn_stop.setObjectName("btnDanger")
         self.btn_stop.clicked.connect(lambda: self.engine.emergency_stop("Tlačítko PC"))
@@ -429,7 +430,7 @@ class DispecerMainWindow(QMainWindow):
         self.tray.setToolTip("PM CB Dispečer — FoE Autopilot (CB + KI)")
         menu = QMenu()
         act_f9 = QAction("▶ Zapnout / Pozastavit CB (F9)", self)
-        act_f9.triggered.connect(lambda: self.engine.set_auto_toggle(None, from_remote=True))
+        act_f9.triggered.connect(lambda: self.engine.set_auto_toggle(None, from_remote=True, world=self.engine.active_world))
         menu.addAction(act_f9)
         act_enter = QAction("⚔️ Vstoupit do CB z města", self)
         act_enter.triggered.connect(
@@ -612,36 +613,61 @@ class DispecerMainWindow(QMainWindow):
         wd = s.get("watchdog") or {}
         ki = s.get("ki") or {}
         cbt = s.get("cbTrial") or {}
-        on = bool(s.get("autoToggle"))
+        watched_list = [str(x) for x in (s.get("watchedWorlds") or []) if x]
+        watched_set = set(watched_list)
+        on = bool(s.get("autoToggle") or watched_list)
         ki_on = bool(ki.get("active"))
         cbt_on = bool(cbt.get("armed"))
         cfg = s.get("config") or {}
         act_w = str(s.get("activeWorld") or "H")
+        exec_w = str(s.get("execWorld") or "")
+        this_watched = bool(s.get("worldWatched")) if "worldWatched" in s else (act_w in watched_set or bool(s.get("autoToggle")))
         act_spec = get_world_spec(act_w)
         worlds_by_ltr = {str(w.get("letter")): w for w in (s.get("worlds") or [])}
 
-        self.lbl_title.setText(f"🛡️ PM CB Dispečer • {act_spec['title']} ({act_spec['czCode']})")
+        exec_note = f" • běží {exec_w}" if (on and exec_w and len(watched_list) > 1) else ""
+        self.lbl_title.setText(f"🛡️ PM CB Dispečer • {act_spec['title']} ({act_spec['czCode']}){exec_note}")
 
         for ltr, wb in self.world_btns.items():
             wi = worlds_by_ltr.get(ltr) or {}
             live = bool(wi.get("online"))
-            dot = "🟢" if live else "⚪"
+            f9_armed = bool(wi.get("f9Armed") or (ltr in watched_set))
+            dot = "🎯" if f9_armed else ("🟢" if live else "⚪")
             att_part = f" [{wi['attrition']}]" if (live and wi.get("attrition") is not None) else ""
             wb.setText(f"{dot} Svět {ltr}{att_part}")
             is_sel = ltr == act_w
+            need_polish = False
             if (wb.property("activeMode") == "true") != is_sel:
                 wb.setProperty("activeMode", "true" if is_sel else "false")
+                need_polish = True
+            if (wb.property("f9Armed") == "true") != f9_armed:
+                wb.setProperty("f9Armed", "true" if f9_armed else "false")
+                need_polish = True
+            if need_polish:
                 wb.style().unpolish(wb)
                 wb.style().polish(wb)
 
         self._updating_combo = True
+        for i_ex in range(1, self.cmb_extra_world.count()):
+            ex_ltr = str(self.cmb_extra_world.itemData(i_ex) or "")
+            ex_spec = get_world_spec(ex_ltr)
+            ex_wi = worlds_by_ltr.get(ex_ltr) or {}
+            ex_armed = bool(ex_wi.get("f9Armed") or (ex_ltr in watched_set))
+            ex_live = bool(ex_wi.get("online"))
+            ex_pref = "🎯 " if ex_armed else ("🟢 " if ex_live else "")
+            self.cmb_extra_world.setItemText(i_ex, f"{ex_pref}{ex_spec['title']} ({ex_spec['czCode']})")
         idx_extra = self.cmb_extra_world.findData(act_w)
         self.cmb_extra_world.setCurrentIndex(idx_extra if idx_extra > 0 else 0)
         self._updating_combo = False
 
         self.btn_new_win.setText(f"🪟 Nové okno ({act_spec['czCode']})")
 
-        self.b_f9.setText("🟢 F9: ZAPNUTO" if on else "⏸ F9: VYPNUTO")
+        if len(watched_list) > 1:
+            self.b_f9.setText(f"🟢 F9: {', '.join(watched_list)}")
+        elif len(watched_list) == 1:
+            self.b_f9.setText(f"🟢 F9: Svět {watched_list[0]}")
+        else:
+            self.b_f9.setText("🟢 F9: ZAPNUTO" if on else "⏸ F9: VYPNUTO")
         ki_fights = int(ki.get("sessionFights") or 0)
         self.b_ki.setText(f"🟢 KI: ZAP ({ki_fights})" if ki_on else f"⚡ KI: VYP ({ki_fights})")
 
@@ -656,7 +682,9 @@ class DispecerMainWindow(QMainWindow):
         lim = "∞" if t.get("ignoreLimits") else (t.get("maxAttrition") or "?")
         sea = f" • 🏁 {t['seasonRemainingTxt']}" if t.get("seasonRemainingTxt") else ""
         self.b_att.setText(f"Oslabení: {att}/{lim}{sea}")
-        camps = f" • 🏰 {t['sessionCampsBuilt']}" if t.get("sessionCampsBuilt") else ""
+        built_c = int(t.get("sessionCampsBuilt") or 0)
+        pend_c = int(t.get("pendingCampsCount") or 0)
+        camps = (f" • 🏰 {built_c}" + (f" (+{pend_c})" if pend_c > 0 else "")) if (built_c or pend_c) else ""
         self.b_fights.setText(f"CB bojů: {t.get('sessionFights') or 0}{camps}")
 
         cbt_w = str(cbt.get("targetWorld") or "H")
@@ -745,13 +773,18 @@ class DispecerMainWindow(QMainWindow):
                 f"♻️ Další restart Chrome za: {rem_txt} (interval {iv_min}m, restartů: {rst_cnt}){extra}"
             )
 
-        if (self.btn_f9.property("armed") == "true") != on:
-            self.btn_f9.setProperty("armed", "true" if on else "false")
-            self.btn_f9.setText(f"⏸ Pozastavit F9 ({act_spec['title']})" if on else f"▶ Zapnout F9 ({act_spec['title']})")
+        f9_lbl = (
+            (f"⏸ Odebrat F9 ({act_spec['title']})" if len(watched_list) > 1 else f"⏸ Pozastavit F9 ({act_spec['title']})")
+            if this_watched
+            else (f"▶ Přidat do F9 ({act_spec['title']})" if on else f"▶ Zapnout F9 ({act_spec['title']})")
+        )
+        if (self.btn_f9.property("armed") == "true") != this_watched:
+            self.btn_f9.setProperty("armed", "true" if this_watched else "false")
+            self.btn_f9.setText(f9_lbl)
             self.btn_f9.style().unpolish(self.btn_f9)
             self.btn_f9.style().polish(self.btn_f9)
         else:
-            self.btn_f9.setText(f"⏸ Pozastavit F9 ({act_spec['title']})" if on else f"▶ Zapnout F9 ({act_spec['title']})")
+            self.btn_f9.setText(f9_lbl)
 
         if (self.btn_ki_auto.property("armed") == "true") != ki_on:
             self.btn_ki_auto.setProperty("armed", "true" if ki_on else "false")

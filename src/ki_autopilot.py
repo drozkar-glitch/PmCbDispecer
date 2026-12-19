@@ -129,11 +129,35 @@ class KiAutopilot:
             snap["ki"] = self.get_status_dict(snap.get("viewWorld") or snap.get("activeWorld"))
             return snap
 
-        def _wrapped_set_auto(enabled: bool | None = None, from_remote: bool = False, world: str | None = None) -> bool:
-            will_enable = (not self.engine.auto_toggle) if enabled is None else bool(enabled)
+        def _wrapped_set_auto(
+            enabled: bool | None = None,
+            from_remote: bool = False,
+            world: str | None = None,
+            from_hotkey: bool = False,
+        ) -> bool:
+            if enabled is None:
+                if world:
+                    tgt_w = normalize_world_letter(world, self.engine.active_world)
+                elif from_hotkey and hasattr(self.engine, "scheduler"):
+                    tgt_w = self.engine.scheduler.detect_foreground_foe_world()
+                else:
+                    tgt_w = self.engine.active_world
+                cur_on = (
+                    self.engine.is_world_watched(tgt_w)
+                    if hasattr(self.engine, "is_world_watched")
+                    else bool(self.engine.auto_toggle)
+                )
+                will_enable = not cur_on
+            else:
+                will_enable = bool(enabled)
             if will_enable and self.active:
                 self.set_active(False, reason="Přepnuto na CB F9")
-            return orig_set_auto(enabled=enabled, from_remote=from_remote, world=world)
+            return orig_set_auto(
+                enabled=enabled,
+                from_remote=from_remote,
+                world=world,
+                from_hotkey=from_hotkey,
+            )
 
         def _wrapped_manual() -> bool:
             if not self.engine.manual_toggle and self.active:
@@ -232,11 +256,17 @@ class KiAutopilot:
                 self.engine.log(f"⚡ KI Automat VYPNUT ({w_title})" + (f" — {reason}" if reason else ""))
             return False
 
-        if self.engine.auto_toggle or self.engine.manual_toggle:
+        has_watched = bool(
+            hasattr(self.engine, "get_watched_worlds") and self.engine.get_watched_worlds()
+        )
+        if self.engine.auto_toggle or self.engine.manual_toggle or has_watched:
+            if hasattr(self.engine, "disarm_all_worlds"):
+                self.engine.disarm_all_worlds(notify_browser=True)
+            else:
+                self.engine.queue_browser_patch({"armed": False}, world=self.engine.active_world)
             self.engine.auto_toggle = False
             self.engine.manual_toggle = False
             self.engine.ctrl.release_r()
-            self.engine.queue_browser_patch({"armed": False}, world=self.engine.active_world)
 
         self.engine.ctrl.wake_displays()
         self.engine.ctrl.enable_wake_lock()
@@ -251,7 +281,7 @@ class KiAutopilot:
             self._ever_saw_ki_dialog = False
             self._note = f"⚡ KI Automat ZAPNUT ({w_title}) — kontroluji uzel a armádu..."
 
-        hwnd, _, _ = self.engine.ctrl.find_foe_window(self.engine.active_world)
+        hwnd, _ = self.engine.ensure_world_window_ready(self.engine.active_world, launch_if_missing=False)
         if hwnd:
             self.engine._sync_monitor_for_hwnd(hwnd)
             self.engine.ctrl.bring_to_foreground(hwnd)
@@ -271,7 +301,7 @@ class KiAutopilot:
 
         self.engine.ctrl.wake_displays()
         self.engine.ctrl.release_r()
-        hwnd, _, _ = self.engine.ctrl.find_foe_window(target_world)
+        hwnd, _ = self.engine.ensure_world_window_ready(target_world, launch_if_missing=False)
         if hwnd and not self.engine.ctrl.is_foe_foreground(hwnd):
             self.engine.ctrl.bring_to_foreground(hwnd)
             time.sleep(0.14)
@@ -493,24 +523,17 @@ class KiAutopilot:
                 self.engine.select_world(target_world, focus_window=False)
             self.engine.ctrl.wake_displays()
 
-            hwnd, _, _ = self.engine.ctrl.find_foe_window(target_world)
+            hwnd, _ = self.engine.ensure_world_window_ready(
+                target_world, launch_if_missing=True, wait_city_load=True
+            )
             if not hwnd:
-                url = self.engine.get_world_foe_url(target_world)
-                self.engine.ctrl.launch_browser_foe(url, new_window=True)
-                self.engine.log(f"Spoustim Svet {target_world} v Chrome pro vstup do KI...")
-                deadline = time.monotonic() + 18.0
-                while time.monotonic() < deadline and self._running:
-                    time.sleep(0.5)
-                    hwnd, _, _ = self.engine.ctrl.find_foe_window(target_world)
-                    if hwnd:
-                        time.sleep(4.0)
-                        break
-                if not hwnd:
-                    return "launched_waiting"
+                self.engine.log(f"Okno pro Svet {target_world} se zatim nenacetlo — zkus Vstoupit do KI za chvili znovu")
+                return "launched_waiting"
 
             mx, my, _, _ = self.engine._sync_monitor_for_hwnd(hwnd)
             self.engine.ctrl.bring_to_foreground(hwnd)
-            time.sleep(0.28)
+            time.sleep(0.26)
+            self.engine.ctrl.reset_browser_zoom_100(hwnd)
 
             if self._probe_ki_hud_pixels(mx, my):
                 with self._lock:
@@ -519,7 +542,7 @@ class KiAutopilot:
                 self.engine.log(f"Mapa Kvantovych invazi (Svet {target_world}) uz je otevrena")
                 return "already_in_ki"
 
-            if self.engine._is_already_in_cb(self.engine._get_current_command()[1], target_world):
+            if self.engine._is_already_in_cb("", target_world, hwnd=hwnd):
                 self.engine.log(f"Svet {target_world} je aktualne v mape CB — nejprve se vrat do mesta")
                 return "in_cb_map"
 
@@ -553,15 +576,24 @@ class KiAutopilot:
         self._calib_busy = True
         try:
             if world:
-                self.engine.select_world(world, focus_window=False)
-            ltr = self.engine.active_world
+                ltr = normalize_world_letter(world, self.engine.active_world)
+            elif hasattr(self.engine, "scheduler"):
+                ltr = normalize_world_letter(None, self.engine.scheduler.detect_foreground_foe_world())
+            else:
+                ltr = self.engine.active_world
+            if hasattr(self.engine, "_set_active_world_quiet"):
+                self.engine._set_active_world_quiet(ltr)
+            else:
+                self.engine.select_world(ltr, focus_window=False)
             spec = get_world_spec(ltr)
             if self.active:
                 self.set_active(False)
-            if self.engine.auto_toggle:
+            if hasattr(self.engine, "is_world_watched") and self.engine.is_world_watched(ltr):
+                self.engine.set_auto_toggle(False, world=ltr)
+            elif self.engine.auto_toggle and not hasattr(self.engine, "is_world_watched"):
                 self.engine.set_auto_toggle(False)
 
-            hwnd, _, _ = self.engine.ctrl.find_foe_window(ltr)
+            hwnd, _ = self.engine.ensure_world_window_ready(ltr, launch_if_missing=False)
             if not hwnd:
                 self.engine.log(f"Kalibrace KI (Shift+F7): Nejprve otevri {spec['title']} ve meste")
                 self.engine.ctrl.beep(360, 140)
@@ -570,6 +602,7 @@ class KiAutopilot:
             mx, my, _, _ = self.engine._sync_monitor_for_hwnd(hwnd)
             self.engine.ctrl.bring_to_foreground(hwnd)
             time.sleep(0.22)
+            self.engine.ctrl.reset_browser_zoom_100(hwnd)
             self.engine._align_city_to_rt_for_cb(hwnd)
             cur_x, cur_y = self.get_world_ki_entry(ltr)
             self.engine._move_local(cur_x, cur_y)
@@ -956,14 +989,24 @@ class KiAutopilot:
                     if msg.message == WM_HOTKEY:
                         hid = int(msg.wParam)
                         if hid == HK_ID_F6:
-                            self.set_active(None)
+                            fg_w = (
+                                self.engine.scheduler.detect_foreground_foe_world()
+                                if (not self.active and hasattr(self.engine, "scheduler"))
+                                else None
+                            )
+                            self.set_active(None, world=fg_w)
                         elif hid == HK_ID_SHIFT_F7:
                             threading.Thread(target=self.calibrate_ki_portal, daemon=True).start()
 
                 if not reg_f6:
                     f6_down = bool(u32.GetAsyncKeyState(VK_F6) & 0x8000)
                     if f6_down and not prev_f6:
-                        self.set_active(None)
+                        fg_w = (
+                            self.engine.scheduler.detect_foreground_foe_world()
+                            if (not self.active and hasattr(self.engine, "scheduler"))
+                            else None
+                        )
+                        self.set_active(None, world=fg_w)
                     prev_f6 = f6_down
                 if not reg_sf7:
                     sf7_down = bool(u32.GetAsyncKeyState(VK_SHIFT) & 0x8000) and bool(u32.GetAsyncKeyState(VK_F7) & 0x8000)

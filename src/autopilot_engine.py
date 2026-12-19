@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Hlavni autopilot engine, sprava vice svetu FoE (A-H), WoL diagnostika, F7 kalibrace a zkratky."""
+"""Hlavni autopilot engine, soubezne hlidani vybranych svetu FoE (priorita H), WoL, F7 kalibrace a zkratky."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from src.autopilot_actions import (
     FIGHT_Y1,
     FIGHT_Y2,
 )
+from src.multiworld_scheduler import MultiWorldScheduler
 from src.win32_input import IS_WIN, Win32Controller
 from src.win32_pixels import ScreenScanner
 from src.worlds_meta import (
@@ -56,7 +57,7 @@ def get_config_path() -> str:
 
 
 class AutopilotEngine(AutopilotActionsMixin):
-    """Spojuje Win32 klikac bez Esc, oddelenou telemetrii svetu A-H, spousteni oken Chrome a WoL/S3 spanek."""
+    """Spojuje Win32 klikac bez Esc, vice-svetovy planovac (priorita H), telemetrii A-H a WoL/S3 spanek."""
 
     def __init__(self) -> None:
         self.ctrl = Win32Controller()
@@ -91,7 +92,7 @@ class AutopilotEngine(AutopilotActionsMixin):
 
         self.woke_from_background = False
         self.last_wake_attempt_at = 0.0
-        self.engine_note = "Pripraveno — cekam na F9 nebo pokyn z mobilu"
+        self.engine_note = "Pripraveno — zapni hlidani v otevrenem CB (F9 nebo tlacitko v panelu)"
         self.last_cmd_seen = "IDLE"
 
         self.telemetry: dict[str, Any] = {}
@@ -110,6 +111,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             "note": "Nacitam stav sitove karty pro Wake-on-LAN...",
         }
         self._logs: list[str] = []
+        self.scheduler = MultiWorldScheduler(self)
 
         self._worker_thread = threading.Thread(target=self._autopilot_loop, daemon=True)
         self._hotkey_thread = threading.Thread(target=self._hotkey_loop, daemon=True)
@@ -159,10 +161,11 @@ class AutopilotEngine(AutopilotActionsMixin):
         self._worker_thread.start()
         self._hotkey_thread.start()
         self.refresh_wol_info_async()
-        self.log("Server i klavesove zkratky aktivni (F9 / Shift+F9 / F8 / F7 / Ctrl+Esc)")
+        self.log("Server i zkratky aktivni (F9 zapne/vypne aktualni svet • priorita H • Ctrl+Esc STOP)")
 
     def shutdown(self) -> None:
         self._running = False
+        self.scheduler.disarm_all(notify_browser=False)
         self.auto_toggle = False
         self.manual_toggle = False
         self.ctrl.release_r()
@@ -171,10 +174,7 @@ class AutopilotEngine(AutopilotActionsMixin):
 
     def refresh_wol_info_async(self, preferred_ip: str = "") -> None:
         def _job() -> None:
-            info = probe_wol_network_info(
-                preferred_ip=preferred_ip,
-                saved_mac=str(self.config.get("wol_mac") or ""),
-            )
+            info = probe_wol_network_info(preferred_ip=preferred_ip, saved_mac=str(self.config.get("wol_mac") or ""))
             with self._lock:
                 self._wol_info = info
                 if info.get("mac") and self.config.get("wol_mac") != info["mac"]:
@@ -187,6 +187,15 @@ class AutopilotEngine(AutopilotActionsMixin):
         with self._lock:
             return normalize_world_letter(world, self.active_world) if world else self.active_world
 
+    def is_world_watched(self, world: str | None = None) -> bool:
+        return self.scheduler.is_world_watched(world)
+
+    def get_watched_worlds(self) -> list[str]:
+        return self.scheduler.ordered_watched()
+
+    def disarm_all_worlds(self, notify_browser: bool = True) -> None:
+        self.scheduler.disarm_all(notify_browser=notify_browser)
+
     def get_world_foe_url(self, world: str | None = None) -> str:
         return get_world_url(self.resolve_world(world))
 
@@ -197,10 +206,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             pair = by_w.get(ltr)
             if isinstance(pair, (list, tuple)) and len(pair) >= 2:
                 return int(pair[0]), int(pair[1])
-            return (
-                int(self.config.get("cb_entry_x") or DEFAULT_CB_ENTRY_X),
-                int(self.config.get("cb_entry_y") or DEFAULT_CB_ENTRY_Y),
-            )
+            return int(self.config.get("cb_entry_x") or DEFAULT_CB_ENTRY_X), int(self.config.get("cb_entry_y") or DEFAULT_CB_ENTRY_Y)
 
     def _set_world_cb_entry(self, world: str, lx: int, ly: int) -> None:
         ltr = normalize_world_letter(world, self.active_world)
@@ -221,35 +227,54 @@ class AutopilotEngine(AutopilotActionsMixin):
                 return dict(self.telemetry), float(self.telemetry_at)
             return {}, 0.0
 
-    def select_world(self, world: str | None, focus_window: bool = True) -> str:
-        ltr = normalize_world_letter(world, self.active_world)
-        spec = get_world_spec(ltr)
+    def _set_active_world_quiet(self, world: str | None) -> str:
+        """Nastavi aktivni svet v pameti/konfiguraci BEZ vypnuti soubezne hlidanych F9 svetu."""
         with self._lock:
+            ltr = normalize_world_letter(world, self.active_world)
             changed = ltr != self.active_world
-            prev_world = self.active_world
+            self.active_world = ltr
+            self.telemetry = dict(self._worlds_telemetry.get(ltr) or {})
+            self.telemetry_at = float(self._worlds_telemetry_at.get(ltr) or 0.0)
+            self.last_cmd_seen = str(self.telemetry.get("cmd") or "IDLE")
             if changed:
-                if self.auto_toggle or self.manual_toggle:
-                    self.auto_toggle = False
-                    self.manual_toggle = False
-                    self.ctrl.release_r()
-                    self.sync_wake_lock()
-                    self.queue_browser_patch({"armed": False}, world=prev_world)
-                self.active_world = ltr
-                self.telemetry = dict(self._worlds_telemetry.get(ltr) or {})
-                self.telemetry_at = float(self._worlds_telemetry_at.get(ltr) or 0.0)
-                self.last_cmd_seen = str(self.telemetry.get("cmd") or "IDLE")
                 self.config["active_world"] = ltr
                 self.config["default_foe_url"] = get_world_url(ltr)
                 cx, cy = self.get_world_cb_entry(ltr)
                 self.config["cb_entry_x"], self.config["cb_entry_y"] = cx, cy
                 self.save_config()
+        return ltr
 
-        if changed:
-            self.was_in_fight = False
-            self.manual_dialog_latched = False
-            self.last_open_sig, self.last_build_sig = "", ""
-            self.invalidate_camera_state()
-            self.log(f"Aktivni svet prepnut na {spec['title']} ({spec['czCode']})")
+    def select_world(self, world: str | None, focus_window: bool = True) -> str:
+        """Prepne zobrazeny/aktivni svet, aniz by shodil F9 hlidani na ostatnich zapnutych svetech."""
+        ltr = normalize_world_letter(world, self.active_world)
+        spec = get_world_spec(ltr)
+        with self._lock:
+            prev_world = self.active_world
+            changed = ltr != prev_world
+            if changed and self.manual_toggle:
+                self.manual_toggle = False
+                self.ctrl.release_r()
+                self.sync_wake_lock()
+            exec_running = bool(self.auto_toggle and self.scheduler.exec_world)
+
+        if focus_window:
+            self.scheduler.note_manual_world_select(14.0)
+        elif not exec_running:
+            self.scheduler.note_manual_world_select(5.0)
+
+        if not exec_running or focus_window:
+            self._set_active_world_quiet(ltr)
+
+        if changed and (focus_window or not exec_running):
+            if focus_window and ltr != self.scheduler.exec_world:
+                self.ctrl.release_r()
+                self.was_in_fight = False
+                self.manual_dialog_latched = False
+                self.last_open_sig, self.last_build_sig = "", ""
+                self.invalidate_camera_state()
+            watched = self.get_watched_worlds()
+            w_note = f" (F9 hlídá: {', '.join(watched)})" if watched else ""
+            self.log(f"Zvolen {spec['title']} ({spec['czCode']}){w_note}")
 
         if focus_window:
             hwnd, _, _ = self.ctrl.find_foe_window(ltr)
@@ -260,11 +285,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             else:
                 _, tel_at = self._get_world_tel_pair(ltr)
                 if (time.time() - tel_at) < 8.5:
-                    threading.Thread(
-                        target=self.ensure_world_window_ready,
-                        args=(ltr, False, False),
-                        daemon=True,
-                    ).start()
+                    threading.Thread(target=self.ensure_world_window_ready, args=(ltr, False, False), daemon=True).start()
         return ltr
 
     def ensure_world_window_ready(
@@ -305,8 +326,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.ctrl.launch_browser_foe(target_url, new_window=True)
         self.log(f"Spoustim {spec['title']} ({spec['czCode']}) v novem maximalizovanem okne Chrome...")
 
-        new_hwnd, bridge_ready, maximized_early = 0, False, False
-        first_seen_at = 0.0
+        new_hwnd, bridge_ready, maximized_early, first_seen_at = 0, False, False, 0.0
         deadline = time.monotonic() + 28.0
         while time.monotonic() < deadline and self._running:
             time.sleep(0.45)
@@ -343,17 +363,13 @@ class AutopilotEngine(AutopilotActionsMixin):
                 self.ctrl.bring_to_foreground(new_hwnd)
         return new_hwnd, True
 
-    def open_world_window(
-        self, world: str | None = None, url: str | None = None, new_window: bool = True
-    ) -> str:
+    def open_world_window(self, world: str | None = None, url: str | None = None, new_window: bool = True) -> str:
         ltr = self.select_world(world, focus_window=False)
         spec = get_world_spec(ltr)
         self.ctrl.wake_displays()
         target_url = (url or "").strip() or get_world_url(ltr)
         if not new_window:
-            hwnd, launched = self.ensure_world_window_ready(
-                ltr, launch_if_missing=True, wait_city_load=False, custom_url=target_url
-            )
+            hwnd, launched = self.ensure_world_window_ready(ltr, launch_if_missing=True, wait_city_load=False, custom_url=target_url)
             if hwnd and not launched:
                 self.log(f"Okno {spec['title']} ({spec['czCode']}) vytazeno do popredi")
                 return "woken"
@@ -369,7 +385,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.ctrl.note_world_telemetry(preview_w, now)
         if in_cmd.startswith(("CALIB:", "TEST:")) and preview_w != self.active_world:
             self.last_helper_cmd = ""
-            self.select_world(preview_w, focus_window=False)
+            self._set_active_world_quiet(preview_w)
 
         with self._lock:
             if not self._worlds_telemetry and self.telemetry_at == 0.0:
@@ -384,6 +400,8 @@ class AutopilotEngine(AutopilotActionsMixin):
                 enriched["worldLabel"] = get_world_spec(w_ltr)["title"]
             self._worlds_telemetry[w_ltr] = enriched
             self._worlds_telemetry_at[w_ltr] = now
+
+            sched_patch = self.scheduler.on_telemetry(w_ltr, enriched)
 
             is_active = w_ltr == self.active_world
             if is_active:
@@ -401,7 +419,10 @@ class AutopilotEngine(AutopilotActionsMixin):
             w_queue = self._pending_patches_by_world.pop(w_ltr, None)
             if w_queue:
                 patch.update(w_queue)
-            patch["pcAutoToggle"] = bool(self.auto_toggle and is_active)
+            for sk, sv in sched_patch.items():
+                if sk == "armed" and "armed" in patch:
+                    continue
+                patch[sk] = sv
             return {"ok": True, "world": w_ltr, "patch": patch}
 
     def queue_browser_patch(self, patch: dict[str, Any], world: str | None = None) -> None:
@@ -419,6 +440,9 @@ class AutopilotEngine(AutopilotActionsMixin):
         with self._lock:
             act_w = self.active_world
             view_w = normalize_world_letter(requested_world, act_w) if requested_world else act_w
+            watched_list = self.scheduler.ordered_watched()
+            watched_set = set(watched_list)
+            exec_w = self.scheduler.exec_world if self.scheduler.exec_world in watched_set else (watched_list[0] if watched_list else "")
             worlds_out: list[dict[str, Any]] = []
             any_live_world = False
             for spec in FOE_WORLDS:
@@ -430,32 +454,26 @@ class AutopilotEngine(AutopilotActionsMixin):
                     any_live_world = True
                 win_item = win_by_world.get(ltr)
                 w_win = bool(win_item) or w_online
-                w_cmd = (str(wtel.get("cmd") or "") if w_online else "") or (
-                    str(win_item["cmd"]) if win_item and win_item.get("cmd") else "IDLE"
-                )
-                w_incb = (
-                    (str(wtel.get("activeMap") or "") == "gg")
-                    if w_online
-                    else bool(win_item and w_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
-                )
+                w_cmd = (str(wtel.get("cmd") or "") if w_online else "") or (str(win_item["cmd"]) if win_item and win_item.get("cmd") else "IDLE")
+                w_incb = (str(wtel.get("activeMap") or "") == "gg") if w_online else bool(win_item and w_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
                 cx, cy = self.get_world_cb_entry(ltr)
-                worlds_out.append(
-                    {
-                        "letter": ltr,
-                        "czCode": spec["czCode"],
-                        "title": spec["title"],
-                        "online": w_online,
-                        "windowOpen": w_win,
-                        "inCbMap": w_incb,
-                        "attrition": wtel.get("attrition") if w_online else None,
-                        "maxAttrition": int(wtel.get("maxAttrition") or 110),
-                        "ignoreLimits": bool(wtel.get("ignoreLimits")),
-                        "statusText": str(wtel.get("statusText") or "") if w_online else "",
-                        "cmd": w_cmd,
-                        "cbEntryX": cx,
-                        "cbEntryY": cy,
-                    }
-                )
+                worlds_out.append({
+                    "letter": ltr,
+                    "czCode": spec["czCode"],
+                    "title": spec["title"],
+                    "online": w_online,
+                    "windowOpen": w_win,
+                    "inCbMap": w_incb,
+                    "f9Armed": ltr in watched_set,
+                    "pendingCamps": int(wtel.get("pendingCampsCount") or 0) if w_online else 0,
+                    "attrition": wtel.get("attrition") if w_online else None,
+                    "maxAttrition": int(wtel.get("maxAttrition") or 110),
+                    "ignoreLimits": bool(wtel.get("ignoreLimits")),
+                    "statusText": str(wtel.get("statusText") or "") if w_online else "",
+                    "cmd": w_cmd,
+                    "cbEntryX": cx,
+                    "cbEntryY": cy,
+                })
 
             tel = dict(self._worlds_telemetry.get(view_w) or {})
             tel_at = float(self._worlds_telemetry_at.get(view_w) or 0.0)
@@ -467,7 +485,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             wol_copy = dict(self._wol_info)
             logs_copy = list(self._logs[-18:])
             note_copy = self.engine_note
-            auto_on = self.auto_toggle
+            auto_on = bool(self.auto_toggle and watched_list)
             man_on = self.manual_toggle
             fallback_cmd = self.last_cmd_seen if view_w == act_w else "IDLE"
 
@@ -479,11 +497,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         cmd = (str(tel.get("cmd") or "") if bridge_online else "") or (
             title_cmd if (view_w in win_by_world or not any_live_world) else ""
         ) or (fallback_cmd if (hwnd and view_w in win_by_world) else "IDLE")
-        in_cb = (
-            (str(tel.get("activeMap") or "") == "gg")
-            if bridge_online
-            else bool(view_w in win_by_world and title_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
-        )
+        in_cb = (str(tel.get("activeMap") or "") == "gg") if bridge_online else bool(view_w in win_by_world and title_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
         if not tel:
             v_spec = get_world_spec(view_w)
             tel = {"worldLetter": view_w, "worldLabel": v_spec["title"], "worldUrl": get_world_url(view_w)}
@@ -491,6 +505,9 @@ class AutopilotEngine(AutopilotActionsMixin):
         return {
             "activeWorld": act_w,
             "viewWorld": view_w,
+            "execWorld": exec_w,
+            "watchedWorlds": watched_list,
+            "worldWatched": view_w in watched_set,
             "autoToggle": auto_on,
             "manualToggle": man_on,
             "bridgeOnline": bridge_online,
@@ -528,41 +545,25 @@ class AutopilotEngine(AutopilotActionsMixin):
             self.ctrl.disable_wake_lock()
 
     def set_auto_toggle(
-        self, enabled: bool | None = None, from_remote: bool = False, world: str | None = None
+        self,
+        enabled: bool | None = None,
+        from_remote: bool = False,
+        world: str | None = None,
+        from_hotkey: bool = False,
     ) -> bool:
-        if world:
-            self.select_world(world, focus_window=False)
-        self.manual_toggle = False
-        self.auto_toggle = (not self.auto_toggle) if enabled is None else bool(enabled)
-        w_title = get_world_spec(self.active_world)["title"]
-        if not self.auto_toggle:
-            self.ctrl.release_r()
-            self.reset_prep_state()
-            self.was_in_fight, self.manual_dialog_latched, self.woke_from_background = False, False, False
-            self.sync_wake_lock()
-            if from_remote:
-                self.queue_browser_patch({"armed": False}, world=self.active_world)
-            self.ctrl.beep(420, 110)
-            self.log(f"CB Autopilot VYPNUT ({w_title}) — spanek PC povolen")
-            return False
-
-        self.ctrl.wake_displays()
-        self.ctrl.enable_wake_lock()
-        self.invalidate_camera_state()
-        self.last_open_sig, self.last_open_attempt_at = "", 0.0
-        self.last_build_sig, self.last_build_attempt_at = "", 0.0
-        self.last_handled_next = ""
-        self.blocked_ignore_id, self.blocked_ignore_until = -1, 0.0
-        self.blocked_build_id, self.blocked_build_until = -1, 0.0
-        self.fight_tick_counter = 0
-        self.manual_dialog_latched, self.was_in_fight = False, False
-        self.queue_browser_patch({"armed": True}, world=self.active_world)
-        self.ctrl.beep(740, 80)
-        self.ctrl.beep(980, 100)
-        self.log(f"CB Autopilot ZAPNUT ({w_title}) — hlidam mapu i na pozadi")
-        return True
+        """Zapne nebo vypne F9 hlidani pro zvoleny svet (nebo okno v popredi pri F9), ostatni zapnute svety bezi dal."""
+        if from_hotkey or world:
+            self.scheduler.note_manual_world_select(8.0)
+        return self.scheduler.toggle_world(
+            enabled=enabled,
+            world=world,
+            from_remote=from_remote,
+            from_hotkey=from_hotkey,
+        )
 
     def toggle_manual_clicker(self) -> bool:
+        if self.auto_toggle or self.get_watched_worlds():
+            self.scheduler.disarm_all(notify_browser=True)
         self.auto_toggle = False
         self.invalidate_camera_state()
         self.manual_toggle = not self.manual_toggle
@@ -578,21 +579,20 @@ class AutopilotEngine(AutopilotActionsMixin):
         return True
 
     def emergency_stop(self, source: str = "Ctrl+Esc") -> None:
+        self.scheduler.disarm_all(notify_browser=True)
         self.auto_toggle, self.manual_toggle = False, False
         self.was_in_fight, self.manual_dialog_latched, self.woke_from_background = False, False, False
         self.invalidate_camera_state()
         self.ctrl.release_r()
         self.ctrl.disable_wake_lock()
-        self.queue_browser_patch({"armed": False}, world=self.active_world)
         self.ctrl.beep(350, 150)
-        self.log(f"NOUZOVE ZASTAVENI ({source}) — klavesa R uvolnena")
+        self.log(f"NOUZOVE ZASTAVENI ({source}) — vsechny svety vypnuty, klavesa R uvolnena")
 
     def align_map_lt_manual(self, world: str | None = None) -> None:
-        if world:
-            self.select_world(world, focus_window=False)
-        ltr = self.active_world
-        spec = get_world_spec(ltr)
-        hwnd, _ = self.ensure_world_window_ready(ltr, launch_if_missing=False)
+        target_w = normalize_world_letter(world, self.active_world) if world else normalize_world_letter(None, self.scheduler.detect_foreground_foe_world())
+        self._set_active_world_quiet(target_w)
+        spec = get_world_spec(target_w)
+        hwnd, _ = self.ensure_world_window_ready(target_w, launch_if_missing=False)
         if not hwnd:
             self.ctrl.beep(360, 120)
             self.log(f"Srovnani LT (F8): Okno pro {spec['title']} neni otevrene")
@@ -608,9 +608,7 @@ class AutopilotEngine(AutopilotActionsMixin):
     def wake_or_launch_foe(self, world: str | None = None, url: str | None = None) -> str:
         ltr = self.select_world(world, focus_window=False) if world else self.active_world
         spec = get_world_spec(ltr)
-        hwnd, launched = self.ensure_world_window_ready(
-            ltr, launch_if_missing=True, wait_city_load=False, custom_url=url
-        )
+        hwnd, launched = self.ensure_world_window_ready(ltr, launch_if_missing=True, wait_city_load=False, custom_url=url)
         if hwnd and not launched:
             self.log(f"Okno prohlizece ({spec['title']}) vytazeno do popredi")
             return "woken"
@@ -622,12 +620,12 @@ class AutopilotEngine(AutopilotActionsMixin):
         return ok
 
     def schedule_pc_sleep(self, delay_s: float = 0.65) -> None:
-        if self.auto_toggle or self.manual_toggle:
+        if self.auto_toggle or self.manual_toggle or self.get_watched_worlds():
+            self.scheduler.disarm_all(notify_browser=True)
             self.auto_toggle = False
             self.manual_toggle = False
             self.ctrl.release_r()
             self.sync_wake_lock()
-            self.queue_browser_patch({"armed": False}, world=self.active_world)
         self.log("Uspavam notebook do rezimu Spanku (S3) — probuzeni z mobilu pres WoL")
 
         def _sleep_worker() -> None:
@@ -642,12 +640,11 @@ class AutopilotEngine(AutopilotActionsMixin):
             return
         self._cb_calib_busy = True
         try:
-            if world:
-                self.select_world(world, focus_window=False)
-            ltr = self.active_world
+            ltr = normalize_world_letter(world, self.active_world) if world else normalize_world_letter(None, self.scheduler.detect_foreground_foe_world())
+            self._set_active_world_quiet(ltr)
             spec = get_world_spec(ltr)
-            if self.auto_toggle:
-                self.set_auto_toggle(False)
+            if self.is_world_watched(ltr):
+                self.set_auto_toggle(False, world=ltr)
             hwnd, _ = self.ensure_world_window_ready(ltr, launch_if_missing=False)
             if not hwnd:
                 self.log(f"Kalibrace CB (F7): Nejprve otevri {spec['title']} ve meste")
@@ -709,33 +706,8 @@ class AutopilotEngine(AutopilotActionsMixin):
         return "", 0, ""
 
     def _get_current_command(self) -> tuple[int, str]:
-        act_w = self.active_world
-        hwnd, _, title_cmd = self.ctrl.find_foe_window(act_w)
-        tel, tel_at = self._get_world_tel_pair(act_w)
-        bridge_fresh = (time.time() - tel_at) < 3.2
-        tel_cmd = str(tel.get("cmd") or "") if bridge_fresh else ""
-        next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if bridge_fresh else 0.0
-        cmd = tel_cmd or (title_cmd if hwnd else "")
-        if not cmd.startswith(("CALIB:", "TEST:")):
-            other_w, other_hwnd, other_cmd = self._find_calib_or_test_on_other_world()
-            if other_cmd:
-                if other_w and other_w != act_w:
-                    self.last_helper_cmd = ""
-                    self.select_world(other_w, focus_window=False)
-                hwnd = other_hwnd or hwnd
-                cmd = other_cmd
-        if cmd:
-            self.last_cmd_seen = cmd
-        if (
-            self.auto_toggle
-            and hwnd
-            and self.config.get("auto_wake_browser", True)
-            and next_unlock > 0
-            and 0.0 < (next_unlock - time.time()) <= 7.2
-            and not self.ctrl.is_foe_foreground(hwnd)
-        ):
-            self._ensure_foe_active(hwnd, "Blizi se odemceni terce")
-        return hwnd, cmd
+        """Cteni aktualniho povelu uvnitr dilcich akci (vcetne okamziteho preruseni pri priorite Sveta H)."""
+        return self.scheduler.resolve_step_command(in_action_step=True)
 
     def _ensure_foe_active(self, hwnd: int, reason: str) -> bool:
         if not hwnd:
@@ -750,7 +722,8 @@ class AutopilotEngine(AutopilotActionsMixin):
         if (now - self.last_wake_attempt_at) >= 1.2:
             self.last_wake_attempt_at = now
             self.ctrl.beep(660, 45)
-            self.log(f"{reason} — aktivuji okno ({get_world_spec(self.active_world)['title']}) z pozadi")
+            w_lbl = get_world_spec(self.scheduler.exec_world or self.active_world)["title"]
+            self.log(f"{reason} — aktivuji okno ({w_lbl}) z pozadi")
         ok = self.ctrl.bring_to_foreground(hwnd)
         if ok:
             self.woke_from_background = True
@@ -764,25 +737,26 @@ class AutopilotEngine(AutopilotActionsMixin):
                     continue
                 self.sync_wake_lock()
                 if self.manual_toggle:
-                    hwnd, _, _ = self.ctrl.find_foe_window(self.active_world)
+                    fg_w = self.scheduler.detect_foreground_foe_world()
+                    hwnd, _, _ = self.ctrl.find_foe_window(fg_w)
                     self._sync_monitor_for_hwnd(hwnd)
                     self.ctrl.ensure_r_down()
                     self._click_local(random.choice((941, 944)), 824, hold_ms=random.randint(10, 20))
                     time.sleep(random.uniform(0.055, 0.085))
                     continue
 
-                hwnd, cmd = self._get_current_command()
+                hwnd, cmd = self.scheduler.resolve_step_command(in_action_step=False)
                 if not cmd:
                     self.last_helper_cmd = ""
                     self.ctrl.release_r()
                     time.sleep(0.14)
                     continue
                 if cmd.startswith(("CALIB:", "TEST:")):
-                    if self.auto_toggle:
-                        self.auto_toggle = False
-                        self.ctrl.release_r()
-                        self.invalidate_camera_state()
-                        self.sync_wake_lock()
+                    cal_w = self.active_world
+                    if self.is_world_watched(cal_w):
+                        self.set_auto_toggle(False, world=cal_w)
+                    self.ctrl.release_r()
+                    self.invalidate_camera_state()
                     self._execute_calib_or_test(hwnd, cmd)
                     time.sleep(0.12)
                     continue
@@ -870,7 +844,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     continue
 
                 if cmd.startswith("BUILD:"):
-                    if not self._ensure_foe_active(hwnd, "Stavba Polniho tabora"):
+                    if not self._ensure_foe_active(hwnd, "Stavba Polniho tabora po bojich"):
                         time.sleep(0.08)
                         continue
                     self.manual_dialog_latched, self.last_open_sig = False, ""
@@ -909,17 +883,14 @@ class AutopilotEngine(AutopilotActionsMixin):
 
                 if cmd.startswith("STOP:"):
                     self.manual_dialog_latched = False
+                    stop_w = self.scheduler.exec_world or self.active_world
                     if hwnd and self.ctrl.is_foe_foreground(hwnd):
                         self._sync_monitor_for_hwnd(hwnd)
                         if self.was_in_fight:
                             time.sleep(0.32)
                         self.close_after_fight()
-                    self.auto_toggle = False
-                    self.sync_wake_lock()
-                    self.ctrl.beep(520, 130)
-                    self.ctrl.beep(390, 160)
-                    self.ctrl.beep(290, 220)
-                    self.log(f"Autopilot STOP: {cmd[5:]}")
+                    self.set_auto_toggle(False, world=stop_w)
+                    self.log(f"Autopilot STOP ({stop_w}): {cmd[5:]}")
                     continue
 
                 if self.was_in_fight and hwnd and self.ctrl.is_foe_foreground(hwnd):
@@ -929,14 +900,17 @@ class AutopilotEngine(AutopilotActionsMixin):
                 if self.ctrl.is_lbutton_pressed():
                     self.known_camera_stop = ""
 
-                if (
-                    (cmd.startswith("WAIT:") and cmd not in ("WAIT:MIMO_CB", "WAIT:OSLABENI_NEZNAME"))
-                    or cmd == "IDLE:JEN_OBLEHY"
-                ) and hwnd:
+                ignore_wait = ("WAIT:MIMO_CB", "WAIT:OSLABENI_NEZNAME", "WAIT:PREEMPT_SYNC", "WAIT:POTVRZENI_SEKTORU")
+                if ((cmd.startswith("WAIT:") and cmd not in ignore_wait) or cmd == "IDLE:JEN_OBLEHY") and hwnd:
                     self._sync_monitor_for_hwnd(hwnd)
                     if self._try_click_manual_province_attack(hwnd):
                         continue
-                    if self.woke_from_background and self.config.get("auto_minimize_after_fight", False) and (time.monotonic() - self.last_auto_action_at) > 4.0:
+                    if (
+                        self.woke_from_background
+                        and len(self.get_watched_worlds()) <= 1
+                        and self.config.get("auto_minimize_after_fight", False)
+                        and (time.monotonic() - self.last_auto_action_at) > 4.0
+                    ):
                         self.woke_from_background = False
                         self.ctrl.minimize_window(hwnd)
                 else:
@@ -965,7 +939,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if msg.message == WM_HOTKEY:
                         hk_id = int(msg.wParam)
                         if hk_id == HK_ID_F9:
-                            self.set_auto_toggle(None)
+                            self.set_auto_toggle(None, from_hotkey=True)
                         elif hk_id == HK_ID_SHIFT_F9:
                             self.toggle_manual_clicker()
                         elif hk_id == HK_ID_F8:
@@ -986,7 +960,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                 if not reg_f9 or not reg_sf9:
                     f9_down = bool(u32.GetAsyncKeyState(VK_F9) & 0x8000)
                     if f9_down and not prev_f9:
-                        self.toggle_manual_clicker() if shift_down else self.set_auto_toggle(None)
+                        self.toggle_manual_clicker() if shift_down else self.set_auto_toggle(None, from_hotkey=True)
                     prev_f9 = f9_down
                 if not reg_f8:
                     f8_down = bool(u32.GetAsyncKeyState(VK_F8) & 0x8000)
