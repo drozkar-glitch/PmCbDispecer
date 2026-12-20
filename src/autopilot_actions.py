@@ -366,6 +366,19 @@ class AutopilotActionsMixin:
         self.prepped_stop, self.prepped_sig, self.prepped_at = stop_code, sig, time.monotonic()
         self.known_camera_stop, self.known_camera_at, self.last_auto_action_at = stop_code, self.prepped_at, self.prepped_at
 
+    def _is_own_blue_province_dialog(self) -> bool:
+        """Rozpozna modry erb vlastniho (dobyteho) sektoru vlevo nahore v okne Provincie."""
+        blue_hits = 0
+        red_hits = 0
+        for sy in range(340, 415, 6):
+            for sx in (830, 842, 854):
+                r, g, b = self.scanner.get_rgb(sx, sy)
+                if b >= 105 and (b - r) >= 55 and g >= 55:
+                    blue_hits += 1
+                elif r >= 105 and (r - b) >= 55 and (r - g) >= 50:
+                    red_hits += 1
+        return blue_hits >= 4 and blue_hits > red_hits
+
     def open_sector_and_start_attack(self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int) -> bool:
         self.ctrl.release_r()
         self.last_auto_action_at = time.monotonic()
@@ -399,13 +412,54 @@ class AutopilotActionsMixin:
             self.invalidate_camera_state()
             return False
         self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
-        time.sleep(0.035)
+        time.sleep(0.04)
+        self.scanner.refresh_snapshot()
+
+        if self.scanner.is_province_parchment_open():
+            if not self.scanner.is_middle_attack_btn_enabled():
+                if self._is_own_blue_province_dialog():
+                    self.log(f"Sektor ID {target_id} uz je dobyty (modry erb / sede Branit) — zaviram a preskakuji")
+                    self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 18.0
+                    self.close_any_center_dialogs(5)
+                    self.last_auto_action_at = time.monotonic()
+                    return False
+
+                unlock_wait_end = time.monotonic() + 0.34
+                btn_became_active = False
+                while time.monotonic() < unlock_wait_end and self.auto_toggle:
+                    cur_cmd = self._get_current_command()[1]
+                    if cur_cmd.startswith(("NEXT:", "STOP:")) or (
+                        cur_cmd.startswith("OPEN:") and not cur_cmd.startswith(f"OPEN:{target_id}:")
+                    ):
+                        break
+                    time.sleep(0.035)
+                    self.scanner.refresh_snapshot()
+                    if not self.scanner.is_province_parchment_open():
+                        break
+                    if self._is_own_blue_province_dialog():
+                        break
+                    if self.scanner.is_middle_attack_btn_enabled():
+                        btn_became_active = True
+                        break
+
+                if not btn_became_active:
+                    self.log(f"Sektor ID {target_id} ma neaktivni (sede) tlacitko Utok/Branit — zaviram a preskakuji")
+                    self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 15.0
+                    self.close_any_center_dialogs(5)
+                    self.last_auto_action_at = time.monotonic()
+                    return False
+
         self._click_attack_button_once()
         attack_clicked_at, extra_clicks, deadline, tick = time.monotonic(), 0, time.monotonic() + 1.45, 0
         while time.monotonic() < deadline and self.auto_toggle:
-            if self._get_current_command()[1].startswith(("FIGHT:", "NEXT:", "STOP:")):
+            cur_cmd = self._get_current_command()[1]
+            if cur_cmd.startswith(("FIGHT:", "NEXT:", "STOP:")):
                 self.last_auto_action_at = time.monotonic()
                 return True
+            if cur_cmd.startswith("OPEN:") and not cur_cmd.startswith(f"OPEN:{target_id}:"):
+                self.close_any_center_dialogs(5)
+                self.last_auto_action_at = time.monotonic()
+                return False
             tick += 1
             if tick % 2 == 0:
                 self.scanner.refresh_snapshot()
@@ -419,9 +473,15 @@ class AutopilotActionsMixin:
                     self.close_any_center_dialogs(5)
                     self.last_open_attempt_at = time.monotonic() - 1.45
                     return False
-                if extra_clicks < 2 and (time.monotonic() - attack_clicked_at) >= 0.21 and self.scanner.is_province_parchment_open():
-                    self._click_attack_button_once()
-                    attack_clicked_at, extra_clicks = time.monotonic(), extra_clicks + 1
+                if (time.monotonic() - attack_clicked_at) >= 0.21 and self.scanner.is_province_parchment_open():
+                    if not self.scanner.is_middle_attack_btn_enabled() or self._is_own_blue_province_dialog():
+                        self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 15.0
+                        self.close_any_center_dialogs(5)
+                        self.last_auto_action_at = time.monotonic()
+                        return False
+                    if extra_clicks < 2:
+                        self._click_attack_button_once()
+                        attack_clicked_at, extra_clicks = time.monotonic(), extra_clicks + 1
             time.sleep(0.024)
         self.close_any_center_dialogs(5)
         self.last_auto_action_at = time.monotonic()
@@ -474,6 +534,10 @@ class AutopilotActionsMixin:
         if self._should_abort_open_camp_build():
             self.close_any_center_dialogs(6)
             return False
+        if not self._is_own_blue_province_dialog():
+            self.close_any_center_dialogs(6)
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
+            return False
         bud_y = self.scanner.find_own_budova_btn_y()
         if bud_y <= 0:
             self.close_any_center_dialogs(6)
@@ -510,8 +574,6 @@ class AutopilotActionsMixin:
                 interrupted_by_fight = True
                 break
 
-            # Stejne jako v klik.ahk pockame na dokresleni okna / odezneni nacitaciho stitu FoE
-            # a NEPRERUSUJEME smycku, pokud je okno na 1-2 snimky ztmavene nacitanim!
             time.sleep(0.08)
             btn_state = 0
             occ_slots = 0
@@ -552,7 +614,6 @@ class AutopilotActionsMixin:
             if interrupted_by_fight or done_or_blocked or not saw_open or btn_state != 1:
                 break
 
-            # Klik vyhradne na tlacitko Postavit u Polniho tabora (X~1268, Y~691 — hluboko mimo diamanty)
             self._click_local(
                 self.scanner.postavit_click_x + random.randint(-16, 16),
                 self.scanner.postavit_click_y + random.randint(-3, 3),
@@ -562,7 +623,6 @@ class AutopilotActionsMixin:
             time.sleep(0.03)
             self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
 
-            # Pevna pauza po kliku jako v klik.ahk (Sleep 280+75 ms), aby probleskl nacitaci stit FoE
             wait_shield_end = time.monotonic() + 0.34
             while time.monotonic() < wait_shield_end:
                 if self._should_abort_open_camp_build():
@@ -572,7 +632,6 @@ class AutopilotActionsMixin:
             if interrupted_by_fight:
                 break
 
-            # Potvrzeni prirustku slotu v hornim pasu (bez abortu pri docasnem ztmaveni okna!)
             confirm_deadline = time.monotonic() + 1.05
             confirmed_this_click = False
             while time.monotonic() < confirm_deadline:
