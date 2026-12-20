@@ -21,6 +21,7 @@ class MultiWorldScheduler:
         self.engine = engine
         self.watched_worlds: set[str] = set()
         self.exec_world: str = ""
+        self._handover_from_world: str = ""
         self.user_arm_seq: dict[str, int] = {}
         self.preempted_until: dict[str, float] = {}
         self.last_tab_switch_at: dict[str, float] = {}
@@ -57,13 +58,15 @@ class MultiWorldScheduler:
         """Zpracuje zmenu tlacitka 'Zapnout hlidace (pro F9)' primo z panelu PM CB Stit v prohlizeci."""
         seq = int(payload.get("userArmSeq") or 0)
         p_armed = bool(payload.get("armed"))
+        in_cmd = str(payload.get("cmd") or "").strip()
+        is_stop_cmd = in_cmd.startswith("STOP:")
         extra_patch: dict[str, Any] = {}
 
         with self.engine._lock:
             prev_seq = self.user_arm_seq.get(w_ltr)
             if prev_seq is None:
                 self.user_arm_seq[w_ltr] = seq
-                if w_ltr in self.watched_worlds and not p_armed:
+                if w_ltr in self.watched_worlds and not p_armed and not is_stop_cmd:
                     extra_patch["armed"] = True
                 elif seq > 0 and p_armed and w_ltr not in self.watched_worlds:
                     self._arm_world_internal(w_ltr, notify_browser=False, source="Panel CB")
@@ -75,7 +78,7 @@ class MultiWorldScheduler:
                     self._disarm_world_internal(w_ltr, notify_browser=False, source="Panel CB")
             elif seq == 0 and prev_seq > 0:
                 self.user_arm_seq[w_ltr] = 0
-                if w_ltr in self.watched_worlds and not p_armed:
+                if w_ltr in self.watched_worlds and not p_armed and not is_stop_cmd:
                     extra_patch["armed"] = True
 
             extra_patch["pcAutoToggle"] = bool(w_ltr in self.watched_worlds)
@@ -113,6 +116,7 @@ class MultiWorldScheduler:
             self.watched_worlds.clear()
             self.preempted_until.clear()
             self.exec_world = ""
+            self._handover_from_world = ""
             self.idle_since = 0.0
             self.engine.auto_toggle = False
         if notify_browser:
@@ -125,18 +129,23 @@ class MultiWorldScheduler:
     ) -> None:
         ltr = normalize_world_letter(world, self.engine.active_world)
         w_title = get_world_spec(ltr)["title"]
+        freshly_selected_exec = False
         with self.engine._lock:
             self.watched_worlds.add(ltr)
             self.preempted_until.pop(ltr, None)
+            if self._handover_from_world == ltr:
+                self._handover_from_world = ""
             self.engine.manual_toggle = False
             self.engine.auto_toggle = True
             if not self.exec_world:
                 self.exec_world = ltr
+                freshly_selected_exec = True
             ordered = self.ordered_watched()
 
         self.engine.ctrl.wake_displays()
         self.engine.ctrl.enable_wake_lock()
-        if ltr == self.exec_world:
+        if freshly_selected_exec:
+            self.engine.was_in_fight = False
             self.engine.invalidate_camera_state()
             self.engine.last_open_sig, self.engine.last_open_attempt_at = "", 0.0
             self.engine.last_build_sig, self.engine.last_build_attempt_at = "", 0.0
@@ -163,13 +172,17 @@ class MultiWorldScheduler:
         with self.engine._lock:
             self.watched_worlds.discard(ltr)
             self.preempted_until.pop(ltr, None)
+            if self.exec_world == ltr or self.engine.active_world == ltr:
+                self._handover_from_world = ltr
             if self.exec_world == ltr:
                 was_exec = True
                 self.exec_world = ""
+            self.manual_focus_until = 0.0
+            self.idle_since = 0.0
             ordered = self.ordered_watched()
             self.engine.auto_toggle = bool(ordered)
-            if ordered and not self.exec_world:
-                self.exec_world = ordered[0]
+            if not ordered:
+                self._handover_from_world = ""
 
         if was_exec:
             self.engine.ctrl.release_r()
@@ -182,6 +195,7 @@ class MultiWorldScheduler:
         if beep:
             self.engine.ctrl.beep(420, 105)
         if ordered:
+            self.engine._set_active_world_quiet(ordered[0])
             self.engine.log(f"{w_title} odebrán z hlídání [{source}] — dále hlídám: {', '.join(ordered)}")
         else:
             self.engine.woke_from_background = False
@@ -236,6 +250,8 @@ class MultiWorldScheduler:
     ) -> None:
         self.engine.ctrl.release_r()
         mono = time.monotonic()
+        with self.engine._lock:
+            prev_still_watched = bool(prev_w and prev_w in self.watched_worlds)
 
         if prev_w and prev_w != next_w:
             prev_hwnd = states.get(prev_w, (0, "", 999999.0, False))[0] or self.engine.ctrl.find_foe_window(prev_w)[0]
@@ -246,7 +262,7 @@ class MultiWorldScheduler:
                     time.sleep(0.16)
                     self.engine.close_after_fight()
                 self.engine.was_in_fight = False
-                if prev_cmd.startswith("FIGHT:"):
+                if prev_still_watched and prev_cmd.startswith("FIGHT:"):
                     self.preempted_until[prev_w] = mono + PREEMPT_FIGHT_COOLDOWN_SEC
 
             self.engine.manual_dialog_latched = False
@@ -259,7 +275,9 @@ class MultiWorldScheduler:
             next_spec = get_world_spec(next_w)
             prev_spec = get_world_spec(prev_w)
             next_st = states.get(next_w, (0, "", 999999.0, False))
-            if next_w == "H" and (self._has_active_work("H", next_st[1]) or 0.0 < next_st[2] <= H_PREEMPT_UNLOCK_LEAD_SEC):
+            if not prev_still_watched:
+                self.engine.log(f"🛡️ {prev_spec['title']} ukončen — přepínám okno zpět na {next_spec['title']}")
+            elif next_w == "H" and (self._has_active_work("H", next_st[1]) or 0.0 < next_st[2] <= H_PREEMPT_UNLOCK_LEAD_SEC):
                 self.engine.log(f"⚡ Priorita Svět H — přerušuji {prev_spec['title']} a přepínám na Svět H")
             elif next_w == "H":
                 self.engine.log(f"🛡️ {prev_spec['title']} je v klidu — vracím dohled na prioritní Svět H")
@@ -271,19 +289,27 @@ class MultiWorldScheduler:
         self.exec_world = next_w
         self.engine._set_active_world_quiet(next_w)
 
-        if (
+        prev_disarmed = bool(prev_w and prev_w != next_w and not prev_still_watched)
+        idle_return_to_h = bool(
             next_w == "H"
             and prev_w
             and prev_w != "H"
-            and self.engine.config.get("auto_wake_browser", True)
             and mono >= self.manual_focus_until
-        ):
-            h_hwnd, _, _, h_fresh = states.get("H", (0, "", 999999.0, False))
-            if not h_hwnd and h_fresh and (mono - self.last_tab_switch_at.get("H", 0.0)) >= TAB_SWITCH_COOLDOWN_SEC:
-                self.last_tab_switch_at["H"] = mono
-                h_hwnd, _ = self.engine.ensure_world_window_ready("H", launch_if_missing=False)
-            if h_hwnd and not self.engine.ctrl.is_foe_foreground(h_hwnd):
-                self.engine._ensure_foe_active(h_hwnd, "Návrat na prioritní Svět H")
+        )
+        if (prev_disarmed or idle_return_to_h) and self.engine.config.get("auto_wake_browser", True):
+            n_hwnd, _, _, n_fresh = states.get(next_w, (0, "", 999999.0, False))
+            if not n_hwnd:
+                n_hwnd = self.engine.ctrl.find_foe_window(next_w)[0]
+            if not n_hwnd and n_fresh and (mono - self.last_tab_switch_at.get(next_w, 0.0)) >= TAB_SWITCH_COOLDOWN_SEC:
+                self.last_tab_switch_at[next_w] = mono
+                n_hwnd, _ = self.engine.ensure_world_window_ready(next_w, launch_if_missing=False)
+            if n_hwnd and not self.engine.ctrl.is_foe_foreground(n_hwnd):
+                reason_txt = (
+                    "Návrat na prioritní Svět H"
+                    if next_w == "H"
+                    else f"Přepnutí na hlídaný {get_world_spec(next_w)['title']}"
+                )
+                self.engine._ensure_foe_active(n_hwnd, reason_txt)
 
     def resolve_step_command(self, in_action_step: bool = False) -> tuple[int, str]:
         """Vrati (hwnd, cmd) pro aktualni krok klikace vcetne vice-svetove priority H > ostatni svety."""
@@ -400,7 +426,17 @@ class MultiWorldScheduler:
                 chosen_w = best
 
         if chosen_w != self.exec_world:
-            self._perform_handover(self.exec_world, chosen_w, states)
+            prev_w = self.exec_world or self._handover_from_world
+            self._handover_from_world = ""
+            self._perform_handover(prev_w, chosen_w, states)
+        else:
+            if self._handover_from_world:
+                prev_from = self._handover_from_world
+                self._handover_from_world = ""
+                if prev_from != chosen_w:
+                    self._perform_handover(prev_from, chosen_w, states)
+            if self.engine.active_world != chosen_w and mono >= self.manual_focus_until:
+                self.engine._set_active_world_quiet(chosen_w)
 
         c_hwnd, c_cmd, c_unl, c_fresh = states[chosen_w]
         needs_win = c_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:")) or (0.0 < c_unl <= SECONDARY_WAKE_LEAD_SEC)
