@@ -338,6 +338,9 @@ class AutopilotActionsMixin:
         self._click_local(random.randint(ATTACK_BTN_X1, ATTACK_BTN_X2), random.randint(ATTACK_BTN_Y1, ATTACK_BTN_Y2), hold_ms=random.randint(13, 21))
 
     def _click_sector_and_wait_dialog(self, gx: int, gy: int, timeout_s: float = 0.60) -> bool:
+        self.scanner.refresh_snapshot()
+        if self.scanner.is_center_dialog_open():
+            self.close_any_center_dialogs(5)
         self.ctrl.click_at(gx + random.randint(-2, 2), gy + random.randint(-2, 2), hold_ms=random.randint(14, 22))
         deadline = time.monotonic() + timeout_s
         time.sleep(0.065)
@@ -366,19 +369,6 @@ class AutopilotActionsMixin:
         self.prepped_stop, self.prepped_sig, self.prepped_at = stop_code, sig, time.monotonic()
         self.known_camera_stop, self.known_camera_at, self.last_auto_action_at = stop_code, self.prepped_at, self.prepped_at
 
-    def _is_own_blue_province_dialog(self) -> bool:
-        """Rozpozna modry erb vlastniho (dobyteho) sektoru vlevo nahore v okne Provincie."""
-        blue_hits = 0
-        red_hits = 0
-        for sy in range(340, 415, 6):
-            for sx in (830, 842, 854):
-                r, g, b = self.scanner.get_rgb(sx, sy)
-                if b >= 105 and (b - r) >= 55 and g >= 55:
-                    blue_hits += 1
-                elif r >= 105 and (r - b) >= 55 and (r - g) >= 50:
-                    red_hits += 1
-        return blue_hits >= 4 and blue_hits > red_hits
-
     def open_sector_and_start_attack(self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int) -> bool:
         self.ctrl.release_r()
         self.last_auto_action_at = time.monotonic()
@@ -401,8 +391,16 @@ class AutopilotActionsMixin:
         if not can_reuse:
             self.ensure_zoomed_out()
             self.move_camera_to_stop(stop_code)
+
+        cur_before_click = self._get_current_command()[1]
+        if cur_before_click and not cur_before_click.startswith(f"OPEN:{target_id}:"):
+            return False
+
         opened = self._click_sector_and_wait_dialog(gx, gy, 0.46 if can_reuse else 0.64)
         if not opened and can_reuse and self.auto_toggle:
+            cur_retry = self._get_current_command()[1]
+            if cur_retry and not cur_retry.startswith(f"OPEN:{target_id}:"):
+                return False
             self.invalidate_camera_state()
             self.close_any_center_dialogs(5)
             self.ensure_zoomed_out(True)
@@ -412,51 +410,15 @@ class AutopilotActionsMixin:
             self.invalidate_camera_state()
             return False
         self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
-        time.sleep(0.04)
-        self.scanner.refresh_snapshot()
-
-        if self.scanner.is_province_parchment_open():
-            if not self.scanner.is_middle_attack_btn_enabled():
-                if self._is_own_blue_province_dialog():
-                    self.log(f"Sektor ID {target_id} uz je dobyty (modry erb / sede Branit) — zaviram a preskakuji")
-                    self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 18.0
-                    self.close_any_center_dialogs(5)
-                    self.last_auto_action_at = time.monotonic()
-                    return False
-
-                unlock_wait_end = time.monotonic() + 0.34
-                btn_became_active = False
-                while time.monotonic() < unlock_wait_end and self.auto_toggle:
-                    cur_cmd = self._get_current_command()[1]
-                    if cur_cmd.startswith(("NEXT:", "STOP:")) or (
-                        cur_cmd.startswith("OPEN:") and not cur_cmd.startswith(f"OPEN:{target_id}:")
-                    ):
-                        break
-                    time.sleep(0.035)
-                    self.scanner.refresh_snapshot()
-                    if not self.scanner.is_province_parchment_open():
-                        break
-                    if self._is_own_blue_province_dialog():
-                        break
-                    if self.scanner.is_middle_attack_btn_enabled():
-                        btn_became_active = True
-                        break
-
-                if not btn_became_active:
-                    self.log(f"Sektor ID {target_id} ma neaktivni (sede) tlacitko Utok/Branit — zaviram a preskakuji")
-                    self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 15.0
-                    self.close_any_center_dialogs(5)
-                    self.last_auto_action_at = time.monotonic()
-                    return False
-
+        time.sleep(0.035)
         self._click_attack_button_once()
         attack_clicked_at, extra_clicks, deadline, tick = time.monotonic(), 0, time.monotonic() + 1.45, 0
         while time.monotonic() < deadline and self.auto_toggle:
             cur_cmd = self._get_current_command()[1]
-            if cur_cmd.startswith(("FIGHT:", "NEXT:", "STOP:")):
+            if cur_cmd.startswith(("FIGHT:", "STOP:")):
                 self.last_auto_action_at = time.monotonic()
                 return True
-            if cur_cmd.startswith("OPEN:") and not cur_cmd.startswith(f"OPEN:{target_id}:"):
+            if cur_cmd and not cur_cmd.startswith(f"OPEN:{target_id}:"):
                 self.close_any_center_dialogs(5)
                 self.last_auto_action_at = time.monotonic()
                 return False
@@ -473,15 +435,9 @@ class AutopilotActionsMixin:
                     self.close_any_center_dialogs(5)
                     self.last_open_attempt_at = time.monotonic() - 1.45
                     return False
-                if (time.monotonic() - attack_clicked_at) >= 0.21 and self.scanner.is_province_parchment_open():
-                    if not self.scanner.is_middle_attack_btn_enabled() or self._is_own_blue_province_dialog():
-                        self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 15.0
-                        self.close_any_center_dialogs(5)
-                        self.last_auto_action_at = time.monotonic()
-                        return False
-                    if extra_clicks < 2:
-                        self._click_attack_button_once()
-                        attack_clicked_at, extra_clicks = time.monotonic(), extra_clicks + 1
+                if extra_clicks < 5 and (time.monotonic() - attack_clicked_at) >= 0.21 and self.scanner.is_province_parchment_open():
+                    self._click_attack_button_once()
+                    attack_clicked_at, extra_clicks = time.monotonic(), extra_clicks + 1
             time.sleep(0.024)
         self.close_any_center_dialogs(5)
         self.last_auto_action_at = time.monotonic()
@@ -533,10 +489,6 @@ class AutopilotActionsMixin:
         self.scanner.refresh_snapshot()
         if self._should_abort_open_camp_build():
             self.close_any_center_dialogs(6)
-            return False
-        if not self._is_own_blue_province_dialog():
-            self.close_any_center_dialogs(6)
-            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
             return False
         bud_y = self.scanner.find_own_budova_btn_y()
         if bud_y <= 0:
