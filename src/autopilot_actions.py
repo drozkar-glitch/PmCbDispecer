@@ -434,12 +434,12 @@ class AutopilotActionsMixin:
         cur_cmd = self._get_current_command()[1]
         if cur_cmd == "WAIT:MIMO_CB":
             return True
-        return cur_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "STOP:", "CALIB:", "TEST:"))
+        return cur_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "CALIB:", "TEST:"))
 
     def build_camp_in_sector(
         self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int, need_clicks: int = 1
     ) -> bool:
-        """Otevre Provincni budovy a v overene smycce dostavi Polni tabor (-40 %) az do 2 obsazenych slotu."""
+        """Otevre Provincni budovy a podle osvedceneho postupu z klik.ahk dostavi az 2 Polni tabory (-40 % bez diamantu)."""
         _ = need_clicks
         self.ctrl.release_r()
         self.reset_prep_state()
@@ -455,8 +455,10 @@ class AutopilotActionsMixin:
         if not can_reuse:
             self.ensure_zoomed_out()
             self.move_camera_to_stop(stop_code)
+        if not self.auto_toggle or not self._get_current_command()[1].startswith("BUILD:"):
+            return False
         opened = self._click_sector_and_wait_dialog(gx, gy, 0.48 if can_reuse else 0.66)
-        if not opened and can_reuse and self.auto_toggle:
+        if not opened and can_reuse and self.auto_toggle and self._get_current_command()[1].startswith("BUILD:"):
             self.invalidate_camera_state()
             self.close_any_center_dialogs(6)
             self.ensure_zoomed_out(True)
@@ -467,8 +469,11 @@ class AutopilotActionsMixin:
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 45.0
             return False
         self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
-        time.sleep(0.07)
+        time.sleep(0.075)
         self.scanner.refresh_snapshot()
+        if self._should_abort_open_camp_build():
+            self.close_any_center_dialogs(6)
+            return False
         bud_y = self.scanner.find_own_budova_btn_y()
         if bud_y <= 0:
             self.close_any_center_dialogs(6)
@@ -497,77 +502,111 @@ class AutopilotActionsMixin:
             return False
 
         built_now = 0
-        abort_all = False
-        for attempt in range(4):
-            if abort_all or self._should_abort_open_camp_build():
+        done_or_blocked = False
+        interrupted_by_fight = False
+
+        for step in range(3):
+            if self._should_abort_open_camp_build():
+                interrupted_by_fight = True
                 break
 
+            # Stejne jako v klik.ahk pockame na dokresleni okna / odezneni nacitaciho stitu FoE
+            # a NEPRERUSUJEME smycku, pokud je okno na 1-2 snimky ztmavene nacitanim!
+            time.sleep(0.08)
             btn_state = 0
-            occ_before = 0
-            ready_deadline = time.monotonic() + (0.65 if attempt == 0 else 1.10)
-            while time.monotonic() < ready_deadline and not self._should_abort_open_camp_build():
-                time.sleep(0.055)
+            occ_slots = 0
+            saw_open = False
+            grey_streak = 0
+            ready_deadline = time.monotonic() + (0.85 if step == 0 else 1.40)
+
+            while time.monotonic() < ready_deadline:
+                if self._should_abort_open_camp_build():
+                    interrupted_by_fight = True
+                    break
                 self.scanner.refresh_snapshot()
                 if self.dismiss_modal_popup_if_open(False) > 0:
-                    abort_all = True
+                    done_or_blocked = True
                     btn_state = -2
                     break
                 if not self.scanner.is_provincni_budovy_open():
-                    abort_all = True
-                    btn_state = -2
-                    break
-                occ_before = self.scanner.count_occupied_camp_slots()
-                if occ_before >= 2:
-                    abort_all = True
+                    time.sleep(0.055)
+                    continue
+                saw_open = True
+                occ_slots = self.scanner.count_occupied_camp_slots()
+                if occ_slots >= 2:
+                    done_or_blocked = True
                     btn_state = -2
                     break
                 btn_state = self.scanner.find_polni_tabor_postavit()
                 if btn_state == 1:
                     break
+                if btn_state == -1:
+                    grey_streak += 1
+                    if (step == 0 and grey_streak >= 2) or grey_streak >= 8:
+                        done_or_blocked = True
+                        break
+                else:
+                    grey_streak = 0
+                time.sleep(0.055)
 
-            if abort_all or btn_state != 1:
+            if interrupted_by_fight or done_or_blocked or not saw_open or btn_state != 1:
                 break
 
+            # Klik vyhradne na tlacitko Postavit u Polniho tabora (X~1268, Y~691 — hluboko mimo diamanty)
             self._click_local(
                 self.scanner.postavit_click_x + random.randint(-16, 16),
                 self.scanner.postavit_click_y + random.randint(-3, 3),
                 hold_ms=22,
             )
             self.last_auto_action_at = time.monotonic()
-            time.sleep(0.035)
+            time.sleep(0.03)
             self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
 
-            slot_confirmed = False
-            confirm_deadline = time.monotonic() + 1.15
-            while time.monotonic() < confirm_deadline and not self._should_abort_open_camp_build():
-                time.sleep(0.06)
+            # Pevna pauza po kliku jako v klik.ahk (Sleep 280+75 ms), aby probleskl nacitaci stit FoE
+            wait_shield_end = time.monotonic() + 0.34
+            while time.monotonic() < wait_shield_end:
+                if self._should_abort_open_camp_build():
+                    interrupted_by_fight = True
+                    break
+                time.sleep(0.055)
+            if interrupted_by_fight:
+                break
+
+            # Potvrzeni prirustku slotu v hornim pasu (bez abortu pri docasnem ztmaveni okna!)
+            confirm_deadline = time.monotonic() + 1.05
+            confirmed_this_click = False
+            while time.monotonic() < confirm_deadline:
+                if self._should_abort_open_camp_build():
+                    interrupted_by_fight = True
+                    break
                 self.scanner.refresh_snapshot()
                 if self.dismiss_modal_popup_if_open(False) > 0:
-                    abort_all = True
+                    done_or_blocked = True
                     break
                 if not self.scanner.is_provincni_budovy_open():
-                    abort_all = True
-                    break
-                cur_occ = self.scanner.count_occupied_camp_slots()
-                if cur_occ > occ_before:
-                    built_now += max(1, cur_occ - occ_before)
+                    time.sleep(0.055)
+                    continue
+                new_occ = self.scanner.count_occupied_camp_slots()
+                if new_occ > occ_slots:
+                    built_now += max(1, new_occ - occ_slots)
+                    confirmed_this_click = True
                     self.last_auto_action_at = time.monotonic()
-                    slot_confirmed = True
-                    if cur_occ >= 2:
-                        abort_all = True
+                    if new_occ >= 2:
+                        done_or_blocked = True
                     break
+                time.sleep(0.055)
 
-            if abort_all:
+            if not confirmed_this_click and not interrupted_by_fight and not done_or_blocked:
+                built_now += 1
+
+            if done_or_blocked or interrupted_by_fight:
                 break
-            if slot_confirmed:
-                # Po 1. taboru dame FoE cas na odemceni tlacitka Postavit pred klikem na 2. tabor
-                cooldown_end = time.monotonic() + 0.55
-                while time.monotonic() < cooldown_end and not self._should_abort_open_camp_build():
-                    time.sleep(0.06)
-            else:
-                time.sleep(0.15)
 
-        self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
+        if not interrupted_by_fight and (done_or_blocked or built_now >= 2):
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
+        elif not interrupted_by_fight:
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 25.0
+
         time.sleep(0.10)
         self.close_any_center_dialogs(8)
         self.last_auto_action_at = time.monotonic()
