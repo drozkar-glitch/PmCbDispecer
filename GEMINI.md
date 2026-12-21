@@ -1,0 +1,40 @@
+# GEMINI.md — PmCbDispecer (občanka a deník projektu)
+
+## Co aplikace dělá
+Windows 11 desktopová aplikace (Python 3.12 + PyQt6, Fluent `Setup.exe` přes Stavitele Aplikací) pro Forge of Empires.
+Autopilot Cechovních bitev (CB) a Kvantových invazí (KI) pro české světy A–H (priorita Světa H). Klikání řídí povely,
+které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + lokální most `127.0.0.1:17580`).
+
+© 2026 Created by Pavel Mareš
+
+## Architektura a klíčové soubory
+| Soubor | Úloha |
+|---|---|
+| `main.py` | Vstupní bod (GUI + lokální server) |
+| `src/autopilot_engine.py` | Hlavní smyčka autopilota, parsování povelů `OPEN:/PREP:/FIGHT:/BUILD:/NEXT:/STOP:`, telemetrie světů, WoL, F7–F9 |
+| `src/autopilot_actions.py` | Kamera, zavírání oken bez Esc, vstup do CB, útok, **stavba Polních táborů** (`build_camp_in_sector`) |
+| `src/win32_pixels.py` | GDI BitBlt skener (výřez 880×685) a pixelové detektory oken a tlačítek |
+| `src/win32_input.py` | Win32 myš, kolečko, klávesa R, okna Chrome podle světa, displeje, spánek S3 |
+| `src/multiworld_scheduler.py` | Plánovač více světů (priorita H, předávání mezi světy) |
+| `src/server_api.py`, `src/mobile_web_html.py` | Lokální HTTP dispečer, PWA ovládání z mobilu |
+| `src/browser_watchdog.py` | Údržba a restart Chrome s návratem do CB |
+| `src/cb_trial_starter.py`, `src/cb_trial_pixels.py` | Automat startu CB (zkouška 1–50) |
+| `src/ki_autopilot.py` | Kvantové invaze |
+| `src/worlds_meta.py` | Metadata světů A–H |
+| `icon_gen.py` | Generátor 3D ikony bez textu |
+
+### Stavba Polních táborů (BUILD)
+- Povel ze Štítu: `BUILD:<id>:<doraz>:<x>:<y>:<needClicks>`.
+- Python staví nejvýš `min(2, needClicks)` táborů. Před každým klikem `_camp_click_allowed` ověří, že nikdo nehlásí plno
+  (telemetrie `campPid/campUsed/campWant` ze Štítu, pixely `count_occupied_camp_slots` = červené křížky ✖ nad budovami, vlastní počítadlo).
+- `_ensure_budovy_list_at_top` + `budovy_list_scroll_state` zajistí, že seznam budov je nahoře (2. tlačítko Postavit = Polní tábor).
+- Pauza na načítací štít FoE (0,34 s + 1,05 s + 1,40 s) a přerušení stavby při `PREP:/OPEN:/FIGHT:` jsou záměrné, neměnit.
+
+## Poslední hotové změny
+- 2026-12-21: Oprava rizika 3. tábora na 3slotovém sektoru (strop kliků podle `need_clicks`, max 2 kliky, živá telemetrie slotů ze Štítu),
+  pojistka proti posunutému seznamu Provinčních budov (kolečko nahoru, jinak stavbu přeskočí a sektor zablokuje na 90 s).
+  Detektory ověřené na 8 screenshotech (dokončené i rozestavěné budovy, různé typy, prázdný prostřední slot).
+
+## Plán / TODO
+- Ověřit ve hře: stavba na 3slotovém sektoru se zastaví při 2/3, posunutý seznam se vrátí nahoru.
+- Pokud by se objevil jiný layout okna Provinční budovy (jiné rozlišení než 1920×1080), přidat kalibraci.

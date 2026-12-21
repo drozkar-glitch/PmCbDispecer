@@ -217,6 +217,12 @@ class Win32Controller:
             self._send_mouse_flag(MOUSEEVENTF_WHEEL, delta)
             time.sleep(0.016)
 
+    def wheel_up(self, ticks: int = 8) -> None:
+        delta = ctypes.c_uint32(120).value
+        for _ in range(max(1, ticks)):
+            self._send_mouse_flag(MOUSEEVENTF_WHEEL, delta)
+            time.sleep(0.016)
+
     def _get_window_title(self, hwnd: int) -> str:
         if not IS_WIN or not hwnd:
             return ""

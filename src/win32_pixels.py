@@ -493,6 +493,36 @@ class ScreenScanner:
 
         return 0
 
+    def budovy_list_scroll_state(self) -> int:
+        """Poloha jezdce posuvniku seznamu Provincnich budov: 1 = nahore, -1 = posunuto dolu, 0 = posuvnik nenalezen."""
+        hdr_y = self.budovy_hdr_y or 335
+        y0 = hdr_y + 165
+        y1 = min(CAP_Y + CAP_H - 5, hdr_y + 505)
+        best: tuple[int, int] | None = None
+        for sx in range(1334, 1364, 2):
+            navy_ys: list[int] = []
+            runs: list[list[int]] = []
+            for sy in range(y0, y1):
+                r, g, b = self.get_rgb(sx, sy)
+                if r <= 80 and g <= 90 and b >= 50 and (b - r) >= 18:
+                    navy_ys.append(sy)
+                elif (r + g + b) >= 300 and b >= r - 6 and abs(r - g) <= 30:
+                    if runs and (sy - runs[-1][1]) <= 4:
+                        runs[-1][1] = sy
+                    else:
+                        runs.append([sy, sy])
+            if len(navy_ys) < 150:
+                continue
+            thumbs = [rn for rn in runs if 18 <= (rn[1] - rn[0]) <= 70]
+            if len(thumbs) != 1:
+                continue
+            gap = thumbs[0][0] - navy_ys[0]
+            if best is None or len(navy_ys) > best[0]:
+                best = (len(navy_ys), gap)
+        if best is None:
+            return 0
+        return 1 if best[1] <= 26 else -1
+
     def has_wide_modal_parchment(self, sy: int) -> bool:
         if self.is_parchment(600, sy - 35):
             return False

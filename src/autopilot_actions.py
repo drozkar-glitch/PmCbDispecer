@@ -19,6 +19,7 @@ DEFAULT_CB_ENTRY_X, DEFAULT_CB_ENTRY_Y = 1353, 342
 
 TEST_RE = re.compile(r"^TEST:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 MID_STOP_RE = re.compile(r"^(LM|RM)_(\d+)$")
+CAMP_MAX_SLOTS = 2
 
 
 class AutopilotActionsMixin:
@@ -452,11 +453,67 @@ class AutopilotActionsMixin:
             return True
         return cur_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "CALIB:", "TEST:"))
 
+    def _live_camp_slots(self, target_id: int) -> tuple[int, int] | None:
+        """(used, want) z cerstve telemetrie Stitu pro dany sektor, jinak None."""
+        tel, tel_at = self._get_world_tel_pair(self.scheduler.exec_world or None)
+        if (time.time() - tel_at) > 2.5:
+            return None
+        try:
+            if int(tel.get("campPid", -1)) != int(target_id):
+                return None
+            used = int(tel.get("campUsed") or 0)
+            want = int(tel.get("campWant") or 0)
+        except (TypeError, ValueError):
+            return None
+        return (used, want) if want > 0 else None
+
+    def _camp_click_allowed(
+        self, target_id: int, built_now: int, max_clicks: int, occ_start: int, occ_now: int, js_used_start: int | None
+    ) -> bool:
+        """Povoli dalsi klik na Postavit jen pokud ZADNY zdroj (Stit, pixely, vlastni pocitadlo) nehlasi plno."""
+        if built_now >= max_clicks:
+            return False
+        if occ_now >= CAMP_MAX_SLOTS or (occ_start + built_now) >= CAMP_MAX_SLOTS:
+            return False
+        live = self._live_camp_slots(target_id)
+        if live is not None:
+            used_now, want = live
+            base = js_used_start if js_used_start is not None else used_now
+            if max(used_now, base + built_now) >= min(CAMP_MAX_SLOTS, want):
+                return False
+        return True
+
+    def _ensure_budovy_list_at_top(self) -> bool:
+        """Overi, ze seznam Provincnich budov je nahore (2. Postavit = Polni tabor); jinak ho kolecek posune nahoru."""
+        for attempt in range(3):
+            if self._should_abort_open_camp_build():
+                return False
+            self.scanner.refresh_snapshot()
+            if not self.scanner.is_provincni_budovy_open():
+                time.sleep(0.08)
+                continue
+            if self.scanner.budovy_list_scroll_state() >= 0:
+                return True
+            if attempt >= 2:
+                return False
+            hdr_y = int(self.scanner.budovy_hdr_y or 335)
+            self._move_local(900 + random.randint(-20, 20), hdr_y + 320 + random.randint(-10, 10))
+            time.sleep(0.04)
+            self.ctrl.wheel_up(15)
+            time.sleep(0.05)
+            self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+            time.sleep(0.28)
+        return False
+
     def build_camp_in_sector(
         self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int, need_clicks: int = 1
     ) -> bool:
         """Otevre Provincni budovy a podle osvedceneho postupu z klik.ahk dostavi az 2 Polni tabory (-40 % bez diamantu)."""
-        _ = need_clicks
+        max_clicks = max(0, min(CAMP_MAX_SLOTS, int(need_clicks or 0)))
+        if max_clicks <= 0:
+            return False
+        live0 = self._live_camp_slots(target_id)
+        js_used_start = live0[0] if live0 else None
         self.ctrl.release_r()
         self.reset_prep_state()
         self.last_auto_action_at = time.monotonic()
@@ -517,11 +574,19 @@ class AutopilotActionsMixin:
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
             return False
 
+        if not self._ensure_budovy_list_at_top():
+            if not self._should_abort_open_camp_build():
+                self.log("Seznam Provincnich budov se nepodarilo posunout nahoru — stavbu tabora preskakuji")
+                self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
+            self.close_any_center_dialogs(6)
+            return False
+
         built_now = 0
         done_or_blocked = False
         interrupted_by_fight = False
+        occ_start = 0
 
-        for step in range(3):
+        for step in range(max_clicks):
             if self._should_abort_open_camp_build():
                 interrupted_by_fight = True
                 break
@@ -564,6 +629,12 @@ class AutopilotActionsMixin:
                 time.sleep(0.055)
 
             if interrupted_by_fight or done_or_blocked or not saw_open or btn_state != 1:
+                break
+
+            if step == 0:
+                occ_start = occ_slots
+            if not self._camp_click_allowed(target_id, built_now, max_clicks, occ_start, occ_slots, js_used_start):
+                done_or_blocked = True
                 break
 
             self._click_local(
@@ -613,7 +684,7 @@ class AutopilotActionsMixin:
             if done_or_blocked or interrupted_by_fight:
                 break
 
-        if not interrupted_by_fight and (done_or_blocked or built_now >= 2):
+        if not interrupted_by_fight and (done_or_blocked or built_now >= max_clicks):
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
         elif not interrupted_by_fight:
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 25.0
