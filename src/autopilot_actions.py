@@ -504,13 +504,26 @@ class AutopilotActionsMixin:
         return False
 
     def _should_abort_open_camp_build(self) -> bool:
-        """Prerusi rozestaveny druhy tabor jen pri vypnuti F9 nebo pri okamzite bojove akci."""
+        """Prerusi rozestaveny druhy tabor pri vypnuti F9, bojove akci nebo potvrzenem zaplneni/chybe ze Stitu."""
         if not self.auto_toggle:
             return True
         cur_cmd = self._get_current_command()[1]
         if cur_cmd == "WAIT:MIMO_CB":
             return True
-        return cur_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "CALIB:", "TEST:"))
+        if cur_cmd.startswith((
+            "FIGHT:",
+            "OPEN:",
+            "PREP:",
+            "CALIB:",
+            "TEST:",
+            "STOP:",
+            "NEXT:CHYBA_STAVBY",
+            "NEXT:OBLEH_HOTOV",
+        )):
+            return True
+        if cur_cmd.startswith("NEXT:OBLEH_") and not cur_cmd.startswith("NEXT:OBLEH_ZKONTROLOVAN"):
+            return True
+        return False
 
     def _live_camp_slots(self, target_id: int) -> tuple[int, int, str] | None:
         """(used, want, zdroj) z cerstve telemetrie Stitu pro dany sektor, jinak None. Zdroj: 'server' nebo 'odhad'."""
@@ -722,6 +735,12 @@ class AutopilotActionsMixin:
 
             if step == 0:
                 occ_start = occ_slots
+            if step == 0 or js_used_start is None:
+                live_now = self._live_camp_slots(target_id)
+                if live_now is not None and live_now[2] == "server":
+                    js_used_start = live_now[0]
+                    js_note = f"{live_now[0]}/{live_now[1]} ({live_now[2]})"
+                    max_clicks = min(max_clicks, max(0, min(CAMP_MAX_SLOTS, live_now[1]) - live_now[0]))
             block_reason = self._camp_click_block_reason(target_id, built_now, max_clicks, occ_start, occ_slots, js_used_start)
             if block_reason:
                 done_or_blocked = True
@@ -776,7 +795,7 @@ class AutopilotActionsMixin:
             if not confirmed_this_click and not interrupted_by_fight and not done_or_blocked:
                 built_now += 1
 
-            if done_or_blocked or interrupted_by_fight:
+            if done_or_blocked or interrupted_by_fight or built_now >= max_clicks:
                 break
 
         if not end_reason:

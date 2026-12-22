@@ -427,13 +427,13 @@ class ScreenScanner:
     def count_occupied_camp_slots(self) -> int:
         hdr_y = self.budovy_hdr_y or 335
         y_top = max(295, hdr_y + 20)
-        y_bot = min(455, hdr_y + 68)
+        y_bot = min(465, hdr_y + 112)
         count = 0
         last_hit_x = -999
-        for sx in range(650, 1311, 4):
-            if (sx - last_hit_x) >= 120:
+        for sx in range(610, 1345, 3):
+            if (sx - last_hit_x) >= 95:
                 col_hits = 0
-                for sy in range(y_top, y_bot, 4):
+                for sy in range(y_top, y_bot, 3):
                     r, g, b = self.get_rgb(sx, sy)
                     if r >= 120 and g <= 58 and b <= 58 and (r - g) >= 70 and (r - b) >= 70:
                         col_hits += 1
@@ -499,7 +499,7 @@ class ScreenScanner:
         y0 = hdr_y + 165
         y1 = min(CAP_Y + CAP_H - 5, hdr_y + 505)
         best: tuple[int, int] | None = None
-        for sx in range(1334, 1364, 2):
+        for sx in range(1334, 1364):
             navy_ys: list[int] = []
             runs: list[list[int]] = []
             for sy in range(y0, y1):
