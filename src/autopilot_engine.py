@@ -156,6 +156,21 @@ class AutopilotEngine(AutopilotActionsMixin):
             self._logs.append(f"[{stamp}] {msg}")
             if len(self._logs) > 80:
                 self._logs = self._logs[-80:]
+            self._append_log_file(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
+
+    def _append_log_file(self, line: str) -> None:
+        """Zapise radek logu do %LOCALAPPDATA%\\PmCbDispecer\\dispecer.log (rotace po 1 MB do dispecer.log.1)."""
+        try:
+            path = os.path.join(os.path.dirname(get_config_path()), "dispecer.log")
+            if os.path.isfile(path) and os.path.getsize(path) > 1_000_000:
+                old = path + ".1"
+                if os.path.isfile(old):
+                    os.remove(old)
+                os.replace(path, old)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
 
     def start(self) -> None:
         self._worker_thread.start()
@@ -816,31 +831,33 @@ class AutopilotEngine(AutopilotActionsMixin):
                     continue
 
                 if cmd.startswith("OPEN:"):
+                    om = OPEN_RE.match(cmd)
+                    if not om:
+                        time.sleep(0.08)
+                        continue
+                    tid, stop_c, tx, ty = int(om.group(1)), om.group(2), int(om.group(3)), int(om.group(4))
+                    if tid != self.blocked_ignore_id:
+                        self.blocked_ignore_id, self.blocked_ignore_until = -1, 0.0
+                    elif time.monotonic() < self.blocked_ignore_until:
+                        if hwnd and self.ctrl.is_foe_foreground(hwnd):
+                            self._sync_monitor_for_hwnd(hwnd)
+                            self.scanner.refresh_snapshot()
+                            if self.scanner.is_center_dialog_open():
+                                self.close_any_center_dialogs(4)
+                        time.sleep(0.09)
+                        continue
                     if not self._ensure_foe_active(hwnd, "Oteviram sektor k utoku"):
                         time.sleep(0.08)
                         continue
                     self.manual_dialog_latched, self.last_build_sig = False, ""
                     if self.was_in_fight:
                         self.close_after_fight()
-                    om = OPEN_RE.match(cmd)
-                    if om:
-                        tid, stop_c, tx, ty = int(om.group(1)), om.group(2), int(om.group(3)), int(om.group(4))
-                        sig = f"{tid}:{stop_c}:{tx}:{ty}"
-                        if tid != self.blocked_ignore_id:
-                            self.blocked_ignore_id, self.blocked_ignore_until = -1, 0.0
-                        elif time.monotonic() < self.blocked_ignore_until:
-                            self.scanner.refresh_snapshot()
-                            if self.scanner.is_center_dialog_open():
-                                self.close_any_center_dialogs(4)
-                            time.sleep(0.09)
-                            continue
-                        if sig != self.last_open_sig or (time.monotonic() - self.last_open_attempt_at) >= 1.8:
-                            self.last_open_sig, self.last_open_attempt_at = sig, time.monotonic()
-                            self.open_sector_and_start_attack(hwnd, tid, stop_c, tx, ty)
-                        else:
-                            time.sleep(0.045)
+                    sig = f"{tid}:{stop_c}:{tx}:{ty}"
+                    if sig != self.last_open_sig or (time.monotonic() - self.last_open_attempt_at) >= 1.8:
+                        self.last_open_sig, self.last_open_attempt_at = sig, time.monotonic()
+                        self.open_sector_and_start_attack(hwnd, tid, stop_c, tx, ty)
                     else:
-                        time.sleep(0.08)
+                        time.sleep(0.045)
                     continue
 
                 if cmd.startswith("BUILD:"):

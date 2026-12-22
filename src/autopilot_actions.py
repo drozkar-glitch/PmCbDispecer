@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import random
 import re
 import time
@@ -370,11 +371,66 @@ class AutopilotActionsMixin:
         self.prepped_stop, self.prepped_sig, self.prepped_at = stop_code, sig, time.monotonic()
         self.known_camera_stop, self.known_camera_at, self.last_auto_action_at = stop_code, self.prepped_at, self.prepped_at
 
+    def _diag_dir(self) -> str:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        path = os.path.join(base, "PmCbDispecer", "diag")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def _save_diag_screenshot(self, hwnd: int, tag: str) -> str:
+        """Ulozi JPEG obrazovky FoE do %LOCALAPPDATA%\\PmCbDispecer\\diag (max 40 nejnovejsich souboru)."""
+        try:
+            mx, my, mw, mh = self.ctrl.get_monitor_rect(hwnd)
+            data = self.scanner.capture_monitor_jpeg(mx, my, mw, mh, max_w=1920)
+            if not data:
+                return ""
+            d = self._diag_dir()
+            safe_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", tag)[:40]
+            path = os.path.join(d, f"{time.strftime('%Y%m%d_%H%M%S')}_{safe_tag}.jpg")
+            with open(path, "wb") as f:
+                f.write(data)
+            files = sorted(fn for fn in os.listdir(d) if fn.lower().endswith(".jpg"))
+            for old in files[:-40]:
+                try:
+                    os.remove(os.path.join(d, old))
+                except OSError:
+                    pass
+            return path
+        except Exception:
+            return ""
+
+    def _sector_label(self, target_id: int) -> str:
+        """Zkratka sektoru z telemetrie Stitu (napr. A4H), jinak ID."""
+        tel, _ = self._get_world_tel_pair(self.scheduler.exec_world or None)
+        try:
+            for t in tel.get("targets") or []:
+                if int(t.get("id", -1)) == int(target_id):
+                    return f"{t.get('short') or target_id} (ID {target_id})"
+            if int(tel.get("campPid", -1)) == int(target_id) and tel.get("campShort"):
+                return f"{tel.get('campShort')} (ID {target_id})"
+        except (TypeError, ValueError, AttributeError):
+            pass
+        return f"ID {target_id}"
+
+    def _handle_stopka(self, hwnd: int, target_id: int, when: str) -> None:
+        """Stopka na sektoru: screenshot, log se sektorem, Zrusit a pokyn Stitu, at sektor 10 min preskoci."""
+        label = self._sector_label(target_id)
+        shot = self._save_diag_screenshot(hwnd, f"stopka_{target_id}")
+        self.dismiss_modal_popup_if_open(False)
+        self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 45.0
+        self.queue_browser_patch({"skipProvinceId": int(target_id), "skipSec": 600}, world=self.scheduler.exec_world or None)
+        shot_note = f" • snimek: {os.path.basename(shot)}" if shot else ""
+        self.log(f"Stopka na sektoru {label} ({when}) — odkliknuto Zrusit, Stit ho 10 min preskoci{shot_note}")
+        self.close_any_center_dialogs(5)
+
     def open_sector_and_start_attack(self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int) -> bool:
         self.ctrl.release_r()
         self.last_auto_action_at = time.monotonic()
         gx, gy = self._resolve_target_xy(tx, ty, hwnd)
         self.scanner.refresh_snapshot()
+        if self.scanner.find_modal_popup() == 2:
+            self._handle_stopka(hwnd, target_id, "pred otevrenim")
+            return False
         first_pop = self.dismiss_modal_popup_if_open(False)
         if first_pop == 2:
             self.blocked_ignore_id, self.blocked_ignore_until = target_id, time.monotonic() + 45.0
@@ -426,6 +482,9 @@ class AutopilotActionsMixin:
             tick += 1
             if tick % 2 == 0:
                 self.scanner.refresh_snapshot()
+                if self.scanner.find_modal_popup() == 2:
+                    self._handle_stopka(hwnd, target_id, "po kliku na Utok")
+                    return False
                 pk = self.dismiss_modal_popup_if_open(False)
                 if pk == 2:
                     self.log("Stopka na sektoru — odkliknuto Zrusit")
@@ -453,8 +512,8 @@ class AutopilotActionsMixin:
             return True
         return cur_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "CALIB:", "TEST:"))
 
-    def _live_camp_slots(self, target_id: int) -> tuple[int, int] | None:
-        """(used, want) z cerstve telemetrie Stitu pro dany sektor, jinak None."""
+    def _live_camp_slots(self, target_id: int) -> tuple[int, int, str] | None:
+        """(used, want, zdroj) z cerstve telemetrie Stitu pro dany sektor, jinak None. Zdroj: 'server' nebo 'odhad'."""
         tel, tel_at = self._get_world_tel_pair(self.scheduler.exec_world or None)
         if (time.time() - tel_at) > 2.5:
             return None
@@ -465,23 +524,32 @@ class AutopilotActionsMixin:
             want = int(tel.get("campWant") or 0)
         except (TypeError, ValueError):
             return None
-        return (used, want) if want > 0 else None
+        src = str(tel.get("campUsedSrc") or "odhad")
+        return (used, want, src) if want > 0 else None
+
+    def _camp_click_block_reason(
+        self, target_id: int, built_now: int, max_clicks: int, occ_start: int, occ_now: int, js_used_start: int | None
+    ) -> str:
+        """Vrati duvod, proc dalsi klik na Postavit NEPOVOLIT ('' = klik povolen)."""
+        if built_now >= max_clicks:
+            return f"splnen pocet kliku ({built_now}/{max_clicks})"
+        if occ_now >= CAMP_MAX_SLOTS:
+            return f"obrazovka hlasi plno (occ={occ_now})"
+        if (occ_start + built_now) >= CAMP_MAX_SLOTS:
+            return f"obrazovka na zacatku {occ_start} + postaveno {built_now}"
+        live = self._live_camp_slots(target_id)
+        if live is not None and live[2] == "server":
+            used_now, want, _ = live
+            base = max(occ_start, js_used_start or 0)
+            if max(used_now, base + built_now) >= min(CAMP_MAX_SLOTS, want):
+                return f"server hlasi {used_now}/{want}"
+        return ""
 
     def _camp_click_allowed(
         self, target_id: int, built_now: int, max_clicks: int, occ_start: int, occ_now: int, js_used_start: int | None
     ) -> bool:
-        """Povoli dalsi klik na Postavit jen pokud ZADNY zdroj (Stit, pixely, vlastni pocitadlo) nehlasi plno."""
-        if built_now >= max_clicks:
-            return False
-        if occ_now >= CAMP_MAX_SLOTS or (occ_start + built_now) >= CAMP_MAX_SLOTS:
-            return False
-        live = self._live_camp_slots(target_id)
-        if live is not None:
-            used_now, want = live
-            base = js_used_start if js_used_start is not None else used_now
-            if max(used_now, base + built_now) >= min(CAMP_MAX_SLOTS, want):
-                return False
-        return True
+        """Povoli dalsi klik na Postavit jen pokud ZADNY zdroj (server, pixely, vlastni pocitadlo) nehlasi plno."""
+        return not self._camp_click_block_reason(target_id, built_now, max_clicks, occ_start, occ_now, js_used_start)
 
     def _ensure_budovy_list_at_top(self) -> bool:
         """Overi, ze seznam Provincnich budov je nahore (2. Postavit = Polni tabor); jinak ho kolecek posune nahoru."""
@@ -513,7 +581,8 @@ class AutopilotActionsMixin:
         if max_clicks <= 0:
             return False
         live0 = self._live_camp_slots(target_id)
-        js_used_start = live0[0] if live0 else None
+        js_used_start = live0[0] if (live0 and live0[2] == "server") else None
+        js_note = f"{live0[0]}/{live0[1]} ({live0[2]})" if live0 else "bez telemetrie"
         self.ctrl.release_r()
         self.reset_prep_state()
         self.last_auto_action_at = time.monotonic()
@@ -540,6 +609,7 @@ class AutopilotActionsMixin:
         if not opened:
             self.invalidate_camera_state()
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 45.0
+            self.log(f"Tabor {self._sector_label(target_id)}: sektor se po kliku neotevrel — zkusim za 45 s")
             return False
         self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
         time.sleep(0.075)
@@ -549,8 +619,13 @@ class AutopilotActionsMixin:
             return False
         bud_y = self.scanner.find_own_budova_btn_y()
         if bud_y <= 0:
+            shot = self._save_diag_screenshot(hwnd, f"budova_{target_id}")
             self.close_any_center_dialogs(6)
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
+            self.log(
+                f"Tabor {self._sector_label(target_id)}: tlacitko Budova nenalezeno — zkusim za 180 s"
+                + (f" • snimek: {os.path.basename(shot)}" if shot else "")
+            )
             return False
         self._click_local(random.randint(1042, 1078), bud_y + random.randint(-4, 4), hold_ms=18)
         self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
@@ -564,14 +639,20 @@ class AutopilotActionsMixin:
             if self.dismiss_modal_popup_if_open(False) > 0:
                 self.close_any_center_dialogs(6)
                 self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 180.0
+                self.log(f"Tabor {self._sector_label(target_id)}: modalni okno misto Provincnich budov — zkusim za 180 s")
                 return False
             if self.scanner.is_provincni_budovy_open():
                 bld_opened = True
                 break
             time.sleep(0.028)
         if not bld_opened:
+            shot = self._save_diag_screenshot(hwnd, f"budovy_{target_id}") if self.auto_toggle else ""
             self.close_any_center_dialogs(6)
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
+            self.log(
+                f"Tabor {self._sector_label(target_id)}: okno Provincni budovy se neotevrelo — zkusim za 90 s"
+                + (f" • snimek: {os.path.basename(shot)}" if shot else "")
+            )
             return False
 
         if not self._ensure_budovy_list_at_top():
@@ -585,10 +666,12 @@ class AutopilotActionsMixin:
         done_or_blocked = False
         interrupted_by_fight = False
         occ_start = 0
+        end_reason = ""
 
         for step in range(max_clicks):
             if self._should_abort_open_camp_build():
                 interrupted_by_fight = True
+                end_reason = f"preruseno povelem {self._get_current_command()[1][:24]}"
                 break
 
             time.sleep(0.08)
@@ -601,11 +684,13 @@ class AutopilotActionsMixin:
             while time.monotonic() < ready_deadline:
                 if self._should_abort_open_camp_build():
                     interrupted_by_fight = True
+                    end_reason = f"preruseno povelem {self._get_current_command()[1][:24]}"
                     break
                 self.scanner.refresh_snapshot()
                 if self.dismiss_modal_popup_if_open(False) > 0:
                     done_or_blocked = True
                     btn_state = -2
+                    end_reason = "modalni okno hry"
                     break
                 if not self.scanner.is_provincni_budovy_open():
                     time.sleep(0.055)
@@ -615,6 +700,7 @@ class AutopilotActionsMixin:
                 if occ_slots >= 2:
                     done_or_blocked = True
                     btn_state = -2
+                    end_reason = f"obrazovka hlasi plno (occ={occ_slots})"
                     break
                 btn_state = self.scanner.find_polni_tabor_postavit()
                 if btn_state == 1:
@@ -623,18 +709,23 @@ class AutopilotActionsMixin:
                     grey_streak += 1
                     if (step == 0 and grey_streak >= 2) or grey_streak >= 8:
                         done_or_blocked = True
+                        end_reason = "tlacitko Postavit je sede"
                         break
                 else:
                     grey_streak = 0
                 time.sleep(0.055)
 
             if interrupted_by_fight or done_or_blocked or not saw_open or btn_state != 1:
+                if not end_reason:
+                    end_reason = "okno Provincni budovy nevideno" if not saw_open else f"tlacitko Postavit nenalezeno (stav {btn_state})"
                 break
 
             if step == 0:
                 occ_start = occ_slots
-            if not self._camp_click_allowed(target_id, built_now, max_clicks, occ_start, occ_slots, js_used_start):
+            block_reason = self._camp_click_block_reason(target_id, built_now, max_clicks, occ_start, occ_slots, js_used_start)
+            if block_reason:
                 done_or_blocked = True
+                end_reason = block_reason
                 break
 
             self._click_local(
@@ -650,6 +741,7 @@ class AutopilotActionsMixin:
             while time.monotonic() < wait_shield_end:
                 if self._should_abort_open_camp_build():
                     interrupted_by_fight = True
+                    end_reason = f"preruseno povelem {self._get_current_command()[1][:24]} (behem stitu)"
                     break
                 time.sleep(0.055)
             if interrupted_by_fight:
@@ -660,10 +752,12 @@ class AutopilotActionsMixin:
             while time.monotonic() < confirm_deadline:
                 if self._should_abort_open_camp_build():
                     interrupted_by_fight = True
+                    end_reason = f"preruseno povelem {self._get_current_command()[1][:24]} (po kliku)"
                     break
                 self.scanner.refresh_snapshot()
                 if self.dismiss_modal_popup_if_open(False) > 0:
                     done_or_blocked = True
+                    end_reason = "modalni okno hry po kliku"
                     break
                 if not self.scanner.is_provincni_budovy_open():
                     time.sleep(0.055)
@@ -675,6 +769,7 @@ class AutopilotActionsMixin:
                     self.last_auto_action_at = time.monotonic()
                     if new_occ >= 2:
                         done_or_blocked = True
+                        end_reason = f"po kliku obrazovka hlasi plno (occ={new_occ})"
                     break
                 time.sleep(0.055)
 
@@ -684,8 +779,18 @@ class AutopilotActionsMixin:
             if done_or_blocked or interrupted_by_fight:
                 break
 
+        if not end_reason:
+            end_reason = f"splnen pocet kliku ({built_now}/{max_clicks})"
+        self.log(
+            f"Tabor {self._sector_label(target_id)}: need={need_clicks}, obrazovka na zacatku={occ_start}, "
+            f"Stit={js_note}, postaveno={built_now} — {end_reason}"
+        )
+
         if not interrupted_by_fight and (done_or_blocked or built_now >= max_clicks):
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
+        elif not interrupted_by_fight and built_now > 0:
+            self.last_build_sig = ""
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 2.0
         elif not interrupted_by_fight:
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 25.0
 

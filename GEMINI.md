@@ -31,6 +31,10 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 - Pauza na načítací štít FoE (0,34 s + 1,05 s + 1,40 s) a přerušení stavby při `PREP:/OPEN:/FIGHT:` jsou záměrné, neměnit.
 
 ## Poslední hotové změny
+- 2026-12-22:
+  - **Oprava zablokování na Stopce (např. A1:M s bílou rukou):** při modálním okně Stopka (`_handle_stopka`) Dispečer klikne Zrušit, uloží diagnostický snímek do `%LOCALAPPDATA%\PmCbDispecer\diag\`, zapíše zkratku sektoru a pošle Štítu `skipProvinceId` na 10 min (a lokálně blokovaný sektor v `OPEN:` už nekrade fokus okna).
+  - **Oprava předčasného zastavení po 1. táboru (1/2 nebo 1/3):** Dispečer bere počet slotů ze Štítu jako brzdu pouze při zdroji `campUsedSrc == "server"` (nikoliv u optimistického odhadu `+1`, ani když na začátku chyběla telemetrie `js_used_start = None`). Při nehotové částečné stavbě (`0 < built_now < max_clicks` bez chyby) blokuje sektor jen na 2 s místo 25 s, aby stihl dostavět 2. tábor v okně `BUILD`.
+  - **Trvalý log:** zápis do `%LOCALAPPDATA%\PmCbDispecer\dispecer.log` (s rotací po 1 MB) + jednořádkový souhrn každé stavby tábora.
 - 2026-12-21: Oprava rizika 3. tábora na 3slotovém sektoru (strop kliků podle `need_clicks`, max 2 kliky, živá telemetrie slotů ze Štítu),
   pojistka proti posunutému seznamu Provinčních budov (kolečko nahoru, jinak stavbu přeskočí a sektor zablokuje na 90 s).
   Detektory ověřené na 8 screenshotech (dokončené i rozestavěné budovy, různé typy, prázdný prostřední slot).
