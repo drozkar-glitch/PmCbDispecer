@@ -701,7 +701,9 @@ class DispecerMainWindow(QMainWindow):
         built_c = int(t.get("sessionCampsBuilt") or 0)
         pend_c = int(t.get("pendingCampsCount") or 0)
         camps = (f" • 🏰 {built_c}" + (f" (+{pend_c})" if pend_c > 0 else "")) if (built_c or pend_c) else ""
-        self.b_fights.setText(f"CB bojů: {t.get('sessionFights') or 0}{camps}")
+        sea_f = t.get("seasonFights")
+        sea_f_txt = f" • Kolo: {int(sea_f)}" if isinstance(sea_f, (int, float)) and int(sea_f) >= 0 else ""
+        self.b_fights.setText(f"CB dnes: {t.get('sessionFights') or 0}{sea_f_txt}{camps}")
 
         cbt_w = str(cbt.get("targetWorld") or "H")
         cbt_tr = int(cbt.get("trial") or 50)
@@ -743,7 +745,14 @@ class DispecerMainWindow(QMainWindow):
             self.lbl_cbt_badge.setText(f"🟢 AKTIVNÍ ({cbt_w} • Zk. {cbt_tr})")
         else:
             act_tr_today = sel_cbt_wi.get("activeTrial")
-            self.lbl_cbt_badge.setText(f"Dnes Zk. {act_tr_today}" if act_tr_today else "⏸ VYPNUTO")
+            nd_tr_map = cbt.get("nextDayTrialsByWorld") or {}
+            nd_tr_val = nd_tr_map.get(sel_cbt_w)
+            if act_tr_today and nd_tr_val and nd_tr_val != act_tr_today:
+                self.lbl_cbt_badge.setText(f"Dnes Zk. {act_tr_today} → Zítra {nd_tr_val}")
+            elif act_tr_today:
+                self.lbl_cbt_badge.setText(f"Dnes Zk. {act_tr_today}")
+            else:
+                self.lbl_cbt_badge.setText("⏸ VYPNUTO")
         if cbt.get("note"):
             self.lbl_cbt_note.setText(str(cbt["note"]))
 

@@ -47,11 +47,18 @@ class CbTrialStarter:
         self._busy = False
         self._next_day_busy = False
         self._next_day_abort = False
+        self._live_active_by_world: dict[str, int] = {}
+        self._live_selected_by_world: dict[str, int] = {}
 
         if not isinstance(self.engine.config.get("cb_trial_by_world"), dict):
             self.engine.config["cb_trial_by_world"] = {}
         if not isinstance(self.engine.config.get("cb_next_day_trial_by_world"), dict):
             self.engine.config["cb_next_day_trial_by_world"] = {}
+        today_init = time.strftime("%Y-%m-%d")
+        if self.engine.config.get("cb_next_day_trial_day") != today_init:
+            self.engine.config["cb_next_day_trial_day"] = today_init
+            self.engine.config["cb_next_day_trial_by_world"] = {}
+            self.engine.save_config()
         init_w = normalize_world_letter(str(self.engine.config.get("cb_trial_target_world") or "H"), "H")
         self.target_world = init_w
         if self.engine.config.get("cb_trial_target_world") != init_w:
@@ -132,7 +139,18 @@ class CbTrialStarter:
             by_w = self.engine.config.get("cb_trial_by_world") or {}
             return clamp_trial_number(by_w.get(ltr), 50)
 
-    def save_world_trial(self, world: str | None = None, trial: Any = None) -> tuple[str, int]:
+    def _ensure_today_next_day_map_locked(self) -> dict[str, int]:
+        today = time.strftime("%Y-%m-%d")
+        if self.engine.config.get("cb_next_day_trial_day") != today:
+            self.engine.config["cb_next_day_trial_day"] = today
+            self.engine.config["cb_next_day_trial_by_world"] = {}
+            self.engine.save_config()
+        raw = self.engine.config.get("cb_next_day_trial_by_world")
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): clamp_trial_number(v, 50) for k, v in raw.items() if k}
+
+    def save_world_trial(self, world: str | None = None, trial: Any = None, clear_local_next_day: bool = True) -> tuple[str, int]:
         with self._lock:
             ltr = normalize_world_letter(world, self.target_world) if world else self.target_world
             cur_def = self.get_world_trial(ltr)
@@ -143,6 +161,11 @@ class CbTrialStarter:
                 by_w[ltr] = tr
                 self.engine.config["cb_trial_by_world"] = by_w
                 self.engine.config["cb_trial_target_world"] = ltr
+                if clear_local_next_day and ltr not in self._live_selected_by_world:
+                    nd_map = self._ensure_today_next_day_map_locked()
+                    if nd_map.get(ltr) is not None and nd_map.get(ltr) != tr:
+                        nd_map.pop(ltr, None)
+                        self.engine.config["cb_next_day_trial_by_world"] = nd_map
                 self.engine.save_config()
             if not self.armed and not self._next_day_busy:
                 spec = get_world_spec(ltr)
@@ -151,11 +174,75 @@ class CbTrialStarter:
 
     def _record_next_day_trial_saved(self, world: str, trial: int) -> None:
         ltr = normalize_world_letter(world, self.target_world)
-        with self.engine._lock:
-            nd_map = dict(self.engine.config.get("cb_next_day_trial_by_world") or {})
-            nd_map[ltr] = clamp_trial_number(trial, 50)
-            self.engine.config["cb_next_day_trial_by_world"] = nd_map
-            self.engine.save_config()
+        clean_tr = clamp_trial_number(trial, 50)
+        with self._lock:
+            act_live = self._live_active_by_world.get(ltr)
+            self._live_selected_by_world[ltr] = clean_tr
+            with self.engine._lock:
+                nd_map = self._ensure_today_next_day_map_locked()
+                if act_live is not None and clean_tr == act_live:
+                    nd_map.pop(ltr, None)
+                else:
+                    nd_map[ltr] = clean_tr
+                self.engine.config["cb_next_day_trial_by_world"] = nd_map
+                self.engine.save_config()
+
+    def sync_from_world_telemetry(self, world: str, payload: dict[str, Any]) -> None:
+        """Zive srovna naplanovanou zkousku na dalsi den podle selectedTrial a activeTrial primo ze hry."""
+        act_raw = payload.get("activeTrial")
+        sel_raw = payload.get("selectedTrial")
+        if not isinstance(act_raw, (int, float)) or not isinstance(sel_raw, (int, float)):
+            return
+        act_i = int(act_raw)
+        sel_i = int(sel_raw)
+        if not (1 <= act_i <= 50 and 1 <= sel_i <= 50):
+            return
+
+        ltr = normalize_world_letter(world, self.target_world)
+        nd_i = sel_i if sel_i != act_i else None
+
+        with self._lock:
+            if self._next_day_busy:
+                return
+            prev_live = self._live_selected_by_world.get(ltr)
+            self._live_active_by_world[ltr] = act_i
+            self._live_selected_by_world[ltr] = sel_i
+
+            with self.engine._lock:
+                nd_map = self._ensure_today_next_day_map_locked()
+                by_w = dict(self.engine.config.get("cb_trial_by_world") or {})
+                prev_nd = nd_map.get(ltr)
+                cfg_dirty = False
+
+                if nd_i is not None:
+                    if prev_nd != nd_i:
+                        nd_map[ltr] = nd_i
+                        cfg_dirty = True
+                else:
+                    if ltr in nd_map:
+                        nd_map.pop(ltr, None)
+                        cfg_dirty = True
+
+                if not self.armed and (
+                    (prev_live is not None and prev_live != sel_i)
+                    or (prev_nd is not None and nd_i is None and by_w.get(ltr) == prev_nd)
+                    or (nd_i is not None and by_w.get(ltr) != nd_i)
+                ):
+                    if by_w.get(ltr) != sel_i:
+                        by_w[ltr] = sel_i
+                        self.engine.config["cb_trial_by_world"] = by_w
+                        cfg_dirty = True
+                    spec = get_world_spec(ltr)
+                    if nd_i is None and prev_nd is not None:
+                        self._note = f"ℹ️ {spec['title']}: Změna zkoušky na další den byla ve hře zrušena — platí Zkouška {act_i}."
+                        if self._last_done_txt.startswith(spec["title"]):
+                            self._last_done_txt = ""
+                    elif nd_i is not None and prev_nd != nd_i:
+                        self._note = f"📅 {spec['title']}: Ve hře nastavena Zkouška {nd_i} na další den (dnes běží Zk. {act_i})."
+
+                if cfg_dirty:
+                    self.engine.config["cb_next_day_trial_by_world"] = nd_map
+                    self.engine.save_config()
 
     def get_status_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -163,10 +250,8 @@ class CbTrialStarter:
             tr = self.get_world_trial(ltr)
             by_w = {k: clamp_trial_number(v, 50) for k, v in (self.engine.config.get("cb_trial_by_world") or {}).items()}
             by_w.setdefault(ltr, tr)
-            nd_by_w = {
-                k: clamp_trial_number(v, 50)
-                for k, v in (self.engine.config.get("cb_next_day_trial_by_world") or {}).items()
-            }
+            with self.engine._lock:
+                nd_by_w = self._ensure_today_next_day_map_locked()
             return {
                 "supported": True,
                 "nextDaySupported": True,
@@ -242,7 +327,7 @@ class CbTrialStarter:
                     "error": "Změna zkoušky právě probíhá — počkej prosím na dokončení.",
                     "cbTrial": self.get_status_dict(),
                 }
-            ltr, tr = self.save_world_trial(world, trial)
+            ltr, tr = self.save_world_trial(world, trial, clear_local_next_day=False)
             spec = get_world_spec(ltr)
             self._next_day_busy = True
             self._next_day_abort = False

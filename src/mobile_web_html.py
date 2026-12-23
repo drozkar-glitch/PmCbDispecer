@@ -520,7 +520,8 @@ async function refreshStatus() {
       bSea.style.display = 'none';
     }
 
-    document.getElementById('b-fights').textContent = `Bojů: ${t.sessionFights || 0}`;
+    const seaFights = (t.seasonFights !== undefined && t.seasonFights !== null) ? ` • Kolo: ${t.seasonFights}` : '';
+    document.getElementById('b-fights').textContent = `Dnes: ${t.sessionFights || 0}${seaFights}`;
     document.getElementById('st-main').textContent = cbtOn ? (cbt.note || '🎯 Čekám na start kola CB...') : (kiOn ? (ki.note || '⚡ KI Automat běží') : (t.statusText || s.engineNote || s.cmd));
     const winInfo = s.foeWindowFound ? (s.foeForeground ? 'Okno v popředí' : 'Okno na pozadí') : 'Okno neběží';
     const mapTxt = ki.inKiMap ? 'Mapa KI' : (s.inCbMap ? 'Mapa CB' : 'Město');
@@ -550,10 +551,15 @@ async function refreshStatus() {
     const selCbtW = document.getElementById('sel-cbt-world').value || cbt.targetWorld || 'H';
     const selCbtRt = (s.worlds || []).find(x => x.letter === selCbtW) || {};
     const selCbtOpen = Boolean(selCbtRt.windowOpen || selCbtRt.online);
+    const ndTrVal = (cbt.nextDayTrialsByWorld || {})[selCbtW];
     const bCbtState = document.getElementById('b-cbt-state');
     bCbtState.textContent = cbtNdBusy
       ? `📅 MĚNÍM (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`
-      : (cbtOn ? `🟢 AKTIVNÍ (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})` : (selCbtRt.activeTrial ? `Dnes Zk. ${selCbtRt.activeTrial}` : '⏸ VYPNUTO'));
+      : (cbtOn
+          ? `🟢 AKTIVNÍ (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`
+          : (selCbtRt.activeTrial
+              ? (ndTrVal && ndTrVal !== selCbtRt.activeTrial ? `Dnes Zk. ${selCbtRt.activeTrial} → Zítra ${ndTrVal}` : `Dnes Zk. ${selCbtRt.activeTrial}`)
+              : '⏸ VYPNUTO'));
     bCbtState.className = 'badge ' + ((cbtOn || cbtNdBusy) ? 'ok' : '');
     if (!editingCbt && (!cbtSyncedOnce || cbtOn || cbtNdBusy)) {
       if (cbt.targetWorld) document.getElementById('sel-cbt-world').value = cbt.targetWorld;

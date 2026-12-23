@@ -99,6 +99,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.telemetry_at = 0.0
         self._worlds_telemetry: dict[str, dict[str, Any]] = {}
         self._worlds_telemetry_at: dict[str, float] = {}
+        self._last_raw_fights_by_world: dict[str, int] = {}
         self._pending_browser_patch: dict[str, Any] = {}
         self._pending_patches_by_world: dict[str, dict[str, Any]] = {}
         self._wol_info: dict[str, Any] = {
@@ -140,6 +141,10 @@ class AutopilotEngine(AutopilotActionsMixin):
                 pass
         if not isinstance(defaults.get("cb_entry_by_world"), dict):
             defaults["cb_entry_by_world"] = {}
+        if not isinstance(defaults.get("daily_fights_by_world"), dict):
+            defaults["daily_fights_by_world"] = {}
+        if not isinstance(defaults.get("season_fights_by_world"), dict):
+            defaults["season_fights_by_world"] = {}
         return defaults
 
     def save_config(self) -> None:
@@ -393,6 +398,60 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.log(f"Oteviram {spec['title']} ({spec['czCode']}) v novem okne Chrome")
         return "launched"
 
+    def _reconcile_world_fights_locked(self, w_ltr: str, enriched: dict[str, Any]) -> None:
+        """Udrzuje denni i sezonni pocet boju na PC serveru tak, aby nikdy nezmizel po restartu Chrome."""
+        today = time.strftime("%Y-%m-%d")
+        dirty = False
+        if self.config.get("daily_fights_day") != today:
+            self.config["daily_fights_day"] = today
+            self.config["daily_fights_by_world"] = {}
+            self._last_raw_fights_by_world.clear()
+            dirty = True
+
+        daily_map = dict(self.config.get("daily_fights_by_world") or {})
+        season_map = dict(self.config.get("season_fights_by_world") or {})
+
+        raw_session = max(0, int(enriched.get("sessionFights") or 0))
+        prev_raw = self._last_raw_fights_by_world.get(w_ltr)
+        stored_daily = max(0, int(daily_map.get(w_ltr) or 0))
+
+        if prev_raw is None:
+            new_daily = max(stored_daily, raw_session)
+            delta = max(0, new_daily - stored_daily) if stored_daily > 0 else 0
+        elif raw_session >= prev_raw:
+            delta = raw_session - prev_raw
+            new_daily = max(raw_session, stored_daily + delta)
+        else:
+            # Prohlizec se restartoval s vynulovanym lokalnim pocitadlem (0 -> N)
+            delta = raw_session
+            new_daily = stored_daily + delta
+
+        self._last_raw_fights_by_world[w_ltr] = raw_session
+        if new_daily != stored_daily:
+            daily_map[w_ltr] = new_daily
+            self.config["daily_fights_by_world"] = daily_map
+            dirty = True
+        enriched["sessionFights"] = new_daily
+
+        raw_season = enriched.get("seasonFights")
+        if isinstance(raw_season, (int, float)) and int(raw_season) >= 0:
+            clean_sf = int(raw_season)
+            if season_map.get(w_ltr) != clean_sf:
+                season_map[w_ltr] = clean_sf
+                self.config["season_fights_by_world"] = season_map
+                dirty = True
+            enriched["seasonFights"] = clean_sf
+        elif w_ltr in season_map:
+            upd_sf = max(0, int(season_map[w_ltr])) + max(0, delta)
+            if upd_sf != season_map[w_ltr]:
+                season_map[w_ltr] = upd_sf
+                self.config["season_fights_by_world"] = season_map
+                dirty = True
+            enriched["seasonFights"] = upd_sf
+
+        if dirty:
+            self.save_config()
+
     def ingest_telemetry(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = time.time()
         in_cmd = str(payload.get("cmd") or "").strip()
@@ -413,8 +472,13 @@ class AutopilotEngine(AutopilotActionsMixin):
             enriched["worldLetter"] = w_ltr
             if not enriched.get("worldLabel"):
                 enriched["worldLabel"] = get_world_spec(w_ltr)["title"]
+            self._reconcile_world_fights_locked(w_ltr, enriched)
             self._worlds_telemetry[w_ltr] = enriched
             self._worlds_telemetry_at[w_ltr] = now
+
+            cbt = getattr(self, "cb_trial", None)
+            if cbt is not None and hasattr(cbt, "sync_from_world_telemetry"):
+                cbt.sync_from_world_telemetry(w_ltr, enriched)
 
             sched_patch = self.scheduler.on_telemetry(w_ltr, enriched)
 
@@ -483,6 +547,9 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "pendingCamps": int(wtel.get("pendingCampsCount") or 0) if w_online else 0,
                     "attrition": wtel.get("attrition") if w_online else None,
                     "activeTrial": wtel.get("activeTrial") if w_win else None,
+                    "selectedTrial": wtel.get("selectedTrial") if w_win else None,
+                    "sessionFights": int(wtel.get("sessionFights") or 0) if w_win else 0,
+                    "seasonFights": wtel.get("seasonFights") if w_win else None,
                     "maxAttrition": int(wtel.get("maxAttrition") or 110),
                     "ignoreLimits": bool(wtel.get("ignoreLimits")),
                     "statusText": str(wtel.get("statusText") or "") if w_online else "",
