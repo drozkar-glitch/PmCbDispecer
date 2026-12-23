@@ -504,13 +504,13 @@ class AutopilotActionsMixin:
         return False
 
     def _should_abort_open_camp_build(self) -> bool:
-        """Prerusi rozestaveny druhy tabor pri vypnuti F9, bojove akci nebo potvrzenem zaplneni/chybe ze Stitu."""
+        """Prerusi rozestaveny druhy tabor pri vypnuti F9, bojove akci nebo chybe stavby (nikoliv na NEXT:OBLEH_* behem stitu)."""
         if not self.auto_toggle:
             return True
         cur_cmd = self._get_current_command()[1]
         if cur_cmd == "WAIT:MIMO_CB":
             return True
-        if cur_cmd.startswith((
+        return cur_cmd.startswith((
             "FIGHT:",
             "OPEN:",
             "PREP:",
@@ -518,12 +518,7 @@ class AutopilotActionsMixin:
             "TEST:",
             "STOP:",
             "NEXT:CHYBA_STAVBY",
-            "NEXT:OBLEH_HOTOV",
-        )):
-            return True
-        if cur_cmd.startswith("NEXT:OBLEH_") and not cur_cmd.startswith("NEXT:OBLEH_ZKONTROLOVAN"):
-            return True
-        return False
+        ))
 
     def _live_camp_slots(self, target_id: int) -> tuple[int, int, str] | None:
         """(used, want, zdroj) z cerstve telemetrie Stitu pro dany sektor, jinak None. Zdroj: 'server' nebo 'odhad'."""
@@ -676,9 +671,11 @@ class AutopilotActionsMixin:
             return False
 
         built_now = 0
+        clicks_sent = 0
         done_or_blocked = False
         interrupted_by_fight = False
         occ_start = 0
+        occ_first_seen: int | None = None
         end_reason = ""
 
         for step in range(max_clicks):
@@ -710,6 +707,9 @@ class AutopilotActionsMixin:
                     continue
                 saw_open = True
                 occ_slots = self.scanner.count_occupied_camp_slots()
+                if occ_first_seen is None:
+                    occ_first_seen = occ_slots
+                    occ_start = occ_slots
                 if occ_slots >= 2:
                     done_or_blocked = True
                     btn_state = -2
@@ -752,6 +752,7 @@ class AutopilotActionsMixin:
                 self.scanner.postavit_click_y + random.randint(-3, 3),
                 hold_ms=22,
             )
+            clicks_sent += 1
             self.last_auto_action_at = time.monotonic()
             time.sleep(0.03)
             self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
@@ -798,11 +799,14 @@ class AutopilotActionsMixin:
             if done_or_blocked or interrupted_by_fight or built_now >= max_clicks:
                 break
 
+        live_end = self._live_camp_slots(target_id)
+        if live_end is not None:
+            js_note = f"{live_end[0]}/{live_end[1]} ({live_end[2]})"
         if not end_reason:
             end_reason = f"splnen pocet kliku ({built_now}/{max_clicks})"
         self.log(
             f"Tabor {self._sector_label(target_id)}: need={need_clicks}, obrazovka na zacatku={occ_start}, "
-            f"Stit={js_note}, postaveno={built_now} — {end_reason}"
+            f"Stit={js_note}, kliku={clicks_sent}, postaveno={built_now} — {end_reason}"
         )
 
         if not interrupted_by_fight and (done_or_blocked or built_now >= max_clicks):
