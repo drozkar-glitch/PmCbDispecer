@@ -196,6 +196,7 @@ body {
       <input type="number" class="inp" id="in-cbt-trial" min="1" max="50" value="50">
     </div>
   </div>
+  <button class="btn btn-acc" id="btn-cbt-nextday" style="margin-bottom:7px;">📅 Změnit zkoušku na další den (T)</button>
   <div class="grid2" style="margin-bottom:7px;">
     <button class="btn" id="btn-cbt-save">💾 Uložit zkoušku</button>
     <button class="btn btn-main" id="btn-cbt-arm">🎯 Zapnout start CB</button>
@@ -351,6 +352,13 @@ document.getElementById('btn-cbt-save').onclick = () => {
   const tr = Math.max(1, Math.min(50, Number(document.getElementById('in-cbt-trial').value) || 50));
   document.getElementById('in-cbt-trial').value = tr;
   postAction({action: 'save_cb_trial', world: w, trial: tr});
+};
+document.getElementById('btn-cbt-nextday').onclick = () => {
+  editingCbt = false;
+  const w = document.getElementById('sel-cbt-world').value || 'H';
+  const tr = Math.max(1, Math.min(50, Number(document.getElementById('in-cbt-trial').value) || 50));
+  document.getElementById('in-cbt-trial').value = tr;
+  postAction({action: 'set_next_day_trial', world: w, trial: tr});
 };
 document.getElementById('btn-cbt-arm').onclick = () => {
   editingCbt = false;
@@ -527,26 +535,41 @@ async function refreshStatus() {
       ? `✅ Mapa CB otevřená (Svět ${selectedWorld})`
       : `⚔️ Vstoupit do CB z města (Svět ${selectedWorld})`;
 
+    const cbtNdBusy = Boolean(cbt.nextDayBusy);
+    const cbtBusy = Boolean(cbt.busy);
     const bCbtTop = document.getElementById('b-cbt');
-    if (cbtOn) {
+    if (cbtOn || cbtNdBusy) {
       bCbtTop.style.display = 'inline-block';
       bCbtTop.className = 'badge ok';
-      bCbtTop.textContent = `🎯 Start CB: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`;
+      bCbtTop.textContent = cbtNdBusy
+        ? `📅 Zkouška T: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`
+        : `🎯 Start CB: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`;
     } else {
       bCbtTop.style.display = 'none';
     }
+    const selCbtW = document.getElementById('sel-cbt-world').value || cbt.targetWorld || 'H';
+    const selCbtRt = (s.worlds || []).find(x => x.letter === selCbtW) || {};
+    const selCbtOpen = Boolean(selCbtRt.windowOpen || selCbtRt.online);
     const bCbtState = document.getElementById('b-cbt-state');
-    bCbtState.textContent = cbtOn ? `🟢 AKTIVNÍ (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})` : '⏸ VYPNUTO';
-    bCbtState.className = 'badge ' + (cbtOn ? 'ok' : '');
-    if (!editingCbt && (!cbtSyncedOnce || cbtOn)) {
+    bCbtState.textContent = cbtNdBusy
+      ? `📅 MĚNÍM (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`
+      : (cbtOn ? `🟢 AKTIVNÍ (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})` : (selCbtRt.activeTrial ? `Dnes Zk. ${selCbtRt.activeTrial}` : '⏸ VYPNUTO'));
+    bCbtState.className = 'badge ' + ((cbtOn || cbtNdBusy) ? 'ok' : '');
+    if (!editingCbt && (!cbtSyncedOnce || cbtOn || cbtNdBusy)) {
       if (cbt.targetWorld) document.getElementById('sel-cbt-world').value = cbt.targetWorld;
       if (cbt.trial !== undefined) document.getElementById('in-cbt-trial').value = cbt.trial;
       cbtSyncedOnce = true;
     }
-    document.getElementById('sel-cbt-world').disabled = cbtOn;
-    document.getElementById('in-cbt-trial').disabled = cbtOn;
-    document.getElementById('btn-cbt-save').disabled = cbtOn;
+    document.getElementById('sel-cbt-world').disabled = cbtOn || cbtBusy;
+    document.getElementById('in-cbt-trial').disabled = cbtOn || cbtBusy;
+    document.getElementById('btn-cbt-save').disabled = cbtOn || cbtBusy;
+    const btnCbtNd = document.getElementById('btn-cbt-nextday');
+    btnCbtNd.disabled = !selCbtOpen || cbtOn || cbtBusy;
+    btnCbtNd.textContent = cbtNdBusy
+      ? `⏳ Nastavuji Zkoušku ${cbt.trial || 50} v mapě CB (T)...`
+      : (selCbtOpen ? `📅 Změnit zkoušku na další den (T • Svět ${selCbtW})` : `⚪ Svět ${selCbtW} není zapnutý (změna na další den)`);
     const btnCbtArm = document.getElementById('btn-cbt-arm');
+    btnCbtArm.disabled = cbtNdBusy;
     btnCbtArm.textContent = cbtOn ? '⏹ Zrušit start CB' : '🎯 Zapnout start CB';
     btnCbtArm.classList.toggle('armed', cbtOn);
     if (cbt.note) document.getElementById('cbt-note').textContent = cbt.note;

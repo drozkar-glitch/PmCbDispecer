@@ -332,6 +332,13 @@ class LocalDispatchServer:
                         else:
                             self._reply_json({"ok": False, "error": "CB Trial starter unavailable"}, code=503)
                         return
+                    if act == "set_next_day_trial":
+                        if cbt is not None:
+                            res_nd = cbt.trigger_next_day_trial_async(w_arg, data.get("trial"))
+                            self._reply_json(res_nd, code=200 if res_nd.get("ok", True) else 409)
+                        else:
+                            self._reply_json({"ok": False, "error": "CB Trial starter unavailable"}, code=503)
+                        return
                     if act == "enter_cb":
                         threading.Thread(target=engine_ref.enter_cb_from_city, args=(w_arg,), daemon=True).start()
                         self._reply_json({"ok": True, "result": "entering_cb"})

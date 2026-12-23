@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Jednorazovy automat pro start CB (kontrola/restart Chrome pred 8:00, cekani na 8:00-8:05+, zkouska 1-50 a F9)."""
+"""Automat pro start CB pred 8:00 a okamzita zmena zkousky (1-50) na dalsi den u zapnuteho sveta pres klavesu T."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from src.autopilot_actions import SAFE_MAP_X, SAFE_MAP_Y
 from src.cb_trial_pixels import (
     clamp_trial_number,
     classify_cb_trial_screen,
+    close_cb_trial_window,
     close_offseason_cb_popup,
     find_strict_world_hwnd,
     get_hwnd_process_age_sec,
@@ -18,6 +19,8 @@ from src.cb_trial_pixels import (
     navigate_and_confirm_cb_trial,
     probe_cb_map_zpet_button,
     restart_and_clean_world_browser,
+    select_and_confirm_next_day_trial,
+    send_key_t_in_cb_map,
 )
 from src.win32_input import IS_WIN
 from src.worlds_meta import get_world_spec, normalize_world_letter
@@ -26,7 +29,7 @@ VK_CONTROL, VK_0 = 0x11, 0x30
 
 
 class CbTrialStarter:
-    """Ridi jednorazove zapnuti startu CB pro zvoleny svet A-H (vychozi H) a nastaveni zkousky 1-50."""
+    """Ridi jednorazovy start CB pred 8:00 i zmenu zkousky 1-50 na dalsi den v mape CB pres klavesu T."""
 
     PRECHECK_START_SEC = 7 * 3600 + 55 * 60
     POLL_WINDOW_START_SEC = 7 * 3600 + 59 * 60 + 40
@@ -42,9 +45,13 @@ class CbTrialStarter:
         self._running = True
         self.armed = False
         self._busy = False
+        self._next_day_busy = False
+        self._next_day_abort = False
 
         if not isinstance(self.engine.config.get("cb_trial_by_world"), dict):
             self.engine.config["cb_trial_by_world"] = {}
+        if not isinstance(self.engine.config.get("cb_next_day_trial_by_world"), dict):
+            self.engine.config["cb_next_day_trial_by_world"] = {}
         init_w = normalize_world_letter(str(self.engine.config.get("cb_trial_target_world") or "H"), "H")
         self.target_world = init_w
         if self.engine.config.get("cb_trial_target_world") != init_w:
@@ -59,7 +66,7 @@ class CbTrialStarter:
         self._next_poll_mono = 0.0
         self._last_done_txt = ""
         tr = self.get_world_trial(init_w)
-        self._note = f"Připraveno — vyber svět (výchozí Svět {init_w}), zadej zkoušku 1–50 (aktuálně {tr}) a zapni."
+        self._note = f"Připraveno — vyber svět (výchozí Svět {init_w}), zadej zkoušku 1–50 (aktuálně {tr}) a zapni nebo změň na další den (T)."
 
         self._thread = threading.Thread(target=self._starter_loop, daemon=True)
         self.attach_to_engine()
@@ -77,13 +84,15 @@ class CbTrialStarter:
             return snap
 
         def _wrapped_stop(source: str = "Ctrl+Esc") -> None:
+            with self._lock:
+                self._next_day_abort = True
             if self.armed:
                 self.disarm(reason=f"Zrušeno ({source})", silent=True)
             orig_stop(source=source)
 
         def _wrapped_sync_wake_lock() -> None:
             ki_on = bool(getattr(getattr(self.engine, "ki", None), "active", False))
-            if self.armed or ki_on or self.engine.auto_toggle or self.engine.manual_toggle:
+            if self.armed or self._next_day_busy or ki_on or self.engine.auto_toggle or self.engine.manual_toggle:
                 self.engine.ctrl.enable_wake_lock()
             else:
                 orig_wake_lock()
@@ -104,9 +113,13 @@ class CbTrialStarter:
     def shutdown(self) -> None:
         self._running = False
         self.armed = False
+        self._next_day_abort = True
 
     def _is_active_run(self) -> bool:
         return bool(self._running and self.armed)
+
+    def _is_next_day_active(self) -> bool:
+        return bool(self._running and self._next_day_busy and not self._next_day_abort)
 
     def _set_phase_note(self, phase: str, note: str) -> None:
         with self._lock:
@@ -131,10 +144,18 @@ class CbTrialStarter:
                 self.engine.config["cb_trial_by_world"] = by_w
                 self.engine.config["cb_trial_target_world"] = ltr
                 self.engine.save_config()
-            if not self.armed:
+            if not self.armed and not self._next_day_busy:
                 spec = get_world_spec(ltr)
-                self._note = f"Uloženo: {spec['title']} ({spec['czCode']}) • Zkouška {tr} — klikni na Zapnout pro aktivaci."
+                self._note = f"Uloženo: {spec['title']} ({spec['czCode']}) • Zkouška {tr}."
             return ltr, tr
+
+    def _record_next_day_trial_saved(self, world: str, trial: int) -> None:
+        ltr = normalize_world_letter(world, self.target_world)
+        with self.engine._lock:
+            nd_map = dict(self.engine.config.get("cb_next_day_trial_by_world") or {})
+            nd_map[ltr] = clamp_trial_number(trial, 50)
+            self.engine.config["cb_next_day_trial_by_world"] = nd_map
+            self.engine.save_config()
 
     def get_status_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -142,14 +163,21 @@ class CbTrialStarter:
             tr = self.get_world_trial(ltr)
             by_w = {k: clamp_trial_number(v, 50) for k, v in (self.engine.config.get("cb_trial_by_world") or {}).items()}
             by_w.setdefault(ltr, tr)
+            nd_by_w = {
+                k: clamp_trial_number(v, 50)
+                for k, v in (self.engine.config.get("cb_next_day_trial_by_world") or {}).items()
+            }
             return {
                 "supported": True,
+                "nextDaySupported": True,
                 "armed": bool(self.armed),
-                "busy": bool(self._busy),
+                "busy": bool(self._busy or self._next_day_busy),
+                "nextDayBusy": bool(self._next_day_busy),
                 "phase": self._phase,
                 "targetWorld": ltr,
                 "trial": tr,
                 "trialsByWorld": by_w,
+                "nextDayTrialsByWorld": nd_by_w,
                 "lastDoneTxt": self._last_done_txt,
                 "note": self._note,
             }
@@ -190,7 +218,8 @@ class CbTrialStarter:
             ltr = self.target_world
             tr = self.get_world_trial(ltr)
             self.armed = False
-            self._phase = "IDLE"
+            if not self._next_day_busy:
+                self._phase = "IDLE"
             self._burst_attempts_done = 0
             self._burst_exhausted = False
             if reason:
@@ -203,6 +232,173 @@ class CbTrialStarter:
         if was_armed:
             self.engine.log(f"⏹ Start CB & Zkouška VYPNUTO (Svět {ltr})" + (f" — {reason}" if reason else ""))
         return self.get_status_dict()
+
+    def trigger_next_day_trial_async(self, world: str | None = None, trial: Any = None) -> dict[str, Any]:
+        """Spusti na pozadi zmenu zkousky (1-50) na dalsi den u zapnuteho sveta pres klavesu T v mape CB."""
+        with self._lock:
+            if self._busy or self._next_day_busy:
+                return {
+                    "ok": False,
+                    "error": "Změna zkoušky právě probíhá — počkej prosím na dokončení.",
+                    "cbTrial": self.get_status_dict(),
+                }
+            ltr, tr = self.save_world_trial(world, trial)
+            spec = get_world_spec(ltr)
+            self._next_day_busy = True
+            self._next_day_abort = False
+            self._phase = "NEXT_DAY_OPENING"
+            self._note = f"📅 {spec['title']}: Otevírám okno zkoušek v mapě CB (klávesa T) -> Zkouška {tr} na další den..."
+
+        self.engine.sync_wake_lock()
+        threading.Thread(target=self._run_next_day_trial_worker, args=(ltr, tr), daemon=True).start()
+        return {"ok": True, "world": ltr, "trial": tr, "cbTrial": self.get_status_dict()}
+
+    def _run_next_day_trial_worker(self, world: str, trial_num: int) -> None:
+        spec = get_world_spec(world)
+        nav_locked = False
+        try:
+            wait_free = time.monotonic() + 5.0
+            while time.monotonic() < wait_free and self._is_next_day_active():
+                wd = getattr(self.engine, "watchdog", None)
+                if not self.engine._cb_nav_busy and not self.engine._cb_calib_busy and not bool(
+                    wd and wd.get_status_dict().get("restarting")
+                ):
+                    break
+                time.sleep(0.15)
+
+            if not self._is_next_day_active():
+                return
+
+            wd = getattr(self.engine, "watchdog", None)
+            if self.engine._cb_nav_busy or self.engine._cb_calib_busy or bool(wd and wd.get_status_dict().get("restarting")):
+                msg = f"⚠️ {spec['title']}: Dispečer právě provádí jinou navigaci/restart — zkus změnu zkoušky za chvíli."
+                self._set_phase_note("IDLE", msg)
+                self.engine.log(msg)
+                return
+
+            self.engine._cb_nav_busy = True
+            nav_locked = True
+            self.engine.ctrl.release_r()
+            self.engine.ctrl.wake_displays()
+
+            if hasattr(self.engine, "scheduler"):
+                self.engine.scheduler.note_manual_world_select(12.0)
+
+            hwnd, _ = find_strict_world_hwnd(self.engine, world)
+            if not hwnd:
+                hwnd, _ = self.engine.ensure_world_window_ready(world, launch_if_missing=False)
+            if not hwnd:
+                msg = f"⚠️ {spec['title']} ({spec['czCode']}) není zapnutý — nejprve otevři okno světa."
+                self._set_phase_note("IDLE", msg)
+                self.engine.ctrl.beep(380, 130)
+                self.engine.log(msg)
+                return
+
+            mx, my, _, _ = self.engine._sync_monitor_for_hwnd(hwnd)
+            self.engine.ctrl.bring_to_foreground(hwnd)
+            time.sleep(0.24)
+            self._reset_browser_zoom_100(hwnd)
+
+            self.engine.scanner.refresh_snapshot()
+            already_open_trial = classify_cb_trial_screen(self.engine.scanner)[0] != "NONE"
+
+            if not already_open_trial:
+                in_cb = self.engine._is_already_in_cb("", world, hwnd=hwnd) or probe_cb_map_zpet_button(mx, my)
+                if not in_cb:
+                    cb_x, cb_y = self.engine.get_world_cb_entry(world)
+                    self._set_phase_note(
+                        "NEXT_DAY_ENTERING_CB",
+                        f"⚔️ {spec['title']}: Vstupuji z města do mapy CB ({cb_x}, {cb_y}) pro změnu zkoušky...",
+                    )
+                    self.engine._align_city_to_rt_for_cb(hwnd)
+                    self.engine._click_local(cb_x, cb_y, hold_ms=24)
+                    time.sleep(0.04)
+                    self.engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+
+                    enter_deadline = time.monotonic() + 5.5
+                    while time.monotonic() < enter_deadline and self._is_next_day_active():
+                        time.sleep(0.25)
+                        self.engine.scanner.refresh_snapshot()
+                        if classify_cb_trial_screen(self.engine.scanner)[0] != "NONE":
+                            already_open_trial = True
+                            break
+                        if self.engine._is_already_in_cb("", world, hwnd=hwnd) or probe_cb_map_zpet_button(mx, my):
+                            in_cb = True
+                            break
+
+                    if not in_cb and not already_open_trial:
+                        close_offseason_cb_popup(self.engine)
+                        msg = f"⚠️ {spec['title']}: Nepodařilo se otevřít mapu CB (zkontroluj, zda běží kolo CB a F7 bod)."
+                        self._set_phase_note("IDLE", msg)
+                        self.engine.ctrl.beep(380, 130)
+                        self.engine.log(msg)
+                        return
+                else:
+                    # Zavreme pripadna otevrena okna v mape CB (sektor, vysledky bitvy, Provincni budovy) pred stiskem T.
+                    self.engine.close_any_center_dialogs(5)
+                    time.sleep(0.18)
+
+            if not self._is_next_day_active():
+                return
+
+            if not already_open_trial:
+                self._set_phase_note(
+                    "NEXT_DAY_OPENING",
+                    f"📅 {spec['title']}: Otevírám v mapě CB okno zkoušek (klávesa T) -> Zkouška {trial_num}...",
+                )
+                for attempt in range(2):
+                    if not self._is_next_day_active():
+                        return
+                    send_key_t_in_cb_map(self.engine, hwnd)
+                    open_deadline = time.monotonic() + (2.4 if attempt == 0 else 2.8)
+                    while time.monotonic() < open_deadline and self._is_next_day_active():
+                        time.sleep(0.22)
+                        self.engine.scanner.refresh_snapshot()
+                        if classify_cb_trial_screen(self.engine.scanner)[0] != "NONE":
+                            already_open_trial = True
+                            break
+                    if already_open_trial:
+                        break
+                    self.engine.close_any_center_dialogs(3)
+                    time.sleep(0.16)
+
+            if not already_open_trial:
+                msg = f"⚠️ {spec['title']}: Po stisku klávesy T se okno výběru zkoušky neotevřelo."
+                self._set_phase_note("IDLE", msg)
+                self.engine.ctrl.beep(380, 130)
+                self.engine.log(msg)
+                return
+
+            ok, res_msg = select_and_confirm_next_day_trial(self, world, trial_num, self._is_next_day_active)
+            stamp = time.strftime("%H:%M")
+            with self._lock:
+                self._phase = "DONE" if ok else "IDLE"
+                self._note = res_msg
+                if ok:
+                    self._last_done_txt = f"{spec['title']} • Další den Zk. {trial_num} ({stamp})"
+
+            if ok:
+                self._record_next_day_trial_saved(world, trial_num)
+                self.engine.was_in_fight = False
+                self.engine.reset_prep_state()
+                self.engine.ctrl.beep(880, 80)
+                self.engine.ctrl.beep(1160, 105)
+            else:
+                self.engine.ctrl.beep(380, 130)
+            self.engine.log(res_msg)
+        except Exception as exc:
+            close_cb_trial_window(self.engine, max_attempts=2)
+            err_msg = f"⚠️ Chyba při změně zkoušky na další den ({spec['title']}): {exc}"
+            self._set_phase_note("IDLE", err_msg)
+            self.engine.log(err_msg)
+        finally:
+            if nav_locked:
+                self.engine._cb_nav_busy = False
+            with self._lock:
+                self._next_day_busy = False
+                if self._next_day_abort and not self.armed:
+                    self._phase = "IDLE"
+            self.engine.sync_wake_lock()
 
     def _reset_browser_zoom_100(self, hwnd: int) -> None:
         """Srovna lupu stranky v Chrome na 100 % (Ctrl+0), aby se neposouvala pozice budovy CB."""
@@ -336,7 +532,7 @@ class CbTrialStarter:
     def _starter_loop(self) -> None:
         while self._running:
             try:
-                if not self.armed:
+                if not self.armed or self._next_day_busy:
                     time.sleep(0.35)
                     continue
                 wd = getattr(self.engine, "watchdog", None)

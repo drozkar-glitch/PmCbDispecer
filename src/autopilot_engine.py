@@ -482,6 +482,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "f9Armed": ltr in watched_set,
                     "pendingCamps": int(wtel.get("pendingCampsCount") or 0) if w_online else 0,
                     "attrition": wtel.get("attrition") if w_online else None,
+                    "activeTrial": wtel.get("activeTrial") if w_win else None,
                     "maxAttrition": int(wtel.get("maxAttrition") or 110),
                     "ignoreLimits": bool(wtel.get("ignoreLimits")),
                     "statusText": str(wtel.get("statusText") or "") if w_online else "",

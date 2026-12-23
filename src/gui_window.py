@@ -318,6 +318,11 @@ class DispecerMainWindow(QMainWindow):
         self.btn_cbt_save.clicked.connect(self._save_cb_trial)
         cbt_row.addWidget(self.btn_cbt_save)
 
+        self.btn_cbt_next_day = QPushButton("📅 Další den (T)")
+        self.btn_cbt_next_day.setToolTip("Otevře u zapnutého světa v mapě CB okno zkoušek přes klávesu T a nastaví zkoušku na další den (od půlnoci)")
+        self.btn_cbt_next_day.clicked.connect(self._change_next_day_trial)
+        cbt_row.addWidget(self.btn_cbt_next_day)
+
         self.btn_cbt_arm = QPushButton("🎯 Zapnout start CB")
         self.btn_cbt_arm.setObjectName("btnCbTrial")
         self.btn_cbt_arm.clicked.connect(self._toggle_cb_trial)
@@ -506,6 +511,17 @@ class DispecerMainWindow(QMainWindow):
             self._last_server_cbt_sig = (str(st.get("targetWorld") or ltr), int(st.get("trial") or tr))
         self.refresh_ui()
 
+    def _change_next_day_trial(self) -> None:
+        cbt = getattr(self.engine, "cb_trial", None)
+        if cbt is None:
+            return
+        ltr = self._selected_cbt_world()
+        tr = int(self.sp_cbt_trial.value())
+        res = cbt.trigger_next_day_trial_async(ltr, tr)
+        if res.get("ok"):
+            self._last_server_cbt_sig = (ltr, tr)
+        self.refresh_ui()
+
     def _toggle_ki_auto(self) -> None:
         ki = getattr(self.engine, "ki", None)
         if ki is not None:
@@ -689,8 +705,12 @@ class DispecerMainWindow(QMainWindow):
 
         cbt_w = str(cbt.get("targetWorld") or "H")
         cbt_tr = int(cbt.get("trial") or 50)
-        self.b_cbt.setVisible(cbt_on)
-        if cbt_on:
+        cbt_nd_busy = bool(cbt.get("nextDayBusy"))
+        cbt_busy = bool(cbt.get("busy"))
+        self.b_cbt.setVisible(cbt_on or cbt_nd_busy)
+        if cbt_nd_busy:
+            self.b_cbt.setText(f"📅 Zkouška T: {cbt_w} (Zk. {cbt_tr})")
+        elif cbt_on:
             self.b_cbt.setText(f"🎯 Start CB: {cbt_w} (Zk. {cbt_tr})")
 
         srv_sig = (cbt_w, cbt_tr)
@@ -698,7 +718,7 @@ class DispecerMainWindow(QMainWindow):
             self._last_server_cbt_sig != srv_sig
             and not self.sp_cbt_trial.hasFocus()
             and not self.cmb_cbt_world.hasFocus()
-        ) or cbt_on:
+        ) or cbt_on or cbt_nd_busy:
             self._updating_cbt_ui = True
             idx_cbt = self.cmb_cbt_world.findData(cbt_w)
             if idx_cbt >= 0:
@@ -707,10 +727,23 @@ class DispecerMainWindow(QMainWindow):
             self._updating_cbt_ui = False
             self._last_server_cbt_sig = srv_sig
 
-        self.cmb_cbt_world.setEnabled(not cbt_on)
-        self.sp_cbt_trial.setEnabled(not cbt_on)
-        self.btn_cbt_save.setEnabled(not cbt_on)
-        self.lbl_cbt_badge.setText(f"🟢 AKTIVNÍ ({cbt_w} • Zk. {cbt_tr})" if cbt_on else "⏸ VYPNUTO")
+        sel_cbt_w = self._selected_cbt_world()
+        sel_cbt_wi = worlds_by_ltr.get(sel_cbt_w) or {}
+        sel_cbt_open = bool(sel_cbt_wi.get("windowOpen") or sel_cbt_wi.get("online"))
+
+        self.cmb_cbt_world.setEnabled(not cbt_on and not cbt_busy)
+        self.sp_cbt_trial.setEnabled(not cbt_on and not cbt_busy)
+        self.btn_cbt_save.setEnabled(not cbt_on and not cbt_busy)
+        self.btn_cbt_next_day.setEnabled(sel_cbt_open and not cbt_on and not cbt_busy)
+        self.btn_cbt_next_day.setText("⏳ Nastavuji (T)..." if cbt_nd_busy else "📅 Další den (T)")
+        self.btn_cbt_arm.setEnabled(not cbt_nd_busy)
+        if cbt_nd_busy:
+            self.lbl_cbt_badge.setText(f"📅 MĚNÍM ({cbt_w} • Zk. {cbt_tr})")
+        elif cbt_on:
+            self.lbl_cbt_badge.setText(f"🟢 AKTIVNÍ ({cbt_w} • Zk. {cbt_tr})")
+        else:
+            act_tr_today = sel_cbt_wi.get("activeTrial")
+            self.lbl_cbt_badge.setText(f"Dnes Zk. {act_tr_today}" if act_tr_today else "⏸ VYPNUTO")
         if cbt.get("note"):
             self.lbl_cbt_note.setText(str(cbt["note"]))
 
@@ -722,8 +755,8 @@ class DispecerMainWindow(QMainWindow):
         else:
             self.btn_cbt_arm.setText("⏹ Zrušit start CB" if cbt_on else "🎯 Zapnout start CB")
 
-        if cbt_on:
-            self.lbl_status.setText(str(cbt.get("note") or "🎯 Čekám na start kola CB a nastavení zkoušky..."))
+        if cbt_on or cbt_nd_busy:
+            self.lbl_status.setText(str(cbt.get("note") or "🎯 Nastavuji zkoušku CB..."))
         elif ki_on:
             self.lbl_status.setText(str(ki.get("note") or "⚡ KI Automat běží (filtr Artilerie + 10/10 zdraví)"))
         else:

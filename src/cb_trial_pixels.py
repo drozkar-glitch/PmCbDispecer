@@ -1,5 +1,5 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Pixelova detekce okna 'Vyber si zkousku bitvy' (1-50), kontrola odezvy Chrome a obnova cache pred 8:00."""
+"""Pixelova detekce okna 'Vyber si zkousku bitvy' (1-50), zmena na dalsi den pres T, kontrola Chrome a obnova cache."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import ctypes
 from ctypes import wintypes
 import random
 import time
-from typing import Any
+from typing import Any, Callable
 
 from src.autopilot_actions import SAFE_MAP_X, SAFE_MAP_Y
 from src.win32_input import IS_WIN
@@ -15,11 +15,12 @@ from src.worlds_meta import get_world_spec
 
 WM_CLOSE, WM_NULL = 0x0010, 0x0000
 SMTO_ABORTIFHUNG = 0x0002
-VK_CONTROL, VK_F5 = 0x11, 0x74
+VK_CONTROL, VK_F5, VK_T = 0x11, 0x74, 0x54
 
 PAG_FIRST_X, PAG_PREV_X, PAG_NEXT_X, PAG_LAST_X = 866, 892, 1028, 1054
 CARDS3_BTN_XS = (712, 960, 1210)
 CARDS2_BTN_XS = (836, 1084)
+TRIAL_CLOSE_FALLBACK_X = 1345
 
 
 class _FILETIME(ctypes.Structure):
@@ -78,6 +79,14 @@ def _is_parchment(r: int, g: int, b: int) -> bool:
     return r >= 175 and g >= 148 and b >= 98 and (r - b) >= 22 and r >= g >= b
 
 
+def _is_cream_box(r: int, g: int, b: int) -> bool:
+    return r >= 234 and g >= 216 and b >= 184 and (r - b) >= 18
+
+
+def _is_cancel_red_x(r: int, g: int, b: int) -> bool:
+    return r >= 115 and g <= 58 and b <= 58 and (r - g) >= 65 and (r - b) >= 65
+
+
 def is_hwnd_hung_or_slow(hwnd: int) -> bool:
     if not IS_WIN or not hwnd:
         return True
@@ -125,6 +134,21 @@ def send_hard_cache_reload(engine: Any, hwnd: int) -> None:
     finally:
         time.sleep(0.02)
         engine.ctrl._send_vk(VK_CONTROL, key_up=True)
+
+
+def send_key_t_in_cb_map(engine: Any, hwnd: int) -> bool:
+    """Stiskne klavesu T v aktivnim okne mapy CB pro otevreni okna 'Vyber si zkousku bitvy'."""
+    if not IS_WIN or not hwnd or not engine.ctrl.bring_to_foreground(hwnd):
+        return False
+    time.sleep(0.12)
+    if not engine.ctrl.is_foe_foreground(hwnd):
+        return False
+    engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+    time.sleep(0.04)
+    engine.ctrl._send_vk(VK_T, key_up=False)
+    time.sleep(0.035)
+    engine.ctrl._send_vk(VK_T, key_up=True)
+    return True
 
 
 def restart_and_clean_world_browser(starter: Any, world: str, reason: str) -> int:
@@ -218,8 +242,54 @@ def probe_cb_map_zpet_button(mx: int, my: int) -> bool:
         u32.ReleaseDC(None, ctypes.c_void_p(hdc))
 
 
+def _find_trial_header_close_xy(scanner: Any, hdr_y: int) -> tuple[int, int]:
+    """Najde pravy horni modry zaviraci krizek [X] (X~1345) na vinove liste okna zkousek (mimo [?] na X~1319)."""
+    bxs: list[int] = []
+    bys: list[int] = []
+    y0 = max(230, hdr_y - 9)
+    y1 = min(460, hdr_y + 10)
+    for by in range(y0, y1, 2):
+        for bx in range(1332, 1362):
+            r, _, b = scanner.get_rgb(bx, by)
+            if b >= r + 10 and b >= 78:
+                bxs.append(bx)
+                bys.append(by)
+    if len(bxs) >= 6:
+        return int(round(sum(bxs) / len(bxs))), int(round(sum(bys) / len(bys)))
+    return TRIAL_CLOSE_FALLBACK_X, hdr_y
+
+
+def _classify_trial_card_slot(scanner: Any, cx: int, btn_y: int) -> tuple[str, tuple[int, int] | None]:
+    """Rozlisi stav karty zkousky: SELECTABLE ('Vybrat'), SCHEDULED ('Aktivuje se o pulnoci [X]'), ACTIVE ('Aktivni')."""
+    if any(
+        _is_orange(*scanner.get_rgb(cx - 58, btn_y + dy)) and _is_orange(*scanner.get_rgb(cx + 58, btn_y + dy))
+        for dy in (-8, -3, 0, 3, 8)
+    ):
+        return "SELECTABLE", None
+
+    cream_pts = 0
+    for dy in (-8, -4, 0, 4, 8):
+        for dx in (-80, -60, -35, 30, 48):
+            if _is_cream_box(*scanner.get_rgb(cx + dx, btn_y + dy)):
+                cream_pts += 1
+
+    if cream_pts >= 12:
+        rxs: list[int] = []
+        rys: list[int] = []
+        for dy in range(-14, 13, 2):
+            for dx in range(60, 93, 2):
+                if _is_cancel_red_x(*scanner.get_rgb(cx + dx, btn_y + dy)):
+                    rxs.append(cx + dx)
+                    rys.append(btn_y + dy)
+        if len(rxs) >= 16:
+            return "SCHEDULED", (int(round(sum(rxs) / len(rxs))), int(round(sum(rys) / len(rys))))
+        return "ACTIVE", None
+
+    return "NONE", None
+
+
 def classify_cb_trial_screen(scanner: Any) -> tuple[str, dict[str, Any]]:
-    """Rozlisi TRIAL_CONFIRM ('Zacit zkousku N?'), TRIAL_SELECT_3 (str. 1-16), TRIAL_SELECT_2 (str. 17) a NONE."""
+    """Rozlisi TRIAL_CONFIRM ('Zacit/Zmenit zkousku?'), TRIAL_SELECT_3 (str. 1-16), TRIAL_SELECT_2 (str. 17) a NONE."""
     conf_ys = [
         sy
         for sy in range(656, 706, 3)
@@ -228,11 +298,12 @@ def classify_cb_trial_screen(scanner: Any) -> tuple[str, dict[str, Any]]:
         and sum(_is_parchment(*scanner.get_rgb(x, sy - 75)) for x in (800, 960, 1120)) >= 2
     ]
     if len(conf_ys) >= 2:
-        return "TRIAL_CONFIRM", {"confirmX": 1080, "confirmY": int(round(sum(conf_ys) / len(conf_ys)))}
+        cy_mid = int(round(sum(conf_ys) / len(conf_ys)))
+        return "TRIAL_CONFIRM", {"confirmX": 1080, "cancelX": 840, "confirmY": cy_mid}
 
     hdr_ys = [
         hy
-        for hy in range(296, 346, 3)
+        for hy in range(286, 356, 3)
         if _is_crimson(*scanner.get_rgb(615, hy))
         and _is_crimson(*scanner.get_rgb(800, hy))
         and _is_crimson(*scanner.get_rgb(1120, hy))
@@ -248,12 +319,7 @@ def classify_cb_trial_screen(scanner: Any) -> tuple[str, dict[str, Any]]:
         return "NONE", {}
 
     btn_y, pag_y = hy_mid + 407, hy_mid + 456
-
-    def _btn_at(cx: int) -> bool:
-        return any(
-            _is_orange(*scanner.get_rgb(cx - 58, btn_y + dy)) and _is_orange(*scanner.get_rgb(cx + 58, btn_y + dy))
-            for dy in (-8, -3, 0, 3, 8)
-        )
+    close_x, close_y = _find_trial_header_close_xy(scanner, hy_mid)
 
     def _pag_enabled(px_c: int) -> bool:
         pts = 0
@@ -262,20 +328,64 @@ def classify_cb_trial_screen(scanner: Any) -> tuple[str, dict[str, Any]]:
                 r, _, b = scanner.get_rgb(px_c + dx, pag_y + dy)
                 if b >= r + 6 and b >= 85:
                     pts += 1
-        return pts >= 4
+        return pts >= 8
 
-    info = {
+    def _upper_gap_parchment(gx: int) -> bool:
+        return sum(_is_parchment(*scanner.get_rgb(gx, hy_mid + dy)) for dy in range(110, 231, 12)) >= 8
+
+    base_info: dict[str, Any] = {
         "hdrY": hy_mid,
         "btnY": btn_y,
         "pagY": pag_y,
+        "closeX": close_x,
+        "closeY": close_y,
         "onFirstPage": not _pag_enabled(PAG_FIRST_X),
         "onLastPage": not _pag_enabled(PAG_LAST_X),
     }
-    if _btn_at(712) and _btn_at(960) and _btn_at(1210):
-        return "TRIAL_SELECT_3", info
-    if _btn_at(836) and _btn_at(1084) and _is_parchment(*scanner.get_rgb(960, btn_y)):
-        return "TRIAL_SELECT_2", info
+
+    slots3 = [_classify_trial_card_slot(scanner, cx, btn_y) for cx in CARDS3_BTN_XS]
+    if all(s[0] != "NONE" for s in slots3) and _upper_gap_parchment(836) and _upper_gap_parchment(1084):
+        info3 = dict(base_info)
+        info3["slotStates"] = [s[0] for s in slots3]
+        info3["slotCancels"] = [s[1] for s in slots3]
+        return "TRIAL_SELECT_3", info3
+
+    slots2 = [_classify_trial_card_slot(scanner, cx, btn_y) for cx in CARDS2_BTN_XS]
+    if (
+        all(s[0] != "NONE" for s in slots2)
+        and _upper_gap_parchment(712)
+        and _upper_gap_parchment(960)
+        and _upper_gap_parchment(1210)
+    ):
+        info2 = dict(base_info)
+        info2["slotStates"] = [s[0] for s in slots2]
+        info2["slotCancels"] = [s[1] for s in slots2]
+        return "TRIAL_SELECT_2", info2
+
     return "NONE", {}
+
+
+def close_cb_trial_window(engine: Any, max_attempts: int = 4) -> bool:
+    """Zavre otevrene okno 'Vyber si zkousku bitvy' (nebo dialog Zmenit uroven) pravym hornim krizkem [X] bez Esc."""
+    sc = engine.scanner
+    for _ in range(max(1, max_attempts)):
+        sc.refresh_snapshot()
+        st, info = classify_cb_trial_screen(sc)
+        if st == "NONE":
+            return True
+        if st == "TRIAL_CONFIRM":
+            cx = int(info.get("cancelX") or 840) + random.randint(-14, 14)
+            cy = int(info.get("confirmY") or 680) + random.randint(-3, 3)
+            engine._click_local(cx, cy, hold_ms=22)
+        else:
+            cx = int(info.get("closeX") or TRIAL_CLOSE_FALLBACK_X) + random.randint(-2, 2)
+            cy = int(info.get("closeY") or int(info.get("hdrY") or 321)) + random.randint(-2, 2)
+            engine._click_local(cx, cy, hold_ms=22)
+        time.sleep(0.04)
+        engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+        time.sleep(0.28)
+    sc.refresh_snapshot()
+    return classify_cb_trial_screen(sc)[0] == "NONE"
 
 
 def close_offseason_cb_popup(engine: Any) -> None:
@@ -301,8 +411,69 @@ def close_offseason_cb_popup(engine: Any) -> None:
                 return
 
 
+def _navigate_trial_pages(
+    engine: Any,
+    target_page: int,
+    is_active_fn: Callable[[], bool],
+    force_from_first: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Dojede v okne zkousek na cilovou stranu 1..17 (od zacatku pres |< nebo u vysokych stran pres >|)."""
+    sc = engine.scanner
+    sc.refresh_snapshot()
+    st, info = classify_cb_trial_screen(sc)
+    if st not in ("TRIAL_SELECT_3", "TRIAL_SELECT_2"):
+        return st, info
+
+    pag_y = int(info.get("pagY") or 778)
+    used_back = False
+
+    if not force_from_first and target_page >= 10:
+        if not info.get("onLastPage"):
+            engine._click_local(PAG_LAST_X + random.randint(-2, 2), pag_y + random.randint(-2, 2), hold_ms=22)
+            time.sleep(0.04)
+            engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+            time.sleep(0.45)
+        sc.refresh_snapshot()
+        st_last, info_last = classify_cb_trial_screen(sc)
+        if st_last == "TRIAL_SELECT_2":
+            used_back = True
+            pag_y = int(info_last.get("pagY") or pag_y)
+            for _ in range(17 - target_page):
+                if not is_active_fn():
+                    return "NONE", {}
+                engine._click_local(PAG_PREV_X + random.randint(-2, 2), pag_y + random.randint(-2, 2), hold_ms=20)
+                time.sleep(0.36)
+            if target_page < 17:
+                engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+                time.sleep(0.28)
+
+    if not used_back:
+        for _ in range(2):
+            sc.refresh_snapshot()
+            st_cur, info_cur = classify_cb_trial_screen(sc)
+            if st_cur not in ("TRIAL_SELECT_3", "TRIAL_SELECT_2") or info_cur.get("onFirstPage"):
+                break
+            pag_y = int(info_cur.get("pagY") or pag_y)
+            engine._click_local(PAG_FIRST_X + random.randint(-2, 2), pag_y + random.randint(-2, 2), hold_ms=22)
+            time.sleep(0.04)
+            engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+            time.sleep(0.45)
+
+        for _ in range(target_page - 1):
+            if not is_active_fn():
+                return "NONE", {}
+            engine._click_local(PAG_NEXT_X + random.randint(-2, 2), pag_y + random.randint(-2, 2), hold_ms=20)
+            time.sleep(0.36)
+        if target_page > 1:
+            engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+            time.sleep(0.28)
+
+    sc.refresh_snapshot()
+    return classify_cb_trial_screen(sc)
+
+
 def navigate_and_confirm_cb_trial(starter: Any, mx: int, my: int, world: str, trial_num: int) -> bool:
-    """Nalistuje v okne 'Vyber si zkousku bitvy' zkousku 1..50, klikne Vybrat a v dialogu Potvrdit."""
+    """Nalistuje v okne 'Vyber si zkousku bitvy' zkousku 1..50 pri startu kola CB, klikne Vybrat a Potvrdit."""
     engine = starter.engine
     sc = engine.scanner
     spec = get_world_spec(world)
@@ -315,54 +486,23 @@ def navigate_and_confirm_cb_trial(starter: Any, mx: int, my: int, world: str, tr
         return False
 
     if st in ("TRIAL_SELECT_3", "TRIAL_SELECT_2"):
-        pag_y = int(info.get("pagY") or 778)
         starter._set_phase_note(
             "SELECTING_TRIAL", f"🎯 Nalistovávám Zkoušku {trial_num} (strana {target_page}/17) na {spec['title']}..."
         )
-        used_back = False
-        if target_page >= 10:
-            if not info.get("onLastPage"):
-                engine._click_local(PAG_LAST_X + random.randint(-2, 2), pag_y + random.randint(-2, 2), hold_ms=22)
-                time.sleep(0.04)
-                engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
-                time.sleep(0.45)
-            sc.refresh_snapshot()
-            st_last, info_last = classify_cb_trial_screen(sc)
-            if st_last == "TRIAL_SELECT_2":
-                used_back = True
-                pag_y = int(info_last.get("pagY") or pag_y)
-                for _ in range(17 - target_page):
-                    if not starter._is_active_run():
-                        return False
-                    engine._click_local(PAG_PREV_X + random.randint(-2, 2), pag_y + random.randint(-2, 2), hold_ms=20)
-                    time.sleep(0.36)
-                engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
-                time.sleep(0.28)
-
-        if not used_back:
-            sc.refresh_snapshot()
-            _, info_cur = classify_cb_trial_screen(sc)
-            if not info_cur.get("onFirstPage"):
-                engine._click_local(PAG_FIRST_X + random.randint(-2, 2), pag_y + random.randint(-2, 2), hold_ms=22)
-                time.sleep(0.04)
-                engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
-                time.sleep(0.45)
-            for _ in range(target_page - 1):
-                if not starter._is_active_run():
-                    return False
-                engine._click_local(PAG_NEXT_X + random.randint(-2, 2), pag_y + random.randint(-2, 2), hold_ms=20)
-                time.sleep(0.36)
-            if target_page > 1:
-                engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
-                time.sleep(0.28)
-
-        sc.refresh_snapshot()
-        st_page, info_page = classify_cb_trial_screen(sc)
+        st_page, info_page = _navigate_trial_pages(engine, target_page, starter._is_active_run)
         if st_page not in ("TRIAL_SELECT_3", "TRIAL_SELECT_2"):
             return False
 
+        eff_idx = min(1, slot_idx) if st_page == "TRIAL_SELECT_2" else min(2, slot_idx)
+        slot_states = info_page.get("slotStates") or []
+        cur_slot_state = slot_states[eff_idx] if eff_idx < len(slot_states) else "SELECTABLE"
+        if cur_slot_state in ("ACTIVE", "SCHEDULED"):
+            close_cb_trial_window(engine)
+            starter._finish_and_handover_to_f9(world, trial_num, already_active=False)
+            return True
+
         btn_y = int(info_page.get("btnY") or 729)
-        btn_x = CARDS2_BTN_XS[min(1, slot_idx)] if st_page == "TRIAL_SELECT_2" else CARDS3_BTN_XS[min(2, slot_idx)]
+        btn_x = CARDS2_BTN_XS[eff_idx] if st_page == "TRIAL_SELECT_2" else CARDS3_BTN_XS[eff_idx]
         starter._set_phase_note("SELECTING_TRIAL", f"🎯 Klikám na Vybrat u Zkoušky {trial_num} ({spec['title']})...")
         engine._click_local(btn_x + random.randint(-14, 14), btn_y + random.randint(-3, 3), hold_ms=24)
         time.sleep(0.04)
@@ -390,6 +530,134 @@ def navigate_and_confirm_cb_trial(starter: Any, mx: int, my: int, world: str, tr
             time.sleep(0.30)
             if engine._is_already_in_cb(engine._get_current_command()[1], world) or probe_cb_map_zpet_button(mx, my):
                 break
+        close_cb_trial_window(engine, max_attempts=2)
         starter._finish_and_handover_to_f9(world, trial_num, already_active=False)
         return True
     return False
+
+
+def select_and_confirm_next_day_trial(
+    starter: Any,
+    world: str,
+    trial_num: int,
+    is_active_fn: Callable[[], bool],
+) -> tuple[bool, str]:
+    """V otevrenem okne zkousek (po stisku T v mape CB) nastavi zkousku 1..50 na dalsi den a zavre okno [X]."""
+    engine = starter.engine
+    sc = engine.scanner
+    spec = get_world_spec(world)
+    target_page = (trial_num - 1) // 3 + 1
+    slot_idx = (trial_num - 1) % 3
+
+    sc.refresh_snapshot()
+    st_init, _ = classify_cb_trial_screen(sc)
+    if st_init == "TRIAL_CONFIRM":
+        close_cb_trial_window(engine, max_attempts=1)
+        sc.refresh_snapshot()
+        st_init, _ = classify_cb_trial_screen(sc)
+    if st_init not in ("TRIAL_SELECT_3", "TRIAL_SELECT_2"):
+        return False, f"⚠️ {spec['title']}: Okno výběru zkoušky (T) se nepodařilo rozpoznat."
+
+    starter._set_phase_note(
+        "NEXT_DAY_SELECTING",
+        f"📅 {spec['title']}: Listuji na Zkoušku {trial_num} na další den (strana {target_page}/17)...",
+    )
+    expected_st = "TRIAL_SELECT_2" if target_page == 17 else "TRIAL_SELECT_3"
+    st_page, info_page = _navigate_trial_pages(engine, target_page, is_active_fn, force_from_first=False)
+    if st_page != expected_st and is_active_fn():
+        st_page, info_page = _navigate_trial_pages(engine, target_page, is_active_fn, force_from_first=True)
+    if st_page != expected_st:
+        close_cb_trial_window(engine)
+        return False, f"⚠️ {spec['title']}: Nepodařilo se nalistovat stranu {target_page}/17 v okně zkoušek."
+
+    eff_idx = min(1, slot_idx) if st_page == "TRIAL_SELECT_2" else min(2, slot_idx)
+    slot_states = info_page.get("slotStates") or []
+    slot_cancels = info_page.get("slotCancels") or []
+    cur_state = slot_states[eff_idx] if eff_idx < len(slot_states) else "NONE"
+
+    if cur_state == "SCHEDULED":
+        close_cb_trial_window(engine)
+        return True, f"✅ {spec['title']}: Zkouška {trial_num} na další den už je nastavená (platí od půlnoci)."
+
+    if cur_state == "ACTIVE":
+        def _cancel_scheduled_on_current_page(s_states: list[str], s_cancels: list[Any], skip_idx: int = -1) -> bool:
+            for i_s, st_s in enumerate(s_states):
+                if i_s != skip_idx and st_s == "SCHEDULED" and i_s < len(s_cancels) and s_cancels[i_s]:
+                    rx, ry = s_cancels[i_s]
+                    engine._click_local(rx, ry, hold_ms=22)
+                    time.sleep(0.04)
+                    engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+                    time.sleep(0.35)
+                    sc.refresh_snapshot()
+                    st_c, info_c = classify_cb_trial_screen(sc)
+                    if st_c == "TRIAL_CONFIRM":
+                        engine._click_local(
+                            int(info_c.get("confirmX") or 1080) + random.randint(-12, 12),
+                            int(info_c.get("confirmY") or 680) + random.randint(-2, 2),
+                            hold_ms=22,
+                        )
+                        time.sleep(0.35)
+                    return True
+            return False
+
+        canceled_other = _cancel_scheduled_on_current_page(slot_states, slot_cancels, skip_idx=eff_idx)
+        if not canceled_other:
+            prev_nd_map = engine.config.get("cb_next_day_trial_by_world") or {}
+            prev_nd = prev_nd_map.get(world)
+            if isinstance(prev_nd, int) and 1 <= prev_nd <= 50 and prev_nd != trial_num:
+                prev_page = (prev_nd - 1) // 3 + 1
+                if prev_page != target_page and is_active_fn():
+                    st_p, info_p = _navigate_trial_pages(engine, prev_page, is_active_fn, force_from_first=False)
+                    if st_p in ("TRIAL_SELECT_3", "TRIAL_SELECT_2"):
+                        canceled_other = _cancel_scheduled_on_current_page(
+                            info_p.get("slotStates") or [], info_p.get("slotCancels") or []
+                        )
+        close_cb_trial_window(engine)
+        extra = " (předchozí změna zrušena)" if canceled_other else ""
+        return True, f"✅ {spec['title']}: Zkouška {trial_num} je dnes aktivní a zůstává i na další den{extra}."
+
+    if cur_state != "SELECTABLE":
+        close_cb_trial_window(engine)
+        return False, f"⚠️ {spec['title']}: Tlačítko Vybrat u Zkoušky {trial_num} nebylo nalezeno."
+
+    btn_y = int(info_page.get("btnY") or 729)
+    btn_x = CARDS2_BTN_XS[eff_idx] if st_page == "TRIAL_SELECT_2" else CARDS3_BTN_XS[eff_idx]
+    starter._set_phase_note(
+        "NEXT_DAY_SELECTING", f"📅 {spec['title']}: Klikám na Vybrat u Zkoušky {trial_num} na další den..."
+    )
+    engine._click_local(btn_x + random.randint(-14, 14), btn_y + random.randint(-3, 3), hold_ms=24)
+    time.sleep(0.04)
+    engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+
+    conf_deadline = time.monotonic() + 3.2
+    st_conf, info_conf = "NONE", {}
+    while time.monotonic() < conf_deadline and is_active_fn():
+        time.sleep(0.22)
+        sc.refresh_snapshot()
+        st_conf, info_conf = classify_cb_trial_screen(sc)
+        if st_conf == "TRIAL_CONFIRM":
+            break
+
+    if st_conf != "TRIAL_CONFIRM":
+        close_cb_trial_window(engine)
+        return False, f"⚠️ {spec['title']}: Nepřišlo potvrzovací okno pro změnu na Zkoušku {trial_num}."
+
+    cx, cy = int(info_conf.get("confirmX") or 1080), int(info_conf.get("confirmY") or 680)
+    starter._set_phase_note(
+        "NEXT_DAY_CONFIRMING", f"✅ {spec['title']}: Potvrzuji Zkoušku {trial_num} na další den (od půlnoci)..."
+    )
+    engine._click_local(cx + random.randint(-16, 16), cy + random.randint(-3, 3), hold_ms=24)
+    time.sleep(0.04)
+    engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+
+    # Pockame na zmizeni potvrzovaciho modalniho okna a zavreme okno 'Vyber si zkousku bitvy' krizkem [X].
+    back_deadline = time.monotonic() + 2.6
+    while time.monotonic() < back_deadline and is_active_fn():
+        time.sleep(0.22)
+        sc.refresh_snapshot()
+        st_after, _ = classify_cb_trial_screen(sc)
+        if st_after != "TRIAL_CONFIRM":
+            break
+
+    close_cb_trial_window(engine, max_attempts=4)
+    return True, f"✅ {spec['title']}: Zkouška na další den nastavena na {trial_num} (platí od půlnoci)."
