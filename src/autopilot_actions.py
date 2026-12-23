@@ -675,10 +675,14 @@ class AutopilotActionsMixin:
         done_or_blocked = False
         interrupted_by_fight = False
         occ_start = 0
+        occ_last = 0
         occ_first_seen: int | None = None
         end_reason = ""
+        max_attempts = max_clicks + 1
 
-        for step in range(max_clicks):
+        for attempt in range(max_attempts):
+            if built_now >= max_clicks:
+                break
             if self._should_abort_open_camp_build():
                 interrupted_by_fight = True
                 end_reason = f"preruseno povelem {self._get_current_command()[1][:24]}"
@@ -689,7 +693,7 @@ class AutopilotActionsMixin:
             occ_slots = 0
             saw_open = False
             grey_streak = 0
-            ready_deadline = time.monotonic() + (0.85 if step == 0 else 1.40)
+            ready_deadline = time.monotonic() + (0.85 if attempt == 0 else 1.40)
 
             while time.monotonic() < ready_deadline:
                 if self._should_abort_open_camp_build():
@@ -707,10 +711,11 @@ class AutopilotActionsMixin:
                     continue
                 saw_open = True
                 occ_slots = self.scanner.count_occupied_camp_slots()
+                occ_last = occ_slots
                 if occ_first_seen is None:
                     occ_first_seen = occ_slots
                     occ_start = occ_slots
-                if occ_slots >= 2:
+                if occ_slots >= CAMP_MAX_SLOTS:
                     done_or_blocked = True
                     btn_state = -2
                     end_reason = f"obrazovka hlasi plno (occ={occ_slots})"
@@ -720,7 +725,7 @@ class AutopilotActionsMixin:
                     break
                 if btn_state == -1:
                     grey_streak += 1
-                    if (step == 0 and grey_streak >= 2) or grey_streak >= 8:
+                    if (attempt == 0 and grey_streak >= 2) or grey_streak >= 8:
                         done_or_blocked = True
                         end_reason = "tlacitko Postavit je sede"
                         break
@@ -733,14 +738,16 @@ class AutopilotActionsMixin:
                     end_reason = "okno Provincni budovy nevideno" if not saw_open else f"tlacitko Postavit nenalezeno (stav {btn_state})"
                 break
 
-            if step == 0:
+            if attempt == 0:
                 occ_start = occ_slots
-            if step == 0 or js_used_start is None:
-                live_now = self._live_camp_slots(target_id)
-                if live_now is not None and live_now[2] == "server":
-                    js_used_start = live_now[0]
-                    js_note = f"{live_now[0]}/{live_now[1]} ({live_now[2]})"
-                    max_clicks = min(max_clicks, max(0, min(CAMP_MAX_SLOTS, live_now[1]) - live_now[0]))
+            live_now = self._live_camp_slots(target_id)
+            srv_before: int | None = None
+            if live_now is not None and live_now[2] == "server":
+                srv_before = live_now[0]
+                js_note = f"{live_now[0]}/{live_now[1]} ({live_now[2]})"
+                if attempt == 0 or js_used_start is None:
+                    js_used_start = max(0, live_now[0] - built_now)
+                    max_clicks = min(max_clicks, max(0, min(CAMP_MAX_SLOTS, live_now[1]) - js_used_start))
             block_reason = self._camp_click_block_reason(target_id, built_now, max_clicks, occ_start, occ_slots, js_used_start)
             if block_reason:
                 done_or_blocked = True
@@ -767,7 +774,7 @@ class AutopilotActionsMixin:
             if interrupted_by_fight:
                 break
 
-            confirm_deadline = time.monotonic() + 1.05
+            confirm_deadline = time.monotonic() + 1.85
             confirmed_this_click = False
             while time.monotonic() < confirm_deadline:
                 if self._should_abort_open_camp_build():
@@ -783,27 +790,58 @@ class AutopilotActionsMixin:
                     time.sleep(0.055)
                     continue
                 new_occ = self.scanner.count_occupied_camp_slots()
+                occ_last = new_occ
                 if new_occ > occ_slots:
                     built_now += max(1, new_occ - occ_slots)
                     confirmed_this_click = True
                     self.last_auto_action_at = time.monotonic()
-                    if new_occ >= 2:
+                    if new_occ >= CAMP_MAX_SLOTS:
                         done_or_blocked = True
                         end_reason = f"po kliku obrazovka hlasi plno (occ={new_occ})"
                     break
+                live_after = self._live_camp_slots(target_id)
+                if live_after is not None and live_after[2] == "server":
+                    if live_after[0] >= min(CAMP_MAX_SLOTS, live_after[1]):
+                        base_u = js_used_start if js_used_start is not None else occ_start
+                        built_now = max(built_now + 1, live_after[0] - base_u)
+                        confirmed_this_click = True
+                        done_or_blocked = True
+                        self.last_auto_action_at = time.monotonic()
+                        end_reason = f"po kliku server hlasi {live_after[0]}/{live_after[1]}"
+                        break
+                    if srv_before is not None and live_after[0] > srv_before:
+                        built_now += live_after[0] - srv_before
+                        confirmed_this_click = True
+                        self.last_auto_action_at = time.monotonic()
+                        break
                 time.sleep(0.055)
-
-            if not confirmed_this_click and not interrupted_by_fight and not done_or_blocked:
-                built_now += 1
 
             if done_or_blocked or interrupted_by_fight or built_now >= max_clicks:
                 break
 
+            if confirmed_this_click and built_now < max_clicks:
+                settle_end = time.monotonic() + 0.45
+                while time.monotonic() < settle_end:
+                    if self._should_abort_open_camp_build():
+                        interrupted_by_fight = True
+                        end_reason = f"preruseno povelem {self._get_current_command()[1][:24]} (mezi tabory)"
+                        break
+                    time.sleep(0.055)
+                if interrupted_by_fight:
+                    break
+
         live_end = self._live_camp_slots(target_id)
         if live_end is not None:
             js_note = f"{live_end[0]}/{live_end[1]} ({live_end[2]})"
+        shot_incomplete = ""
         if not end_reason:
-            end_reason = f"splnen pocet kliku ({built_now}/{max_clicks})"
+            if built_now >= max_clicks:
+                end_reason = f"splnen pocet kliku ({built_now}/{max_clicks})"
+            else:
+                shot_incomplete = self._save_diag_screenshot(hwnd, f"tabor_nepotvrzen_{target_id}")
+                end_reason = f"nepotvrzeno po {clicks_sent} klicich (occ={occ_last})" + (
+                    f" • snimek: {os.path.basename(shot_incomplete)}" if shot_incomplete else ""
+                )
         self.log(
             f"Tabor {self._sector_label(target_id)}: need={need_clicks}, obrazovka na zacatku={occ_start}, "
             f"Stit={js_note}, kliku={clicks_sent}, postaveno={built_now} — {end_reason}"
@@ -811,9 +849,9 @@ class AutopilotActionsMixin:
 
         if not interrupted_by_fight and (done_or_blocked or built_now >= max_clicks):
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 210.0
-        elif not interrupted_by_fight and built_now > 0:
+        elif not interrupted_by_fight and (built_now > 0 or clicks_sent > 0):
             self.last_build_sig = ""
-            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 2.0
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 2.5
         elif not interrupted_by_fight:
             self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 25.0
 
