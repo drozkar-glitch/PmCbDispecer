@@ -99,7 +99,8 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.telemetry_at = 0.0
         self._worlds_telemetry: dict[str, dict[str, Any]] = {}
         self._worlds_telemetry_at: dict[str, float] = {}
-        self._last_raw_fights_by_world: dict[str, int] = {}
+        self._last_raw_fights_by_tab: dict[str, int] = {}
+        self._world_gg_tab: dict[str, tuple[str, float]] = {}
         self._pending_browser_patch: dict[str, Any] = {}
         self._pending_patches_by_world: dict[str, dict[str, Any]] = {}
         self._wol_info: dict[str, Any] = {
@@ -141,8 +142,10 @@ class AutopilotEngine(AutopilotActionsMixin):
                 pass
         if not isinstance(defaults.get("cb_entry_by_world"), dict):
             defaults["cb_entry_by_world"] = {}
-        if not isinstance(defaults.get("daily_fights_by_world"), dict):
-            defaults["daily_fights_by_world"] = {}
+        defaults.pop("daily_fights_by_world", None)
+        defaults.pop("daily_fights_day", None)
+        if not isinstance(defaults.get("daily_fights_v2_by_world"), dict):
+            defaults["daily_fights_v2_by_world"] = {}
         if not isinstance(defaults.get("season_fights_by_world"), dict):
             defaults["season_fights_by_world"] = {}
         return defaults
@@ -399,41 +402,64 @@ class AutopilotEngine(AutopilotActionsMixin):
         return "launched"
 
     def _reconcile_world_fights_locked(self, w_ltr: str, enriched: dict[str, Any]) -> None:
-        """Udrzuje denni i sezonni pocet boju na PC serveru tak, aby nikdy nezmizel po restartu Chrome."""
+        """Udrzuje denni i sezonni pocet boju s presnym pulnocnim nulovanim a ochranou proti 2 zalozkam i restartu Chrome."""
         today = time.strftime("%Y-%m-%d")
         dirty = False
-        if self.config.get("daily_fights_day") != today:
-            self.config["daily_fights_day"] = today
-            self.config["daily_fights_by_world"] = {}
-            self._last_raw_fights_by_world.clear()
+        if "daily_fights_by_world" in self.config or "daily_fights_day" in self.config:
+            self.config.pop("daily_fights_by_world", None)
+            self.config.pop("daily_fights_day", None)
             dirty = True
 
-        daily_map = dict(self.config.get("daily_fights_by_world") or {})
+        if self.config.get("daily_fights_v2_day") != today:
+            self.config["daily_fights_v2_day"] = today
+            self.config["daily_fights_v2_by_world"] = {}
+            self._last_raw_fights_by_tab.clear()
+            dirty = True
+
+        daily_map = dict(self.config.get("daily_fights_v2_by_world") or {})
         season_map = dict(self.config.get("season_fights_by_world") or {})
 
         raw_session = max(0, int(enriched.get("sessionFights") or 0))
-        prev_raw = self._last_raw_fights_by_world.get(w_ltr)
         stored_daily = max(0, int(daily_map.get(w_ltr) or 0))
+        tab_id = str(enriched.get("tabId") or "").strip()
+        tab_key = f"{w_ltr}:{tab_id or 'legacy'}"
+        fights_persisted = bool(enriched.get("fightsPersisted"))
+        payload_day = str(enriched.get("fightsDayKey") or "").strip()
+        prev_tab_raw = self._last_raw_fights_by_tab.get(tab_key)
 
-        if prev_raw is None:
-            new_daily = max(stored_daily, raw_session)
-            delta = max(0, new_daily - stored_daily) if stored_daily > 0 else 0
-        elif raw_session >= prev_raw:
-            delta = raw_session - prev_raw
-            new_daily = max(raw_session, stored_daily + delta)
+        delta = 0
+        if payload_day and payload_day != today:
+            # Dobihajici paket ze vcerejsiho dne tesne kolem pulnoci — neprepisovat novy den!
+            new_daily = stored_daily
+        elif fights_persisted:
+            # Novy PmCbStit uklada denni boje primo v localStorage podle Europe/Prague dne
+            if raw_session >= stored_daily:
+                delta = max(0, raw_session - stored_daily) if (prev_tab_raw is not None and (raw_session - prev_tab_raw) <= 5) else 0
+                new_daily = raw_session
+            elif prev_tab_raw is not None and 0 < (raw_session - prev_tab_raw) <= 5:
+                # Fallback pouze pro pripad rucniho smazani localStorage uprostred dne (0 -> 1 -> 2)
+                delta = raw_session - prev_tab_raw
+                new_daily = stored_daily + delta
+            else:
+                new_daily = stored_daily
+            self._last_raw_fights_by_tab[tab_key] = raw_session
         else:
-            # Prohlizec se restartoval s vynulovanym lokalnim pocitadlem (0 -> N)
-            delta = raw_session
-            new_daily = stored_daily + delta
-
-        self._last_raw_fights_by_world[w_ltr] = raw_session
-        if new_daily != stored_daily:
-            daily_map[w_ltr] = new_daily
-            self.config["daily_fights_by_world"] = daily_map
-            dirty = True
-        enriched["sessionFights"] = new_daily
+            # Zpetna kompatibilita pro starou nenaaktualizovanou zalozku bez fightsPersisted:
+            # pri prvnim videni (nebo hned po pulnoci) jen nastavi baseline bez kopirovani vcerejsich boju!
+            if prev_tab_raw is None:
+                new_daily = max(stored_daily, raw_session) if (stored_daily == 0 and raw_session <= 3) else stored_daily
+            elif 0 < (raw_session - prev_tab_raw) <= 5:
+                delta = raw_session - prev_tab_raw
+                new_daily = stored_daily + delta
+            elif prev_tab_raw > 0 and raw_session == 1:
+                delta = 1
+                new_daily = stored_daily + 1
+            else:
+                new_daily = stored_daily
+            self._last_raw_fights_by_tab[tab_key] = raw_session
 
         raw_season = enriched.get("seasonFights")
+        clean_sf: int | None = None
         if isinstance(raw_season, (int, float)) and int(raw_season) >= 0:
             clean_sf = int(raw_season)
             if season_map.get(w_ltr) != clean_sf:
@@ -443,11 +469,21 @@ class AutopilotEngine(AutopilotActionsMixin):
             enriched["seasonFights"] = clean_sf
         elif w_ltr in season_map:
             upd_sf = max(0, int(season_map[w_ltr])) + max(0, delta)
+            clean_sf = upd_sf
             if upd_sf != season_map[w_ltr]:
                 season_map[w_ltr] = upd_sf
                 self.config["season_fights_by_world"] = season_map
                 dirty = True
             enriched["seasonFights"] = upd_sf
+
+        if clean_sf is not None and new_daily > clean_sf:
+            new_daily = raw_session if (fights_persisted and raw_session <= clean_sf) else clean_sf
+
+        if new_daily != stored_daily:
+            daily_map[w_ltr] = new_daily
+            self.config["daily_fights_v2_by_world"] = daily_map
+            dirty = True
+        enriched["sessionFights"] = new_daily
 
         if dirty:
             self.save_config()
@@ -455,6 +491,8 @@ class AutopilotEngine(AutopilotActionsMixin):
     def ingest_telemetry(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = time.time()
         in_cmd = str(payload.get("cmd") or "").strip()
+        in_tab_id = str(payload.get("tabId") or "").strip()
+        in_map = str(payload.get("activeMap") or "").strip()
         preview_w = detect_world_from_payload(payload, self.active_world)
         self.ctrl.note_world_telemetry(preview_w, now)
         if in_cmd.startswith(("CALIB:", "TEST:")) and preview_w != self.active_world:
@@ -468,6 +506,19 @@ class AutopilotEngine(AutopilotActionsMixin):
                 self.config["active_world"] = first_w
             w_ltr = detect_world_from_payload(payload, self.active_world)
             self.ctrl.note_world_telemetry(w_ltr, now)
+
+            # Ochrana proti druhe vedlejsi zalozce tehoz sveta ve meste (WAIT:MIMO_CB), kdyz hlavni zalozka bezi v CB (gg)
+            prev_gg = self._world_gg_tab.get(w_ltr)
+            if in_map == "gg":
+                if in_tab_id:
+                    self._world_gg_tab[w_ltr] = (in_tab_id, now)
+            elif prev_gg is not None and not in_cmd.startswith(("CALIB:", "TEST:")):
+                prev_gg_tab, prev_gg_at = prev_gg
+                if in_tab_id and prev_gg_tab and in_tab_id != prev_gg_tab and (now - prev_gg_at) < 2.8:
+                    return {"ok": True, "world": w_ltr, "ignoredDuplicateTab": True, "patch": {"pcAutoToggle": False}}
+                if in_tab_id and in_tab_id == prev_gg_tab:
+                    self._world_gg_tab.pop(w_ltr, None)
+
             enriched = dict(payload)
             enriched["worldLetter"] = w_ltr
             if not enriched.get("worldLabel"):

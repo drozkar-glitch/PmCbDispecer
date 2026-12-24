@@ -144,6 +144,8 @@ class CbTrialStarter:
         if self.engine.config.get("cb_next_day_trial_day") != today:
             self.engine.config["cb_next_day_trial_day"] = today
             self.engine.config["cb_next_day_trial_by_world"] = {}
+            self._live_active_by_world.clear()
+            self._live_selected_by_world.clear()
             self.engine.save_config()
         raw = self.engine.config.get("cb_next_day_trial_by_world")
         if not isinstance(raw, dict):
@@ -189,6 +191,9 @@ class CbTrialStarter:
 
     def sync_from_world_telemetry(self, world: str, payload: dict[str, Any]) -> None:
         """Zive srovna naplanovanou zkousku na dalsi den podle selectedTrial a activeTrial primo ze hry."""
+        p_day = str(payload.get("fightsDayKey") or "").strip()
+        if p_day and p_day != time.strftime("%Y-%m-%d"):
+            return
         act_raw = payload.get("activeTrial")
         sel_raw = payload.get("selectedTrial")
         if not isinstance(act_raw, (int, float)) or not isinstance(sel_raw, (int, float)):
