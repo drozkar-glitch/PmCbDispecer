@@ -1120,12 +1120,25 @@ class DispecerMainWindow(QMainWindow):
         latest_v = str(dl_res.get("latest_version") or "")
         self.btn_update.setText("🚀 Instaluji a restartuji…")
         self.engine.log(f"✅ SHA-256 ověřeno — spouštím tichou instalaci v{latest_v} a restart do lišty u hodin…")
+        ki_mod = getattr(self.engine, "ki", None)
+        cbt_mod = getattr(self.engine, "cb_trial", None)
+        cbt_w = str(getattr(cbt_mod, "target_world", "H")) if cbt_mod is not None else "H"
         self.engine.config["just_updated_to"] = latest_v
+        self.engine.config["resume_after_update"] = {
+            "ts": time.time(),
+            "active_world": str(self.engine.active_world or "H"),
+            "watched_worlds": list(self.engine.get_watched_worlds()),
+            "ki_active": bool(ki_mod is not None and getattr(ki_mod, "active", False)),
+            "cbt_armed": bool(cbt_mod is not None and getattr(cbt_mod, "armed", False)),
+            "cbt_world": cbt_w,
+            "cbt_trial": int(cbt_mod.get_world_trial(cbt_w)) if cbt_mod is not None else 50,
+        }
         self.engine.save_config()
 
         ok_launch, launch_err = launch_silent_update_and_relaunch(installer_path)
         if not ok_launch:
             self.engine.config.pop("just_updated_to", None)
+            self.engine.config.pop("resume_after_update", None)
             self.engine.save_config()
             self._update_busy = False
             self.btn_update.setEnabled(True)

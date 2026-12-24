@@ -66,10 +66,18 @@ class MultiWorldScheduler:
             prev_seq = self.user_arm_seq.get(w_ltr)
             if prev_seq is None:
                 self.user_arm_seq[w_ltr] = seq
+                ki_on = bool(getattr(getattr(self.engine, "ki", None), "active", False))
+                cbt_on = bool(getattr(getattr(self.engine, "cb_trial", None), "armed", False))
                 if w_ltr in self.watched_worlds and not p_armed and not is_stop_cmd:
                     extra_patch["armed"] = True
-                elif seq > 0 and p_armed and w_ltr not in self.watched_worlds:
-                    self._arm_world_internal(w_ltr, notify_browser=False, source="Panel CB")
+                elif p_armed and not is_stop_cmd and w_ltr not in self.watched_worlds and not ki_on and not cbt_on:
+                    self._arm_world_internal(
+                        w_ltr,
+                        notify_browser=False,
+                        source="Obnova z prohlížeče",
+                        beep=False,
+                        wake_display=False,
+                    )
             elif seq > prev_seq:
                 self.user_arm_seq[w_ltr] = seq
                 if p_armed:
@@ -125,7 +133,12 @@ class MultiWorldScheduler:
                     self.engine.queue_browser_patch({"armed": False}, world=w)
 
     def _arm_world_internal(
-        self, world: str, notify_browser: bool = True, source: str = "F9", beep: bool = True
+        self,
+        world: str,
+        notify_browser: bool = True,
+        source: str = "F9",
+        beep: bool = True,
+        wake_display: bool = True,
     ) -> None:
         ltr = normalize_world_letter(world, self.engine.active_world)
         w_title = get_world_spec(ltr)["title"]
@@ -142,7 +155,8 @@ class MultiWorldScheduler:
                 freshly_selected_exec = True
             ordered = self.ordered_watched()
 
-        self.engine.ctrl.wake_displays()
+        if wake_display:
+            self.engine.ctrl.wake_displays()
         self.engine.ctrl.enable_wake_lock()
         if freshly_selected_exec:
             self.engine.was_in_fight = False

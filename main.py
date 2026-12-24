@@ -7,6 +7,7 @@ import ctypes
 import os
 import socket
 import sys
+import time
 import urllib.request
 
 IS_WIN = sys.platform == "win32"
@@ -93,7 +94,8 @@ def main() -> int:
         engine.save_config()
     sync_windows_autostart(bool(engine.config.get("autostart_windows", True)))
     just_updated_ver = str(engine.config.pop("just_updated_to", "") or "").strip()
-    if just_updated_ver:
+    resume_state = engine.config.pop("resume_after_update", None)
+    if just_updated_ver or resume_state is not None:
         engine.save_config()
 
     watchdog = BrowserWatchdog(engine)
@@ -126,18 +128,55 @@ def main() -> int:
     ki_auto.start()
     cb_trial.start()
 
+    if isinstance(resume_state, dict) and (time.time() - float(resume_state.get("ts") or 0.0)) < 180.0:
+        res_act_w = str(resume_state.get("active_world") or "").strip()
+        if res_act_w:
+            engine._set_active_world_quiet(res_act_w)
+        res_watched = [str(w).strip() for w in (resume_state.get("watched_worlds") or []) if str(w).strip()]
+        if res_watched:
+            for rw in res_watched:
+                engine.scheduler._arm_world_internal(
+                    rw,
+                    notify_browser=True,
+                    source="Obnova po aktualizaci",
+                    beep=False,
+                    wake_display=False,
+                )
+        elif resume_state.get("ki_active"):
+            ki_auto.set_active(
+                True,
+                world=res_act_w or engine.active_world,
+                reason="Obnova po aktualizaci",
+                silent_beep=True,
+            )
+        elif resume_state.get("cbt_armed"):
+            cb_trial.arm(
+                str(resume_state.get("cbt_world") or "H"),
+                int(resume_state.get("cbt_trial") or 50),
+            )
+
     win = DispecerMainWindow(engine, server, app_icon)
     if "--show" in sys.argv:
         win.show()
     elif just_updated_ver:
+        resumed_f9 = engine.get_watched_worlds()
+        tray_note = (
+            f"Nová verze běží u hodin — pokračuji v hlídání F9: {', '.join(resumed_f9)}."
+            if resumed_f9
+            else (
+                "Nová verze běží u hodin — pokračuji v KI Automatu."
+                if ki_auto.active
+                else "Nová verze běží schovaná na pozadí v liště u hodin."
+            )
+        )
         QTimer.singleShot(
             900,
-            lambda: (
+            lambda msg_txt=tray_note: (
                 win.tray.showMessage(
                     f"PM CB Dispečer aktualizován (v{just_updated_ver})",
-                    "Nová verze běží schovaná na pozadí v liště u hodin.",
+                    msg_txt,
                     QSystemTrayIcon.MessageIcon.Information,
-                    2800,
+                    3000,
                 )
                 if win.tray.isVisible()
                 else None
