@@ -10,6 +10,7 @@ import time
 from typing import Any, Callable
 
 from src.autopilot_actions import SAFE_MAP_X, SAFE_MAP_Y
+from src.forge_hammer_sync import sync_forge_hammer_modules
 from src.win32_input import IS_WIN
 from src.worlds_meta import get_world_spec
 
@@ -185,6 +186,15 @@ def restart_and_clean_world_browser(starter: Any, world: str, reason: str) -> in
         return 0
 
     existing_hwnds = {w["hwnd"] for w in engine.ctrl.list_foe_windows()}
+    try:
+        sync_forge_hammer_modules(
+            config=engine.config,
+            log_fn=engine.log,
+            log_if_up_to_date=False,
+            timeout=6.0,
+        )
+    except Exception:
+        pass
     launch_epoch = time.time()
     engine.ctrl.launch_browser_foe(engine.get_world_foe_url(world), new_window=True)
 

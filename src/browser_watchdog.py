@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+from src.forge_hammer_sync import sync_forge_hammer_modules
 from src.win32_input import CB_TITLE_RE, IS_WIN, WORLD_TAG_RE
 from src.worlds_meta import get_world_spec
 
@@ -295,6 +296,15 @@ class BrowserWatchdog:
                 return
 
             existing_hwnds = {w["hwnd"] for w in self.engine.ctrl.list_foe_windows()}
+            try:
+                sync_forge_hammer_modules(
+                    config=self.engine.config,
+                    log_fn=self.engine.log,
+                    log_if_up_to_date=False,
+                    timeout=6.0,
+                )
+            except Exception:
+                pass
             launch_epoch = time.time()
             with self._lock:
                 self._note = f"🌐 Spouštím čerstvé okno {spec['title']}..."

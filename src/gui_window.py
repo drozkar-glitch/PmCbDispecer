@@ -23,6 +23,7 @@ from src.app_updater import (
     get_current_version_info,
     launch_silent_update_and_relaunch,
 )
+from src.forge_hammer_sync import sync_forge_hammer_modules
 from src.worlds_meta import FOE_WORLDS, get_world_spec
 
 IS_WIN = sys.platform == "win32"
@@ -165,6 +166,12 @@ class DispecerMainWindow(QMainWindow):
         self._upd_periodic_timer = QTimer(self)
         self._upd_periodic_timer.timeout.connect(lambda: self._start_update_check(manual=False))
         self._upd_periodic_timer.start(4 * 3600 * 1000)
+
+        self._fh_sync_timer = QTimer(self)
+        self._fh_sync_timer.timeout.connect(self._sync_hammer_modules_silent)
+        self._fh_sync_timer.start(10 * 60 * 1000)
+
+        QTimer.singleShot(2000, self._sync_hammer_modules_silent)
         QTimer.singleShot(3500, lambda: self._start_update_check(manual=False))
 
         self.refresh_ui()
@@ -918,6 +925,14 @@ class DispecerMainWindow(QMainWindow):
             return
         self._start_update_check(manual=True)
 
+    def _sync_hammer_modules_silent(self) -> None:
+        cfg_snap = dict(self.engine.config)
+        threading.Thread(
+            target=sync_forge_hammer_modules,
+            kwargs={"config": cfg_snap, "log_fn": self.engine.log, "log_if_up_to_date": False},
+            daemon=True,
+        ).start()
+
     def _start_update_check(self, manual: bool = False) -> None:
         if self._update_busy:
             return
@@ -929,6 +944,15 @@ class DispecerMainWindow(QMainWindow):
         cfg_snap = dict(self.engine.config)
 
         def _worker() -> None:
+            if manual:
+                try:
+                    sync_forge_hammer_modules(
+                        config=cfg_snap,
+                        log_fn=self.engine.log,
+                        log_if_up_to_date=True,
+                    )
+                except Exception:
+                    pass
             res = check_latest_release(config=cfg_snap)
             self._sig_update_checked.emit(res, manual)
 
@@ -1092,6 +1116,7 @@ class DispecerMainWindow(QMainWindow):
         self._force_quit = True
         self._timer.stop()
         self._upd_periodic_timer.stop()
+        self._fh_sync_timer.stop()
         self.tray.hide()
         self.server.shutdown()
         self.engine.shutdown()
