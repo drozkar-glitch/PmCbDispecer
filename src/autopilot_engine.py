@@ -46,6 +46,11 @@ OPEN_RE = re.compile(r"^OPEN:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 PREP_RE = re.compile(r"^PREP:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 BUILD_RE = re.compile(r"^BUILD:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+):(\d+)$")
 
+CITY_IDLE_PEEK_INTERVAL_SEC = 20 * 60.0
+CITY_IDLE_USER_MIN_SEC = 20.0
+PRE_SWITCH_WARNING_SEC = 5.0
+PRE_FIGHT_WARN_LEAD_SEC = 65.0
+
 
 class _CURSOR_PT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
@@ -105,6 +110,10 @@ class AutopilotEngine(AutopilotActionsMixin):
         self._world_gg_tab: dict[str, tuple[str, float]] = {}
         self._world_armed_at: dict[str, tuple[float, bool]] = {}
         self._world_left_cb_at: dict[str, float] = {}
+        self._world_city_since: dict[str, float] = {}
+        self._world_peek_snooze_until: dict[str, float] = {}
+        self._warned_prefight_epoch: dict[str, float] = {}
+        self._last_triple_beep_at: float = 0.0
         self._world_auto_enter_at: dict[str, float] = {}
         self._world_auto_enter_fails: dict[str, int] = {}
         self._pending_browser_patch: dict[str, Any] = {}
@@ -639,9 +648,16 @@ class AutopilotEngine(AutopilotActionsMixin):
             prev_w_map = str(prev_w_tel.get("activeMap") or "").strip() if prev_w_tel else ""
             if in_map == "gg":
                 self._world_left_cb_at.pop(w_ltr, None)
+                self._world_city_since.pop(w_ltr, None)
                 self._world_auto_enter_fails.pop(w_ltr, None)
-            elif prev_w_map == "gg" and in_map and in_map != "gg":
-                self._world_left_cb_at[w_ltr] = time.monotonic()
+                self._world_peek_snooze_until.pop(w_ltr, None)
+            elif in_map and in_map != "gg":
+                now_mono = time.monotonic()
+                if prev_w_map == "gg":
+                    self._world_left_cb_at[w_ltr] = now_mono
+                    self._world_city_since[w_ltr] = now_mono
+                elif w_ltr not in self._world_city_since:
+                    self._world_city_since[w_ltr] = now_mono
             fight_sync_patch = self._reconcile_world_fights_locked(w_ltr, enriched)
             self._worlds_telemetry[w_ltr] = enriched
             self._worlds_telemetry_at[w_ltr] = now
@@ -972,6 +988,122 @@ class AutopilotEngine(AutopilotActionsMixin):
             self._world_auto_enter_fails.pop(ltr, None)
             if immediate_user:
                 self._world_auto_enter_at.pop(ltr, None)
+                self._world_peek_snooze_until.pop(ltr, None)
+
+    def play_triple_warning_beep(self) -> None:
+        """Tri zretelna pipnuti (3x 880 Hz) jako upozorneni 5 s pred prepnutim nebo 1 min pred bojem."""
+        now_m = time.monotonic()
+        with self._lock:
+            if (now_m - self._last_triple_beep_at) < 1.1:
+                return
+            self._last_triple_beep_at = now_m
+        for idx in range(3):
+            if not self._running:
+                break
+            self.ctrl.beep(880, 80)
+            if idx < 2:
+                time.sleep(0.11)
+
+    def _get_world_unlock_timing(self, world: str) -> tuple[float, float, bool]:
+        """Vrati (unlock_in_sec, raw_next_unlock_epoch, has_eligible_now) pro dany svet."""
+        ltr = self.resolve_world(world)
+        now_ep = time.time()
+        tel, tel_at = self._get_world_tel_pair(ltr)
+        tel_age = (now_ep - tel_at) if tel_at > 0 else 999999.0
+        has_known_map = bool(str(tel.get("mapId") or "").strip())
+        valid = tel_age < 3.4 or (tel_age < 900.0 and (str(tel.get("activeMap") or "") == "gg" or has_known_map))
+        raw_next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if valid else 0.0
+        targets = tel.get("targets") if tel_age < 3.4 else None
+        has_eligible_now = bool(
+            isinstance(targets, list)
+            and any(isinstance(t, dict) and bool(t.get("eligible")) for t in targets)
+        )
+        if has_eligible_now:
+            return 0.0, raw_next_unlock, True
+        if raw_next_unlock > now_ep:
+            return (raw_next_unlock - now_ep), raw_next_unlock, False
+        if raw_next_unlock > 0.0 and (now_ep - raw_next_unlock) <= 25.0 and valid:
+            return 0.05, raw_next_unlock, False
+        return 999999.0, 0.0, False
+
+    def _warn_3x_and_wait_5s(
+        self, world: str, reason_log: str, abort_on_user_input: bool
+    ) -> bool:
+        """Pipne 3x, vypise upozorneni do logu a pocka 5 s pred prepnutim do CB / vytazenim okna."""
+        ltr = self.resolve_world(world)
+        start_m = time.monotonic()
+        if reason_log:
+            self.log(reason_log)
+        self.play_triple_warning_beep()
+        deadline = start_m + PRE_SWITCH_WARNING_SEC
+        while time.monotonic() < deadline:
+            if (
+                not self._running
+                or not self.auto_toggle
+                or self._cb_calib_busy
+                or not self.scheduler.is_world_watched(ltr)
+            ):
+                return False
+            if ltr != "H" and self.scheduler.is_world_watched("H"):
+                _, h_cmd, h_unl, _ = self.scheduler._read_world_live_state("H", time.time())
+                if self.scheduler._is_h_demanding_preemption(h_cmd, h_unl):
+                    return False
+            if abort_on_user_input and (
+                self.ctrl.is_lbutton_pressed() or get_system_idle_seconds() < 3.0
+            ):
+                with self._lock:
+                    self._world_peek_snooze_until[ltr] = time.monotonic() + 120.0
+                self.log(
+                    f"⏸️ Přepnutí {get_world_spec(ltr)['title']} do mapy CB odloženo (zaznamenána aktivita u PC)"
+                )
+                return False
+            rem = deadline - time.monotonic()
+            if rem > 0:
+                time.sleep(min(0.12, rem))
+        return bool(
+            self._running
+            and self.auto_toggle
+            and not self._cb_calib_busy
+            and self.scheduler.is_world_watched(ltr)
+        )
+
+    def _check_prefight_1min_warnings_and_wake(
+        self, chosen_hwnd: int, chosen_cmd: str
+    ) -> None:
+        """1 minutu (+ 5 s predstih) pred bojem 3x pipne i v otevrene mape CB a pri minimalizaci po 5 s vytahne okno."""
+        if not self.auto_toggle:
+            return
+        exec_w = self.scheduler.exec_world or self.active_world
+        for w in self.scheduler.ordered_watched():
+            tel, _ = self._get_world_tel_pair(w)
+            if str(tel.get("activeMap") or "") != "gg":
+                continue
+            unlock_in, raw_next_unlock, _ = self._get_world_unlock_timing(w)
+            if not (12.0 < unlock_in <= PRE_FIGHT_WARN_LEAD_SEC and raw_next_unlock > 0.0):
+                continue
+            with self._lock:
+                prev_ep = float(self._warned_prefight_epoch.get(w, 0.0))
+                if abs(raw_next_unlock - prev_ep) <= 8.0:
+                    continue
+                self._warned_prefight_epoch[w] = raw_next_unlock
+
+            spec = get_world_spec(w)
+            can_wake_now = bool(
+                w == exec_w
+                and chosen_hwnd
+                and chosen_cmd.startswith("WAIT:")
+                and self.config.get("auto_wake_browser", True)
+                and not self.ctrl.is_foe_foreground(chosen_hwnd)
+            )
+            if can_wake_now:
+                msg = f"🔔 Boj na {spec['title']} za ~1 min — za 5 s aktivuji okno mapy CB..."
+                if self._warn_3x_and_wait_5s(w, msg, abort_on_user_input=False):
+                    cur_h = self.ctrl.find_foe_window(w)[0] or chosen_hwnd
+                    if cur_h:
+                        self._ensure_foe_active(cur_h, "Boj v CB za 1 minutu")
+            else:
+                self.log(f"🔔 Upozornění: Boj na {spec['title']} začíná za ~{int(round(unlock_in))} s!")
+                threading.Thread(target=self.play_triple_warning_beep, daemon=True).start()
 
     def should_auto_enter_cb_now(self, world: str | None = None) -> bool:
         """Rozhodne, zda hlidany svet lezici ve meste (WAIT:MIMO_CB) ma Dispecer automaticky prepnout do mapy CB."""
@@ -992,23 +1124,44 @@ class AutopilotEngine(AutopilotActionsMixin):
             return False
 
         mono = time.monotonic()
+        now_ep = time.time()
         with self._lock:
+            wtel = self._worlds_telemetry.get(ltr) or {}
+            has_known_map = bool(str(wtel.get("mapId") or "").strip())
+            raw_next_unlock = float(wtel.get("nextUnlockEpochSec") or 0.0)
             fails = int(self._world_auto_enter_fails.get(ltr, 0))
             last_try = float(self._world_auto_enter_at.get(ltr, 0.0))
             arm_mono, arm_immediate = self._world_armed_at.get(ltr, (0.0, False))
             left_mono = float(self._world_left_cb_at.get(ltr, 0.0))
+            city_since = float(self._world_city_since.get(ltr, 0.0))
+            snooze_until = float(self._world_peek_snooze_until.get(ltr, 0.0))
 
-        cooldown = 15.0 if fails == 0 else (35.0 if fails == 1 else (75.0 if fails == 2 else 180.0))
+        cooldown = 20.0 if fails == 0 else (45.0 if fails == 1 else (90.0 if fails == 2 else 180.0))
         if last_try > 0.0 and (mono - last_try) < cooldown:
             return False
+        if snooze_until > 0.0 and mono < snooze_until:
+            return False
 
-        # Pokud uzivatel prave zapnul F9 u sveta ve meste / minimalizovaneho, vstoupit do CB ihned
+        has_future_lock = raw_next_unlock > (now_ep + PRE_FIGHT_WARN_LEAD_SEC)
+
+        # 1) Uzivatel prave rucne zapnul F9 u sveta ve meste: vstoupit hned jen pokud mapa CB jeste neni nactena
+        #    nebo v ni neni zadny znamy budouci zamek (pokud zamek za > 1 min zname, pockame az na 1 min pred bojem).
         if arm_immediate and fails == 0 and 0.45 <= (mono - arm_mono) <= 14.0 and left_mono <= arm_mono:
+            if not has_known_map or not has_future_lock:
+                return True
+
+        # Pro automaticke kontroly vyzadujeme klid mysi a klavesnice >= 20 s
+        if self.ctrl.is_lbutton_pressed() or get_system_idle_seconds() < CITY_IDLE_USER_MIN_SEC:
+            return False
+
+        # 2) Pokud zalozka od otevreni prohlizece jeste vubec nenacetla mapu CB (mapId == ""), nacist ji pri necinnosti
+        if not has_known_map:
             return True
 
-        if left_mono > 0.0 and (mono - left_mono) < 18.0:
+        # 3) Pravidelne nahlednuti do mapy CB jednou za 20 minut pobytu ve meste pri necinnosti
+        if city_since <= 0.0 or (mono - city_since) < CITY_IDLE_PEEK_INTERVAL_SEC:
             return False
-        if self.ctrl.is_lbutton_pressed() or get_system_idle_seconds() < 15:
+        if last_try >= city_since and fails == 0 and (mono - last_try) < CITY_IDLE_PEEK_INTERVAL_SEC:
             return False
         return True
 
@@ -1019,21 +1172,57 @@ class AutopilotEngine(AutopilotActionsMixin):
         spec = get_world_spec(ltr)
         mono = time.monotonic()
         with self._lock:
-            self._world_auto_enter_at[ltr] = mono
-            arm_mono, _ = self._world_armed_at.get(ltr, (0.0, False))
-            self._world_armed_at[ltr] = (arm_mono, False)
+            wtel = self._worlds_telemetry.get(ltr) or {}
+            has_known_map = bool(str(wtel.get("mapId") or "").strip())
+            arm_mono, arm_immediate = self._world_armed_at.get(ltr, (0.0, False))
+            left_mono = float(self._world_left_cb_at.get(ltr, 0.0))
+            fails = int(self._world_auto_enter_fails.get(ltr, 0))
+
+        is_fresh_manual_arm = bool(
+            not urgent
+            and arm_immediate
+            and fails == 0
+            and (mono - arm_mono) <= 15.0
+            and left_mono <= arm_mono
+        )
 
         if urgent:
+            unlock_in, raw_next_unlock, has_eligible_now = self._get_world_unlock_timing(ltr)
+            if raw_next_unlock > 0.0:
+                with self._lock:
+                    self._warned_prefight_epoch[ltr] = raw_next_unlock
             t_lbl = f" ({target_hint})" if target_hint else ""
-            self.log(f"⚡ Terč v CB{t_lbl} — probouzím {spec['title']} a přepínám z města do mapy CB...")
+            if has_eligible_now or unlock_in <= 9.0:
+                self.log(f"⚡ Terč v CB{t_lbl} je již otevřený — 3× pípám a ihned přepínám {spec['title']} do mapy CB...")
+                self.play_triple_warning_beep()
+            else:
+                msg = (
+                    f"🔔 Boj na {spec['title']}{t_lbl} za ~1 min — za 5 s přepínám z města do mapy CB..."
+                )
+                if not self._warn_3x_and_wait_5s(ltr, msg, abort_on_user_input=False):
+                    return
+        elif is_fresh_manual_arm:
+            self.log(f"⚔️ {spec['title']} má nově zapnuté F9 mimo mapu CB — otevírám Cechovní bitvy z města...")
         else:
-            self.log(f"⚔️ {spec['title']} má zapnuté F9 mimo mapu CB — otevírám Cechovní bitvy z města...")
+            if has_known_map:
+                msg = f"🔔 Pravidelná kontrola CB (20 min ve městě) — za 5 s přepínám {spec['title']} do mapy CB..."
+            else:
+                msg = f"🔔 Načtení mapy CB při nečinnosti — za 5 s přepínám {spec['title']} z města do mapy CB..."
+            if not self._warn_3x_and_wait_5s(ltr, msg, abort_on_user_input=True):
+                return
+
+        with self._lock:
+            self._world_auto_enter_at[ltr] = time.monotonic()
+            arm_m, _ = self._world_armed_at.get(ltr, (0.0, False))
+            self._world_armed_at[ltr] = (arm_m, False)
 
         res = self.enter_cb_from_city(ltr)
         if res in ("entered_cb", "already_in_cb"):
             with self._lock:
                 self._world_auto_enter_fails.pop(ltr, None)
                 self._world_left_cb_at.pop(ltr, None)
+                self._world_city_since.pop(ltr, None)
+                self._world_peek_snooze_until.pop(ltr, None)
             time.sleep(0.85)
             cur_h = self.ctrl.find_foe_window(ltr)[0] or hwnd
             if cur_h and self.ctrl.is_foe_foreground(cur_h):
@@ -1101,6 +1290,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self.last_helper_cmd = cmd
                     time.sleep(0.14)
                     continue
+                self._check_prefight_1min_warnings_and_wake(hwnd, cmd)
                 if cmd.startswith("ENTER_CB:"):
                     self.ctrl.release_r()
                     self.invalidate_camera_state()

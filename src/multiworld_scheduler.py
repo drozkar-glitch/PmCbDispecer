@@ -10,6 +10,8 @@ from src.worlds_meta import get_world_spec, normalize_world_letter
 
 H_PREEMPT_UNLOCK_LEAD_SEC = 8.0
 SECONDARY_WAKE_LEAD_SEC = 7.2
+CITY_PRE_FIGHT_ENTER_LEAD_SEC = 65.0
+H_CITY_PREEMPT_ACTIVE_FIGHT_LEAD_SEC = 22.0
 PREEMPT_FIGHT_COOLDOWN_SEC = 9.8
 TAB_SWITCH_COOLDOWN_SEC = 3.0
 
@@ -243,14 +245,23 @@ class MultiWorldScheduler:
             unlock_in = 999999.0
 
         cmd = tel_cmd or (title_cmd if hwnd else "")
-        if cmd == "WAIT:MIMO_CB" and 0.0 < unlock_in <= 15.0:
+        targets = tel.get("targets") if bridge_fresh else None
+        has_eligible_now = bool(
+            isinstance(targets, list)
+            and any(isinstance(t, dict) and bool(t.get("eligible")) for t in targets)
+        )
+        if cmd == "WAIT:MIMO_CB" and (has_eligible_now or 0.0 < unlock_in <= CITY_PRE_FIGHT_ENTER_LEAD_SEC):
             cmd = "ENTER_CB:TERC"
+        if has_eligible_now and cmd.startswith(("FIGHT:", "OPEN:", "ENTER_CB:")):
+            unlock_in = 0.0
         return hwnd, cmd, unlock_in, (bridge_fresh or keep_known_unlock)
 
     @staticmethod
     def _is_h_demanding_preemption(h_cmd: str, h_unlock_in: float) -> bool:
-        if h_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:")):
+        if h_cmd.startswith(("FIGHT:", "OPEN:", "PREP:")):
             return True
+        if h_cmd.startswith("ENTER_CB:"):
+            return h_unlock_in <= H_CITY_PREEMPT_ACTIVE_FIGHT_LEAD_SEC
         return 0.0 < h_unlock_in <= H_PREEMPT_UNLOCK_LEAD_SEC
 
     def _has_active_work(self, world: str, cmd: str) -> bool:
@@ -265,7 +276,7 @@ class MultiWorldScheduler:
     def _work_rank(self, world: str, cmd: str, unlock_in: float) -> tuple[int, int, float, str]:
         if cmd.startswith("FIGHT:"):
             tier = 0
-        elif cmd.startswith(("OPEN:", "ENTER_CB:")):
+        elif cmd.startswith("OPEN:") or (cmd.startswith("ENTER_CB:") and unlock_in <= H_CITY_PREEMPT_ACTIVE_FIGHT_LEAD_SEC):
             tier = 1
         elif cmd.startswith("PREP:"):
             tier = 2
@@ -273,7 +284,7 @@ class MultiWorldScheduler:
             tier = 3
         elif cmd.startswith("BUILD:"):
             tier = 4
-        elif 0.0 < unlock_in <= SECONDARY_WAKE_LEAD_SEC:
+        elif cmd.startswith("ENTER_CB:") or (0.0 < unlock_in <= SECONDARY_WAKE_LEAD_SEC):
             tier = 5
         elif cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(world):
             tier = 6
@@ -336,7 +347,13 @@ class MultiWorldScheduler:
             and prev_w != "H"
             and mono >= self.manual_focus_until
         )
-        if (prev_disarmed or idle_return_to_h) and self.engine.config.get("auto_wake_browser", True):
+        next_focus_cmd = states.get(next_w, (0, "", 999999.0, False))[1]
+        if (
+            (prev_disarmed or idle_return_to_h)
+            and not next_focus_cmd.startswith("ENTER_CB:")
+            and next_focus_cmd != "WAIT:MIMO_CB"
+            and self.engine.config.get("auto_wake_browser", True)
+        ):
             n_hwnd, _, _, n_fresh = states.get(next_w, (0, "", 999999.0, False))
             if not n_hwnd:
                 n_hwnd = self.engine.ctrl.find_foe_window(next_w)[0]
@@ -426,14 +443,19 @@ class MultiWorldScheduler:
                 self.exec_world == "H" and (h_cmd.startswith(("NEXT:", "BUILD:")) or self.engine.was_in_fight)
             )
             h_needs_city_entry = bool(
-                h_cmd == "WAIT:MIMO_CB"
-                and hasattr(self.engine, "should_auto_enter_cb_now")
-                and self.engine.should_auto_enter_cb_now("H")
+                h_cmd.startswith("ENTER_CB:")
+                or (
+                    h_cmd == "WAIT:MIMO_CB"
+                    and hasattr(self.engine, "should_auto_enter_cb_now")
+                    and self.engine.should_auto_enter_cb_now("H")
+                )
             )
             sec_worlds = [w for w in watched if w != "H"]
             sec_active = [w for w in sec_worlds if self._has_active_work(w, states[w][1])]
             sec_urgent_combat = any(
-                states[w][1].startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:")) for w in sec_worlds
+                states[w][1].startswith(("FIGHT:", "OPEN:", "PREP:"))
+                or (states[w][1].startswith("ENTER_CB:") and states[w][2] <= H_CITY_PREEMPT_ACTIVE_FIGHT_LEAD_SEC)
+                for w in sec_worlds
             )
 
             if h_urgent or (h_needs_city_entry and not sec_urgent_combat):
@@ -488,9 +510,8 @@ class MultiWorldScheduler:
 
         c_hwnd, c_cmd, c_unl, c_fresh = states[chosen_w]
         needs_win = (
-            c_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:", "BUILD:"))
+            c_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:"))
             or (0.0 < c_unl <= SECONDARY_WAKE_LEAD_SEC)
-            or (c_cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(chosen_w))
         )
         if not c_hwnd and c_fresh and needs_win:
             if (mono - self.last_tab_switch_at.get(chosen_w, 0.0)) >= TAB_SWITCH_COOLDOWN_SEC:
