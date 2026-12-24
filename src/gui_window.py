@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import sys
 import threading
+import time
 import webbrowser
 from typing import Any
 
@@ -108,7 +109,8 @@ def build_stylesheet(dark: bool) -> str:
     QPushButton#btnCbTrial[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
     QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
     QPushButton#btnEnterCb {{ background-color: #0284c7; color: #ffffff; border-color: #0284c7; font-weight: 700; }}
-    QPushButton#btnUpdate[hasUpdate="true"] {{ background-color: #0284c7; color: #ffffff; border-color: #38bdf8; font-weight: 700; }}
+    QPushButton#btnUpdate[hasUpdate="true"] {{ background-color: #059669; color: #ffffff; border-color: #34d399; font-weight: 700; padding: 7px 13px; }}
+    QPushButton#btnUpdate[hasUpdate="true"]:hover {{ background-color: #047857; border-color: #6ee7b7; }}
     QPushButton.wdChip {{ padding: 6px 8px; font-size: 12px; font-weight: 700; }}
     QPushButton[f9Armed="true"] {{ border: 1.5px solid #10b981; }}
     QPushButton[activeMode="true"] {{ border: 2px solid {acc}; color: {acc}; }}
@@ -138,6 +140,7 @@ class DispecerMainWindow(QMainWindow):
         self._app_version = str(self._ver_info.get("full_version") or "1.0")
         self._pending_update: dict[str, Any] | None = None
         self._update_busy = False
+        self._last_upd_check_mono = 0.0
 
         self._sig_update_checked.connect(self._on_update_checked)
         self._sig_update_progress.connect(self._on_update_progress)
@@ -165,7 +168,7 @@ class DispecerMainWindow(QMainWindow):
 
         self._upd_periodic_timer = QTimer(self)
         self._upd_periodic_timer.timeout.connect(lambda: self._start_update_check(manual=False))
-        self._upd_periodic_timer.start(4 * 3600 * 1000)
+        self._upd_periodic_timer.start(3 * 60 * 1000)
 
         self._fh_sync_timer = QTimer(self)
         self._fh_sync_timer.timeout.connect(self._sync_hammer_modules_silent)
@@ -454,11 +457,13 @@ class DispecerMainWindow(QMainWindow):
         main.addWidget(log_card, 1)
 
         foot = QHBoxLayout()
-        lbl_copy = QLabel(
+        self._copy_full_txt = (
             f"© 2026 Created by Pavel Mareš  •  v{self._app_version}  •  Zavření křížkem schová do lišty"
         )
-        lbl_copy.setProperty("class", "sub")
-        foot.addWidget(lbl_copy, 1)
+        self._copy_short_txt = f"© 2026 Created by Pavel Mareš  •  v{self._app_version}"
+        self.lbl_copy = QLabel(self._copy_full_txt)
+        self.lbl_copy.setProperty("class", "sub")
+        foot.addWidget(self.lbl_copy, 1)
         self.btn_update = QPushButton("🔄 Aktualizovat")
         self.btn_update.setObjectName("btnUpdate")
         self.btn_update.setToolTip(
@@ -627,6 +632,8 @@ class DispecerMainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        if not self._update_busy and (time.monotonic() - self._last_upd_check_mono) >= 45.0:
+            self._start_update_check(manual=False)
 
     def _on_system_theme_changed(self) -> None:
         if str(self.engine.config.get("theme_mode") or "auto") == "auto":
@@ -936,6 +943,7 @@ class DispecerMainWindow(QMainWindow):
     def _start_update_check(self, manual: bool = False) -> None:
         if self._update_busy:
             return
+        self._last_upd_check_mono = time.monotonic()
         if manual:
             self._update_busy = True
             self.btn_update.setEnabled(False)
@@ -989,22 +997,23 @@ class DispecerMainWindow(QMainWindow):
             prev_known = (self._pending_update or {}).get("latest_version")
             self._pending_update = res
             self._set_update_btn_highlight(True)
-            self.btn_update.setText(f"⬇️ Aktualizovat ({latest_v})")
+            self.lbl_copy.setText(self._copy_short_txt)
+            self.btn_update.setText(f"🟢 Je dostupná nová verze ({latest_v}) — Aktualizovat")
             size_mb = round(int(res.get("size_bytes") or 0) / (1024 * 1024), 1)
             size_txt = f" ({size_mb} MB)" if size_mb > 0 else ""
             self.btn_update.setToolTip(
                 f"Kliknutím stáhneš a tiše nainstaluješ novou verzi {latest_v}{size_txt} s automatickým restartem"
             )
-            self.act_tray_update.setText(f"⬇️ Nainstalovat novou verzi {latest_v}")
+            self.act_tray_update.setText(f"🟢 Je dostupná nová verze ({latest_v}) — Nainstalovat")
             if is_manual:
                 self._start_update_download(res)
             elif prev_known != latest_v:
                 self.engine.log(
-                    f"⬇️ Dostupná nová verze PM CB Dispečera: v{latest_v} (aktuální v{self._app_version}) — klikni dole na Aktualizovat"
+                    f"🟢 Je dostupná nová verze PM CB Dispečera: v{latest_v} (aktuální v{self._app_version}) — klikni dole na Aktualizovat"
                 )
                 if self.tray.isVisible():
                     self.tray.showMessage(
-                        f"Nová verze PM CB Dispečera ({latest_v})",
+                        f"Je dostupná nová verze ({latest_v})",
                         "V okně dispečera nebo v menu u hodin klikni na Aktualizovat pro instalaci na 1 klik.",
                         QSystemTrayIcon.MessageIcon.Information,
                         4000,
@@ -1013,6 +1022,7 @@ class DispecerMainWindow(QMainWindow):
 
         self._pending_update = None
         self._set_update_btn_highlight(False)
+        self.lbl_copy.setText(self._copy_full_txt)
         self.act_tray_update.setText(f"🔄 Zkontrolovat aktualizaci (v{self._app_version})")
 
         if is_manual:
@@ -1077,7 +1087,9 @@ class DispecerMainWindow(QMainWindow):
             self._update_busy = False
             self.btn_update.setEnabled(True)
             latest_v = str(dl_res.get("latest_version") or "")
-            self.btn_update.setText(f"⬇️ Aktualizovat ({latest_v})" if self._pending_update else "🔄 Aktualizovat")
+            self.btn_update.setText(
+                f"🟢 Je dostupná nová verze ({latest_v}) — Aktualizovat" if self._pending_update else "🔄 Aktualizovat"
+            )
             err = str(dl_res.get("error") or "Stažení aktualizace selhalo.")
             self.engine.log(f"❌ Aktualizace selhala: {err}")
             QMessageBox.warning(self, "Chyba při aktualizaci", err)
@@ -1092,7 +1104,7 @@ class DispecerMainWindow(QMainWindow):
         if not ok_launch:
             self._update_busy = False
             self.btn_update.setEnabled(True)
-            self.btn_update.setText(f"⬇️ Aktualizovat ({latest_v})")
+            self.btn_update.setText(f"🟢 Je dostupná nová verze ({latest_v}) — Aktualizovat")
             self.engine.log(f"❌ {launch_err}")
             QMessageBox.warning(self, "Chyba spuštění instalátoru", launch_err)
             return
