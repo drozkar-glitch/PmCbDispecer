@@ -218,12 +218,29 @@ class MultiWorldScheduler:
     def _read_world_live_state(self, world: str, now_epoch: float) -> tuple[int, str, float, bool]:
         hwnd, _, title_cmd = self.engine.ctrl.find_foe_window(world)
         tel, tel_at = self.engine._get_world_tel_pair(world)
-        bridge_fresh = (now_epoch - tel_at) < 3.4 if tel_at > 0 else False
+        tel_age = (now_epoch - tel_at) if tel_at > 0 else 999999.0
+        bridge_fresh = tel_age < 3.4
         tel_cmd = str(tel.get("cmd") or "") if bridge_fresh else ""
-        next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if bridge_fresh else 0.0
-        unlock_in = (next_unlock - now_epoch) if (next_unlock > now_epoch) else 999999.0
+
+        # Podrzet znamy cas odemceni sektoru i u minimalizovaneho/zakryteho okna Chrome na pozadi
+        in_gg_bg = bool(
+            hwnd
+            and tel_age < 900.0
+            and str(tel.get("activeMap") or "") == "gg"
+            and title_cmd != "WAIT:MIMO_CB"
+            and not title_cmd.startswith("STOP:")
+        )
+        raw_next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if (bridge_fresh or in_gg_bg) else 0.0
+        if raw_next_unlock > now_epoch:
+            unlock_in = raw_next_unlock - now_epoch
+        elif raw_next_unlock > 0.0 and (now_epoch - raw_next_unlock) <= 25.0 and not bridge_fresh:
+            # Sektor se prave odemkl, zatimco byl Chrome na pozadi uspany -> okamzite vzbudit okno!
+            unlock_in = 0.05
+        else:
+            unlock_in = 999999.0
+
         cmd = tel_cmd or (title_cmd if hwnd else "")
-        return hwnd, cmd, unlock_in, bridge_fresh
+        return hwnd, cmd, unlock_in, (bridge_fresh or in_gg_bg)
 
     @staticmethod
     def _is_h_demanding_preemption(h_cmd: str, h_unlock_in: float) -> bool:
@@ -465,10 +482,11 @@ class MultiWorldScheduler:
         if c_cmd:
             self.engine.last_cmd_seen = c_cmd
 
+        wake_lead = H_PREEMPT_UNLOCK_LEAD_SEC if chosen_w == "H" else SECONDARY_WAKE_LEAD_SEC
         if (
             c_hwnd
             and self.engine.config.get("auto_wake_browser", True)
-            and 0.0 < c_unl <= SECONDARY_WAKE_LEAD_SEC
+            and 0.0 < c_unl <= wake_lead
             and not self.engine.ctrl.is_foe_foreground(c_hwnd)
         ):
             self.engine._ensure_foe_active(c_hwnd, f"Blíží se odemčení terče ({get_world_spec(chosen_w)['title']})")

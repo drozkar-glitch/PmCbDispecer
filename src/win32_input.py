@@ -26,10 +26,18 @@ VK_R = 0x52
 VK_LBUTTON = 0x01
 VK_TAB = 0x09
 VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_UNASSIGNED_WAKE = 0xE8
 VK_0 = 0x30
 SW_MAXIMIZE = 3
 SW_RESTORE = 9
 SW_MINIMIZE = 6
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_SHOWWINDOW = 0x0040
+SPI_GETFOREGROUNDLOCKTIMEOUT = 0x2000
+SPI_SETFOREGROUNDLOCKTIMEOUT = 0x2001
+SPIF_SENDCHANGE = 0x0002
 MONITOR_DEFAULTTONEAREST = 2
 
 HWND_BROADCAST = 0xFFFF
@@ -125,6 +133,50 @@ class Win32Controller:
             self._u32.SendInput.restype = ctypes.c_uint
             self._u32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
             self._u32.MapVirtualKeyW.restype = ctypes.c_uint
+            self._u32.GetForegroundWindow.argtypes = []
+            self._u32.GetForegroundWindow.restype = wintypes.HWND
+            self._u32.IsWindow.argtypes = [wintypes.HWND]
+            self._u32.IsWindow.restype = wintypes.BOOL
+            self._u32.IsWindowVisible.argtypes = [wintypes.HWND]
+            self._u32.IsWindowVisible.restype = wintypes.BOOL
+            self._u32.IsIconic.argtypes = [wintypes.HWND]
+            self._u32.IsIconic.restype = wintypes.BOOL
+            self._u32.IsZoomed.argtypes = [wintypes.HWND]
+            self._u32.IsZoomed.restype = wintypes.BOOL
+            self._u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            self._u32.ShowWindow.restype = wintypes.BOOL
+            self._u32.BringWindowToTop.argtypes = [wintypes.HWND]
+            self._u32.BringWindowToTop.restype = wintypes.BOOL
+            self._u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            self._u32.SetForegroundWindow.restype = wintypes.BOOL
+            self._u32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+            self._u32.SwitchToThisWindow.restype = None
+            self._u32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            self._u32.SetWindowPos.restype = wintypes.BOOL
+            self._u32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            self._u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            self._u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+            self._u32.AttachThreadInput.restype = wintypes.BOOL
+            self._u32.SystemParametersInfoW.argtypes = [
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+            ]
+            self._u32.SystemParametersInfoW.restype = wintypes.BOOL
+            self._k32.GetCurrentThreadId.argtypes = []
+            self._k32.GetCurrentThreadId.restype = wintypes.DWORD
 
     def beep(self, freq: int, dur_ms: int) -> None:
         if not IS_WIN:
@@ -442,33 +494,64 @@ class Win32Controller:
             return False
 
     def bring_to_foreground(self, hwnd: int) -> bool:
-        """Spolehlive vytahne minimalizovane, zmensene nebo zakryte okno Chrome s FoE do popredi a maximalizuje ho."""
-        if not IS_WIN or not hwnd or not self._u32.IsWindow(wintypes.HWND(hwnd)):
+        """Spolehlive vytahne minimalizovane, zmensene nebo zakryte okno Chrome s FoE do popredi i z ticheho --tray procesu."""
+        if not IS_WIN or not hwnd:
+            return False
+        h_wnd = wintypes.HWND(int(hwnd))
+        if not self._u32.IsWindow(h_wnd):
             return False
         if (
             self.is_foe_foreground(hwnd)
-            and not self._u32.IsIconic(wintypes.HWND(hwnd))
-            and bool(self._u32.IsZoomed(wintypes.HWND(hwnd)))
+            and not self._u32.IsIconic(h_wnd)
+            and bool(self._u32.IsZoomed(h_wnd))
         ):
             return True
 
         try:
+            if self._u32.IsIconic(h_wnd):
+                self._u32.ShowWindow(h_wnd, SW_RESTORE)
+                time.sleep(0.08)
+
             self.ensure_maximized(hwnd)
             if not self.is_foe_foreground(hwnd):
                 fg = self._u32.GetForegroundWindow()
-                cur_tid = self._k32.GetCurrentThreadId()
-                fg_tid = self._u32.GetWindowThreadProcessId(wintypes.HWND(fg), None) if fg else 0
+                cur_tid = int(self._k32.GetCurrentThreadId() or 0)
+                fg_tid = int(self._u32.GetWindowThreadProcessId(fg, None) or 0) if fg else 0
+                tgt_tid = int(self._u32.GetWindowThreadProcessId(h_wnd, None) or 0)
 
-                attached = False
+                # Odemceni Windows 11 ForegroundLockTimeout pro proces startovany schovany v Tray (--tray)
+                self._send_vk(VK_UNASSIGNED_WAKE, key_up=False)
+                self._send_vk(VK_UNASSIGNED_WAKE, key_up=True)
+                if not (self._u32.GetAsyncKeyState(VK_MENU) & 0x8000):
+                    self._send_vk(VK_MENU, key_up=True)
+
+                att_fg = False
+                att_tgt = False
                 if fg_tid and fg_tid != cur_tid:
-                    attached = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
+                    att_fg = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
+                if tgt_tid and tgt_tid not in (cur_tid, fg_tid):
+                    att_tgt = bool(self._u32.AttachThreadInput(cur_tid, tgt_tid, True))
                 try:
-                    self._u32.BringWindowToTop(wintypes.HWND(hwnd))
-                    self._u32.SetForegroundWindow(wintypes.HWND(hwnd))
+                    self._u32.SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, ctypes.c_void_p(0), 0)
+                    self._u32.BringWindowToTop(h_wnd)
+                    self._u32.SetForegroundWindow(h_wnd)
+                    if not self.is_foe_foreground(hwnd):
+                        self._u32.SwitchToThisWindow(h_wnd, True)
                 finally:
-                    if attached:
+                    if att_tgt:
+                        self._u32.AttachThreadInput(cur_tid, tgt_tid, False)
+                    if att_fg:
                         self._u32.AttachThreadInput(cur_tid, fg_tid, False)
-                time.sleep(0.06)
+
+                time.sleep(0.05)
+                if not self.is_foe_foreground(hwnd):
+                    swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+                    self._u32.SetWindowPos(h_wnd, wintypes.HWND(-1), 0, 0, 0, 0, swp_flags)
+                    self._u32.SetWindowPos(h_wnd, wintypes.HWND(-2), 0, 0, 0, 0, swp_flags)
+                    self._u32.BringWindowToTop(h_wnd)
+                    self._u32.SetForegroundWindow(h_wnd)
+                    time.sleep(0.05)
+
             self.ensure_maximized(hwnd)
         except Exception:
             pass
