@@ -43,6 +43,8 @@ MONITOR_DEFAULTTONEAREST = 2
 HWND_BROADCAST = 0xFFFF
 WM_SYSCOMMAND = 0x0112
 SC_MONITORPOWER = 0xF170
+SC_RESTORE = 0xF120
+ASFW_ANY = 0xFFFFFFFF
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -145,6 +147,19 @@ class Win32Controller:
             self._u32.IsZoomed.restype = wintypes.BOOL
             self._u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
             self._u32.ShowWindow.restype = wintypes.BOOL
+            self._u32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+            self._u32.ShowWindowAsync.restype = wintypes.BOOL
+            self._u32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+            self._u32.AllowSetForegroundWindow.restype = wintypes.BOOL
+            self._u32.GetShellWindow.argtypes = []
+            self._u32.GetShellWindow.restype = wintypes.HWND
+            self._u32.PostMessageW.argtypes = [
+                wintypes.HWND,
+                ctypes.c_uint,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            self._u32.PostMessageW.restype = wintypes.BOOL
             self._u32.BringWindowToTop.argtypes = [wintypes.HWND]
             self._u32.BringWindowToTop.restype = wintypes.BOOL
             self._u32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -443,6 +458,29 @@ class Win32Controller:
             return False
         return int(self._u32.GetForegroundWindow() or 0) == int(hwnd)
 
+    def is_window_minimized(self, hwnd: int) -> bool:
+        if not IS_WIN or not hwnd:
+            return False
+        h_wnd = wintypes.HWND(int(hwnd))
+        return bool(self._u32.IsWindow(h_wnd) and self._u32.IsIconic(h_wnd))
+
+    def _send_alt_tap_atomic(self) -> None:
+        """Atomicky tap klavesy Alt v jednom SendInput(2) poli pro odemceni Windows 11 ForegroundLockTimeout z --tray."""
+        if not IS_WIN or (self._u32.GetAsyncKeyState(VK_MENU) & 0x8000):
+            return
+        arr_type = INPUT * 2
+        arr = arr_type()
+        scan = self._u32.MapVirtualKeyW(VK_MENU, 0)
+        arr[0].type = INPUT_KEYBOARD
+        arr[0].u.ki.wVk = VK_MENU
+        arr[0].u.ki.wScan = scan
+        arr[0].u.ki.dwFlags = 0
+        arr[1].type = INPUT_KEYBOARD
+        arr[1].u.ki.wVk = VK_MENU
+        arr[1].u.ki.wScan = scan
+        arr[1].u.ki.dwFlags = KEYEVENTF_KEYUP
+        self._u32.SendInput(2, arr, ctypes.sizeof(INPUT))
+
     def get_monitor_rect(self, hwnd: int = 0) -> tuple[int, int, int, int]:
         """Vrati (mon_x, mon_y, mon_w, mon_h) monitoru, na kterem lezi okno FoE."""
         if not IS_WIN:
@@ -508,54 +546,59 @@ class Win32Controller:
             return True
 
         try:
+            was_iconic = bool(self._u32.IsIconic(h_wnd))
+            fg = self._u32.GetForegroundWindow() or self._u32.GetShellWindow()
+            cur_tid = int(self._k32.GetCurrentThreadId() or 0)
+            fg_tid = int(self._u32.GetWindowThreadProcessId(fg, None) or 0) if fg else 0
+            tgt_tid = int(self._u32.GetWindowThreadProcessId(h_wnd, None) or 0)
+
+            # Odemknout Windows 11 ForegroundLockTimeout PRED volanim ShowWindow(SW_RESTORE), jinak OS jen rozblika ikonu na liste
+            try:
+                self._u32.AllowSetForegroundWindow(ASFW_ANY)
+            except Exception:
+                pass
+            self._send_alt_tap_atomic()
+
+            att_fg = False
+            att_tgt = False
+            if fg_tid and fg_tid != cur_tid:
+                att_fg = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
+            if tgt_tid and tgt_tid not in (cur_tid, fg_tid):
+                att_tgt = bool(self._u32.AttachThreadInput(cur_tid, tgt_tid, True))
+            try:
+                self._u32.SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, ctypes.c_void_p(0), 0)
+                if self._u32.IsIconic(h_wnd):
+                    self._u32.ShowWindow(h_wnd, SW_RESTORE)
+                self._u32.BringWindowToTop(h_wnd)
+                self._u32.SetForegroundWindow(h_wnd)
+                if was_iconic or not self.is_foe_foreground(hwnd):
+                    self._u32.SwitchToThisWindow(h_wnd, True)
+            finally:
+                if att_tgt:
+                    self._u32.AttachThreadInput(cur_tid, tgt_tid, False)
+                if att_fg:
+                    self._u32.AttachThreadInput(cur_tid, fg_tid, False)
+
+            time.sleep(0.11 if was_iconic else 0.05)
             if self._u32.IsIconic(h_wnd):
-                self._u32.ShowWindow(h_wnd, SW_RESTORE)
-                time.sleep(0.08)
+                self._u32.ShowWindowAsync(h_wnd, SW_RESTORE)
+                self._u32.PostMessageW(h_wnd, WM_SYSCOMMAND, SC_RESTORE, 0)
+                time.sleep(0.10)
 
-            self.ensure_maximized(hwnd)
             if not self.is_foe_foreground(hwnd):
-                fg = self._u32.GetForegroundWindow()
-                cur_tid = int(self._k32.GetCurrentThreadId() or 0)
-                fg_tid = int(self._u32.GetWindowThreadProcessId(fg, None) or 0) if fg else 0
-                tgt_tid = int(self._u32.GetWindowThreadProcessId(h_wnd, None) or 0)
-
-                # Odemceni Windows 11 ForegroundLockTimeout pro proces startovany schovany v Tray (--tray)
-                self._send_vk(VK_UNASSIGNED_WAKE, key_up=False)
-                self._send_vk(VK_UNASSIGNED_WAKE, key_up=True)
-                if not (self._u32.GetAsyncKeyState(VK_MENU) & 0x8000):
-                    self._send_vk(VK_MENU, key_up=True)
-
-                att_fg = False
-                att_tgt = False
-                if fg_tid and fg_tid != cur_tid:
-                    att_fg = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
-                if tgt_tid and tgt_tid not in (cur_tid, fg_tid):
-                    att_tgt = bool(self._u32.AttachThreadInput(cur_tid, tgt_tid, True))
-                try:
-                    self._u32.SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, ctypes.c_void_p(0), 0)
-                    self._u32.BringWindowToTop(h_wnd)
-                    self._u32.SetForegroundWindow(h_wnd)
-                    if not self.is_foe_foreground(hwnd):
-                        self._u32.SwitchToThisWindow(h_wnd, True)
-                finally:
-                    if att_tgt:
-                        self._u32.AttachThreadInput(cur_tid, tgt_tid, False)
-                    if att_fg:
-                        self._u32.AttachThreadInput(cur_tid, fg_tid, False)
-
+                self._send_alt_tap_atomic()
+                swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+                self._u32.SetWindowPos(h_wnd, wintypes.HWND(-1), 0, 0, 0, 0, swp_flags)
+                self._u32.SetWindowPos(h_wnd, wintypes.HWND(-2), 0, 0, 0, 0, swp_flags)
+                self._u32.SwitchToThisWindow(h_wnd, True)
+                self._u32.BringWindowToTop(h_wnd)
+                self._u32.SetForegroundWindow(h_wnd)
                 time.sleep(0.05)
-                if not self.is_foe_foreground(hwnd):
-                    swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
-                    self._u32.SetWindowPos(h_wnd, wintypes.HWND(-1), 0, 0, 0, 0, swp_flags)
-                    self._u32.SetWindowPos(h_wnd, wintypes.HWND(-2), 0, 0, 0, 0, swp_flags)
-                    self._u32.BringWindowToTop(h_wnd)
-                    self._u32.SetForegroundWindow(h_wnd)
-                    time.sleep(0.05)
 
             self.ensure_maximized(hwnd)
         except Exception:
             pass
-        return self.is_foe_foreground(hwnd)
+        return self.is_foe_foreground(hwnd) and not bool(self._u32.IsIconic(h_wnd))
 
     def minimize_window(self, hwnd: int) -> None:
         if IS_WIN and hwnd and self._u32.IsWindow(wintypes.HWND(hwnd)):

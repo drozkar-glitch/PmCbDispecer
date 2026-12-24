@@ -23,6 +23,7 @@ from src.autopilot_actions import (
     FIGHT_Y2,
 )
 from src.app_updater import get_current_version_info
+from src.browser_watchdog import get_system_idle_seconds
 from src.multiworld_scheduler import MultiWorldScheduler
 from src.win32_input import IS_WIN, Win32Controller
 from src.win32_pixels import ScreenScanner
@@ -102,6 +103,10 @@ class AutopilotEngine(AutopilotActionsMixin):
         self._worlds_telemetry_at: dict[str, float] = {}
         self._last_raw_fights_by_tab: dict[str, int] = {}
         self._world_gg_tab: dict[str, tuple[str, float]] = {}
+        self._world_armed_at: dict[str, tuple[float, bool]] = {}
+        self._world_left_cb_at: dict[str, float] = {}
+        self._world_auto_enter_at: dict[str, float] = {}
+        self._world_auto_enter_fails: dict[str, int] = {}
         self._pending_browser_patch: dict[str, Any] = {}
         self._pending_patches_by_world: dict[str, dict[str, Any]] = {}
         self._wol_info: dict[str, Any] = {
@@ -630,6 +635,13 @@ class AutopilotEngine(AutopilotActionsMixin):
             enriched["worldLetter"] = w_ltr
             if not enriched.get("worldLabel"):
                 enriched["worldLabel"] = get_world_spec(w_ltr)["title"]
+            prev_w_tel = self._worlds_telemetry.get(w_ltr)
+            prev_w_map = str(prev_w_tel.get("activeMap") or "").strip() if prev_w_tel else ""
+            if in_map == "gg":
+                self._world_left_cb_at.pop(w_ltr, None)
+                self._world_auto_enter_fails.pop(w_ltr, None)
+            elif prev_w_map == "gg" and in_map and in_map != "gg":
+                self._world_left_cb_at[w_ltr] = time.monotonic()
             fight_sync_patch = self._reconcile_world_fights_locked(w_ltr, enriched)
             self._worlds_telemetry[w_ltr] = enriched
             self._worlds_telemetry_at[w_ltr] = now
@@ -953,6 +965,87 @@ class AutopilotEngine(AutopilotActionsMixin):
         """Cteni aktualniho povelu uvnitr dilcich akci (vcetne okamziteho preruseni pri priorite Sveta H)."""
         return self.scheduler.resolve_step_command(in_action_step=True)
 
+    def note_world_armed(self, world: str, immediate_user: bool = True) -> None:
+        ltr = normalize_world_letter(world, self.active_world)
+        with self._lock:
+            self._world_armed_at[ltr] = (time.monotonic(), bool(immediate_user))
+            self._world_auto_enter_fails.pop(ltr, None)
+            if immediate_user:
+                self._world_auto_enter_at.pop(ltr, None)
+
+    def should_auto_enter_cb_now(self, world: str | None = None) -> bool:
+        """Rozhodne, zda hlidany svet lezici ve meste (WAIT:MIMO_CB) ma Dispecer automaticky prepnout do mapy CB."""
+        if not self.auto_toggle or self._cb_nav_busy or self._cb_calib_busy:
+            return False
+        ki = getattr(self, "ki", None)
+        if ki is not None and getattr(ki, "active", False):
+            return False
+        cbt = getattr(self, "cb_trial", None)
+        if cbt is not None and (getattr(cbt, "armed", False) or getattr(cbt, "_next_day_busy", False)):
+            return False
+        wd = getattr(self, "watchdog", None)
+        if wd is not None and bool(wd.get_status_dict().get("restarting")):
+            return False
+
+        ltr = self.resolve_world(world)
+        if not self.scheduler.is_world_watched(ltr):
+            return False
+
+        mono = time.monotonic()
+        with self._lock:
+            fails = int(self._world_auto_enter_fails.get(ltr, 0))
+            last_try = float(self._world_auto_enter_at.get(ltr, 0.0))
+            arm_mono, arm_immediate = self._world_armed_at.get(ltr, (0.0, False))
+            left_mono = float(self._world_left_cb_at.get(ltr, 0.0))
+
+        cooldown = 15.0 if fails == 0 else (35.0 if fails == 1 else (75.0 if fails == 2 else 180.0))
+        if last_try > 0.0 and (mono - last_try) < cooldown:
+            return False
+
+        # Pokud uzivatel prave zapnul F9 u sveta ve meste / minimalizovaneho, vstoupit do CB ihned
+        if arm_immediate and fails == 0 and 0.45 <= (mono - arm_mono) <= 14.0 and left_mono <= arm_mono:
+            return True
+
+        if left_mono > 0.0 and (mono - left_mono) < 18.0:
+            return False
+        if self.ctrl.is_lbutton_pressed() or get_system_idle_seconds() < 15:
+            return False
+        return True
+
+    def _auto_enter_cb_from_city_step(
+        self, world: str, hwnd: int, urgent: bool, target_hint: str = ""
+    ) -> None:
+        ltr = self.resolve_world(world)
+        spec = get_world_spec(ltr)
+        mono = time.monotonic()
+        with self._lock:
+            self._world_auto_enter_at[ltr] = mono
+            arm_mono, _ = self._world_armed_at.get(ltr, (0.0, False))
+            self._world_armed_at[ltr] = (arm_mono, False)
+
+        if urgent:
+            t_lbl = f" ({target_hint})" if target_hint else ""
+            self.log(f"⚡ Terč v CB{t_lbl} — probouzím {spec['title']} a přepínám z města do mapy CB...")
+        else:
+            self.log(f"⚔️ {spec['title']} má zapnuté F9 mimo mapu CB — otevírám Cechovní bitvy z města...")
+
+        res = self.enter_cb_from_city(ltr)
+        if res in ("entered_cb", "already_in_cb"):
+            with self._lock:
+                self._world_auto_enter_fails.pop(ltr, None)
+                self._world_left_cb_at.pop(ltr, None)
+            time.sleep(0.85)
+            cur_h = self.ctrl.find_foe_window(ltr)[0] or hwnd
+            if cur_h and self.ctrl.is_foe_foreground(cur_h):
+                self._sync_monitor_for_hwnd(cur_h)
+                self.invalidate_camera_state()
+                self.close_any_center_dialogs(3)
+                self.zoom_out_map()
+                self.move_camera_to_stop("LT")
+        else:
+            with self._lock:
+                self._world_auto_enter_fails[ltr] = int(self._world_auto_enter_fails.get(ltr, 0)) + 1
+
     def _ensure_foe_active(self, hwnd: int, reason: str) -> bool:
         if not hwnd:
             return False
@@ -1008,9 +1101,20 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self.last_helper_cmd = cmd
                     time.sleep(0.14)
                     continue
+                if cmd.startswith("ENTER_CB:"):
+                    self.ctrl.release_r()
+                    self.invalidate_camera_state()
+                    exec_w = self.scheduler.exec_world or self.active_world
+                    hint = cmd.split(":", 1)[1] if ":" in cmd else ""
+                    self._auto_enter_cb_from_city_step(exec_w, hwnd, urgent=True, target_hint=hint)
+                    time.sleep(0.18)
+                    continue
                 if cmd == "WAIT:MIMO_CB":
                     self.ctrl.release_r()
                     self.invalidate_camera_state()
+                    exec_w = self.scheduler.exec_world or self.active_world
+                    if self.should_auto_enter_cb_now(exec_w):
+                        self._auto_enter_cb_from_city_step(exec_w, hwnd, urgent=False)
                     time.sleep(0.15)
                     continue
                 if not cmd.startswith("NEXT:"):

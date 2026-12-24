@@ -158,6 +158,9 @@ class MultiWorldScheduler:
         if wake_display:
             self.engine.ctrl.wake_displays()
         self.engine.ctrl.enable_wake_lock()
+        is_user_arm = not str(source or "").startswith("Obnova")
+        if hasattr(self.engine, "note_world_armed"):
+            self.engine.note_world_armed(ltr, immediate_user=is_user_arm)
         if freshly_selected_exec:
             self.engine.was_in_fight = False
             self.engine.invalidate_camera_state()
@@ -222,34 +225,38 @@ class MultiWorldScheduler:
         bridge_fresh = tel_age < 3.4
         tel_cmd = str(tel.get("cmd") or "") if bridge_fresh else ""
 
-        # Podrzet znamy cas odemceni sektoru i u minimalizovaneho/zakryteho okna Chrome na pozadi
-        in_gg_bg = bool(
+        # Podrzet znamy cas odemceni sektoru i u minimalizovaneho/zakryteho okna Chrome nebo pri docasnem pobytu ve meste
+        has_known_map = bool(str(tel.get("mapId") or "").strip())
+        keep_known_unlock = bool(
             hwnd
             and tel_age < 900.0
-            and str(tel.get("activeMap") or "") == "gg"
-            and title_cmd != "WAIT:MIMO_CB"
+            and (str(tel.get("activeMap") or "") == "gg" or has_known_map)
             and not title_cmd.startswith("STOP:")
         )
-        raw_next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if (bridge_fresh or in_gg_bg) else 0.0
+        raw_next_unlock = float(tel.get("nextUnlockEpochSec") or 0.0) if (bridge_fresh or keep_known_unlock) else 0.0
         if raw_next_unlock > now_epoch:
             unlock_in = raw_next_unlock - now_epoch
-        elif raw_next_unlock > 0.0 and (now_epoch - raw_next_unlock) <= 25.0 and not bridge_fresh:
-            # Sektor se prave odemkl, zatimco byl Chrome na pozadi uspany -> okamzite vzbudit okno!
+        elif raw_next_unlock > 0.0 and (now_epoch - raw_next_unlock) <= 25.0 and (not bridge_fresh or str(tel.get("activeMap") or "") != "gg"):
+            # Sektor se prave odemkl, zatimco byl Chrome na pozadi uspany nebo ve meste -> okamzite vzbudit okno!
             unlock_in = 0.05
         else:
             unlock_in = 999999.0
 
         cmd = tel_cmd or (title_cmd if hwnd else "")
-        return hwnd, cmd, unlock_in, (bridge_fresh or in_gg_bg)
+        if cmd == "WAIT:MIMO_CB" and 0.0 < unlock_in <= 15.0:
+            cmd = "ENTER_CB:TERC"
+        return hwnd, cmd, unlock_in, (bridge_fresh or keep_known_unlock)
 
     @staticmethod
     def _is_h_demanding_preemption(h_cmd: str, h_unlock_in: float) -> bool:
-        if h_cmd.startswith(("FIGHT:", "OPEN:", "PREP:")):
+        if h_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:")):
             return True
         return 0.0 < h_unlock_in <= H_PREEMPT_UNLOCK_LEAD_SEC
 
     def _has_active_work(self, world: str, cmd: str) -> bool:
-        if cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:")):
+        if cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:", "BUILD:")):
+            return True
+        if cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(world):
             return True
         if world == self.exec_world and (cmd.startswith("NEXT:") or self.engine.was_in_fight):
             return True
@@ -258,7 +265,7 @@ class MultiWorldScheduler:
     def _work_rank(self, world: str, cmd: str, unlock_in: float) -> tuple[int, int, float, str]:
         if cmd.startswith("FIGHT:"):
             tier = 0
-        elif cmd.startswith("OPEN:"):
+        elif cmd.startswith(("OPEN:", "ENTER_CB:")):
             tier = 1
         elif cmd.startswith("PREP:"):
             tier = 2
@@ -268,6 +275,8 @@ class MultiWorldScheduler:
             tier = 4
         elif 0.0 < unlock_in <= SECONDARY_WAKE_LEAD_SEC:
             tier = 5
+        elif cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(world):
+            tier = 6
         else:
             tier = 9
         sticky = 0 if world == self.exec_world else 1
@@ -416,10 +425,18 @@ class MultiWorldScheduler:
             h_urgent = self._is_h_demanding_preemption(h_cmd, h_unl) or (
                 self.exec_world == "H" and (h_cmd.startswith(("NEXT:", "BUILD:")) or self.engine.was_in_fight)
             )
+            h_needs_city_entry = bool(
+                h_cmd == "WAIT:MIMO_CB"
+                and hasattr(self.engine, "should_auto_enter_cb_now")
+                and self.engine.should_auto_enter_cb_now("H")
+            )
             sec_worlds = [w for w in watched if w != "H"]
             sec_active = [w for w in sec_worlds if self._has_active_work(w, states[w][1])]
+            sec_urgent_combat = any(
+                states[w][1].startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:")) for w in sec_worlds
+            )
 
-            if h_urgent:
+            if h_urgent or (h_needs_city_entry and not sec_urgent_combat):
                 chosen_w = "H"
                 self.idle_since = 0.0
             elif h_cmd.startswith("BUILD:") and not sec_active:
@@ -470,7 +487,11 @@ class MultiWorldScheduler:
                 self.engine._set_active_world_quiet(chosen_w)
 
         c_hwnd, c_cmd, c_unl, c_fresh = states[chosen_w]
-        needs_win = c_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:")) or (0.0 < c_unl <= SECONDARY_WAKE_LEAD_SEC)
+        needs_win = (
+            c_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:", "BUILD:"))
+            or (0.0 < c_unl <= SECONDARY_WAKE_LEAD_SEC)
+            or (c_cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(chosen_w))
+        )
         if not c_hwnd and c_fresh and needs_win:
             if (mono - self.last_tab_switch_at.get(chosen_w, 0.0)) >= TAB_SWITCH_COOLDOWN_SEC:
                 self.last_tab_switch_at[chosen_w] = mono
