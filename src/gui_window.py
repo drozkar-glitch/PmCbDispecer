@@ -23,6 +23,7 @@ from src.app_updater import (
     download_update_installer,
     get_current_version_info,
     launch_silent_update_and_relaunch,
+    sync_windows_autostart,
 )
 from src.forge_hammer_sync import sync_forge_hammer_modules
 from src.worlds_meta import FOE_WORLDS, get_world_spec
@@ -426,6 +427,11 @@ class DispecerMainWindow(QMainWindow):
         self.chk_min_after.toggled.connect(self._save_local_opts)
         cfg_lay.addWidget(self.chk_min_after)
 
+        self.chk_autostart = QCheckBox("Spouštět automaticky po restartu Windows 11 (schované v liště u hodin)")
+        self.chk_autostart.setChecked(bool(self.engine.config.get("autostart_windows", True)))
+        self.chk_autostart.toggled.connect(self._save_local_opts)
+        cfg_lay.addWidget(self.chk_autostart)
+
         lim_row = QHBoxLayout()
         lim_row.addWidget(QLabel("Postih %:"))
         self.sp_pen = QSpinBox()
@@ -659,7 +665,17 @@ class DispecerMainWindow(QMainWindow):
     def _save_local_opts(self) -> None:
         self.engine.config["auto_wake_browser"] = self.chk_wake.isChecked()
         self.engine.config["auto_minimize_after_fight"] = self.chk_min_after.isChecked()
+        want_auto = self.chk_autostart.isChecked()
+        prev_auto = bool(self.engine.config.get("autostart_windows", True))
+        self.engine.config["autostart_windows"] = want_auto
         self.engine.save_config()
+        if want_auto != prev_auto:
+            sync_windows_autostart(want_auto)
+            self.engine.log(
+                "Spouštění po restartu Windows 11 ZAPNUTO (v liště u hodin)"
+                if want_auto
+                else "Spouštění po restartu Windows 11 VYPNUTO"
+            )
 
     def _toggle_browser_mode(self) -> None:
         self.engine.queue_browser_patch({"fightUnmarked": not bool(self.engine.telemetry.get("fightUnmarked"))})
@@ -921,6 +937,11 @@ class DispecerMainWindow(QMainWindow):
             self.btn_update.style().polish(self.btn_update)
 
     def _on_tray_update_clicked(self) -> None:
+        if self._update_busy:
+            return
+        if self._pending_update is not None:
+            self._start_update_download(self._pending_update)
+            return
         self.restore_from_tray()
         self._on_btn_update_clicked()
 
@@ -1098,10 +1119,14 @@ class DispecerMainWindow(QMainWindow):
         installer_path = str(dl_res.get("installer_path") or "")
         latest_v = str(dl_res.get("latest_version") or "")
         self.btn_update.setText("🚀 Instaluji a restartuji…")
-        self.engine.log(f"✅ SHA-256 ověřeno — spouštím tichou instalaci v{latest_v} a restart programu…")
+        self.engine.log(f"✅ SHA-256 ověřeno — spouštím tichou instalaci v{latest_v} a restart do lišty u hodin…")
+        self.engine.config["just_updated_to"] = latest_v
+        self.engine.save_config()
 
         ok_launch, launch_err = launch_silent_update_and_relaunch(installer_path)
         if not ok_launch:
+            self.engine.config.pop("just_updated_to", None)
+            self.engine.save_config()
             self._update_busy = False
             self.btn_update.setEnabled(True)
             self.btn_update.setText(f"🟢 Je dostupná nová verze ({latest_v}) — Aktualizovat")

@@ -256,6 +256,16 @@ jobs:
                           uk.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                       }
                   }
+                  try {
+                      string cfgFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppMeta.AppName, "config.json");
+                      bool autoOn = !File.Exists(cfgFile) || File.ReadAllText(cfgFile).IndexOf("\"autostart_windows\": false", StringComparison.OrdinalIgnoreCase) < 0;
+                      using (RegistryKey rk = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run")) {
+                          if (rk != null) {
+                              if (autoOn) rk.SetValue(AppMeta.AppName, "\"" + exePath + "\" --tray");
+                              else rk.DeleteValue(AppMeta.AppName, false);
+                          }
+                      }
+                  } catch { }
                   if (makeAssoc && !string.IsNullOrEmpty(AppMeta.AssocExt)) {
                       string ext = AppMeta.AssocExt;
                       string progId = AppMeta.AppName + ext;
@@ -283,6 +293,7 @@ jobs:
                   try { if (File.Exists(startLnk)) File.Delete(startLnk); } catch { }
                   try { if (File.Exists(deskLnk)) File.Delete(deskLnk); } catch { }
                   try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppMeta.AppGuid, false); } catch { }
+                  try { using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true)) { if (rk != null) rk.DeleteValue(AppMeta.AppName, false); } } catch { }
                   if (!string.IsNullOrEmpty(AppMeta.AssocExt)) {
                       string ext = AppMeta.AssocExt;
                       string progId = AppMeta.AppName + ext;
@@ -340,7 +351,7 @@ jobs:
                       if (relaunch) {
                           string exeToRun = Path.Combine(silentDir, AppMeta.AppName + ".exe");
                           if (File.Exists(exeToRun)) {
-                              try { Process.Start(new ProcessStartInfo { FileName = exeToRun, WorkingDirectory = silentDir, UseShellExecute = true }); } catch { }
+                              try { Process.Start(new ProcessStartInfo { FileName = exeToRun, Arguments = "--tray", WorkingDirectory = silentDir, UseShellExecute = true }); } catch { }
                           }
                       }
                       return;

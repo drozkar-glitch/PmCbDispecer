@@ -57,11 +57,19 @@ def ensure_app_icon_path() -> str:
 
 
 def main() -> int:
+    app_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    try:
+        os.chdir(app_dir)
+    except OSError:
+        pass
+
     enable_per_monitor_dpi_awareness()
 
+    from PyQt6.QtCore import QTimer
     from PyQt6.QtGui import QIcon
-    from PyQt6.QtWidgets import QApplication, QMessageBox
+    from PyQt6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
+    from src.app_updater import sync_windows_autostart
     from src.autopilot_engine import AutopilotEngine
     from src.browser_watchdog import BrowserWatchdog
     from src.cb_trial_starter import CbTrialStarter
@@ -80,6 +88,14 @@ def main() -> int:
         app.setWindowIcon(app_icon)
 
     engine = AutopilotEngine()
+    if "autostart_windows" not in engine.config:
+        engine.config["autostart_windows"] = True
+        engine.save_config()
+    sync_windows_autostart(bool(engine.config.get("autostart_windows", True)))
+    just_updated_ver = str(engine.config.pop("just_updated_to", "") or "").strip()
+    if just_updated_ver:
+        engine.save_config()
+
     watchdog = BrowserWatchdog(engine)
     ki_auto = KiAutopilot(engine)
     cb_trial = CbTrialStarter(engine)
@@ -111,7 +127,22 @@ def main() -> int:
     cb_trial.start()
 
     win = DispecerMainWindow(engine, server, app_icon)
-    win.show()
+    if "--show" in sys.argv:
+        win.show()
+    elif just_updated_ver:
+        QTimer.singleShot(
+            900,
+            lambda: (
+                win.tray.showMessage(
+                    f"PM CB Dispečer aktualizován (v{just_updated_ver})",
+                    "Nová verze běží schovaná na pozadí v liště u hodin.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    2800,
+                )
+                if win.tray.isVisible()
+                else None
+            ),
+        )
 
     exit_code = app.exec()
     cb_trial.shutdown()

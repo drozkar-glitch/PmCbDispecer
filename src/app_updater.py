@@ -21,6 +21,8 @@ CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0
 DEFAULT_GITHUB_REPO = "drozkar-glitch/PmCbDispecer"
 RELEASE_TAG = "exe-latest"
 USER_AGENT = "PmCbDispecer-Updater/1.0"
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "PmCbDispecer"
 
 _CACHED_GIT_TOKEN: str | None = None
 
@@ -426,6 +428,41 @@ def download_update_installer(
             pass
 
     return {"ok": True, "installer_path": dst_path, "sha256": actual_sha}
+
+
+def _resolve_installed_exe_path() -> str:
+    """Najde cestu k nainstalovanemu PmCbDispecer.exe (nikdy nevrati python.exe ve vyvojovem rezimu)."""
+    if getattr(sys, "frozen", False) and os.path.isfile(sys.executable):
+        return os.path.abspath(sys.executable)
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    cand = os.path.join(base, "Programs", "PmCbDispecer", "PmCbDispecer.exe")
+    if os.path.isfile(cand):
+        return os.path.abspath(cand)
+    return ""
+
+
+def sync_windows_autostart(enabled: bool) -> bool:
+    """Zaregistruje nebo odebere automaticke spusteni PmCbDispecera po prihlaseni do Windows 11 (schovane v Tray)."""
+    if not IS_WIN:
+        return False
+    try:
+        import winreg
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH) as key:
+            if enabled:
+                exe_path = _resolve_installed_exe_path()
+                if not exe_path:
+                    return False
+                cmd_val = f'"{exe_path}" --tray'
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, cmd_val)
+                return True
+            try:
+                winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+            return True
+    except Exception:
+        return False
 
 
 def launch_silent_update_and_relaunch(installer_path: str) -> tuple[bool, str]:
