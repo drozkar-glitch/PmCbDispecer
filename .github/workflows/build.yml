@@ -40,6 +40,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_FULL: ${{ github.repository }}
           RUN_NUM: ${{ github.run_number }}
+          WIN_CSC_PFX_B64: ${{ secrets.WIN_CSC_PFX_B64 }}
+          WIN_CSC_PASSWORD: ${{ secrets.WIN_CSC_PASSWORD }}
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
@@ -307,10 +309,42 @@ jobs:
               [STAThread]
               public static void Main(string[] args) {
                   bool silent = false;
-                  for (int i = 0; i < args.Length; i++) { if (args[i] == "--silent" || args[i] == "/S") silent = true; }
+                  bool relaunch = false;
+                  int waitPid = 0;
+                  for (int i = 0; i < args.Length; i++) {
+                      string a = args[i] ?? "";
+                      if (a == "--silent" || a == "/S") silent = true;
+                      else if (a == "--relaunch") relaunch = true;
+                      else if (a.StartsWith("--wait-pid=", StringComparison.OrdinalIgnoreCase)) {
+                          int.TryParse(a.Substring(11), out waitPid);
+                      }
+                  }
                   string defaultDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", AppMeta.AppName);
           #if INSTALLER
-                  if (silent) { PerformInstall(defaultDir, true, true, delegate(int p, string t, string s) { }); return; }
+                  if (silent) {
+                      if (waitPid > 0) {
+                          try { Process wp = Process.GetProcessById(waitPid); wp.WaitForExit(4500); } catch { }
+                      }
+                      string silentDir = defaultDir;
+                      try {
+                          using (RegistryKey uk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppMeta.AppGuid)) {
+                              if (uk != null) {
+                                  string prevLoc = uk.GetValue("InstallLocation") as string;
+                                  if (!string.IsNullOrWhiteSpace(prevLoc)) silentDir = prevLoc;
+                              }
+                          }
+                      } catch { }
+                      string deskCheck = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppMeta.AppName + ".lnk");
+                      bool hadDesktop = !Directory.Exists(silentDir) || File.Exists(deskCheck);
+                      PerformInstall(silentDir, hadDesktop, true, delegate(int p, string t, string s) { });
+                      if (relaunch) {
+                          string exeToRun = Path.Combine(silentDir, AppMeta.AppName + ".exe");
+                          if (File.Exists(exeToRun)) {
+                              try { Process.Start(new ProcessStartInfo { FileName = exeToRun, WorkingDirectory = silentDir, UseShellExecute = true }); } catch { }
+                          }
+                      }
+                      return;
+                  }
           #else
                   string uninstDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
                   if (silent) {
@@ -572,7 +606,7 @@ jobs:
           }
           '@ | Set-Content -Path 'build_win/FluentSetup.cs' -Encoding UTF8
           @'
-          import os, sys, re, glob, json, uuid, shutil, zipfile, hashlib, subprocess, urllib.request, urllib.parse
+          import os, sys, re, glob, json, uuid, base64, shutil, zipfile, hashlib, subprocess, urllib.request, urllib.parse
           from PIL import Image, ImageDraw
 
           app_name = os.environ.get('APP_NAME', 'WinApp').strip()
@@ -582,6 +616,10 @@ jobs:
           build_num = int(os.environ.get('RUN_NUM', '1') or '1') + 100
           os.makedirs('build_win', exist_ok=True)
           os.makedirs('out_exe', exist_ok=True)
+          os.makedirs('assets', exist_ok=True)
+          open('assets/build_version.json', 'w', encoding='utf-8').write(
+              json.dumps({'app_name': app_name, 'version': app_ver, 'build_number': build_num, 'full_version': f'{app_ver}.{build_num}'}, ensure_ascii=False)
+          )
 
           if os.path.isfile('icon_gen.py'):
               subprocess.run([sys.executable, 'icon_gen.py'], check=False)
@@ -651,6 +689,35 @@ jobs:
               if pkg_mod[0] in req_low: cmd.extend(['--collect-all', pkg_mod[1]])
           cmd.append(entry)
           subprocess.run(cmd, check=True)
+
+          csc_b64 = os.environ.get('WIN_CSC_PFX_B64', '').strip()
+          csc_pwd = os.environ.get('WIN_CSC_PASSWORD', '').strip()
+          pfx_temp = os.path.abspath('build_win/_codesign_cert.pfx')
+          signtool_bin = ''
+          if csc_b64 and csc_pwd:
+              st_cands = sorted(glob.glob(r'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe'), reverse=True)
+              if not st_cands:
+                  st_cands = sorted(glob.glob(r'C:\Program Files (x86)\Windows Kits\10\App Certification Kit\signtool.exe'), reverse=True)
+              signtool_bin = st_cands[0] if st_cands else (shutil.which('signtool') or '')
+              if signtool_bin:
+                  open(pfx_temp, 'wb').write(base64.b64decode(re.sub(r'\s+', '', csc_b64)))
+                  print('Authenticode podpis aktivni:', signtool_bin)
+              else:
+                  print('VAROVANI: signtool.exe nebyl nalezen, preskakuji podpis.')
+
+          def sign_exe_if_configured(target_exe):
+              if not (signtool_bin and os.path.isfile(pfx_temp) and os.path.isfile(target_exe)):
+                  return
+              for ts_url in ('http://timestamp.digicert.com', 'http://timestamp.sectigo.com', ''):
+                  s_cmd = [signtool_bin, 'sign', '/f', pfx_temp, '/p', csc_pwd, '/fd', 'SHA256', '/d', app_name]
+                  if ts_url:
+                      s_cmd.extend(['/td', 'SHA256', '/tr', ts_url])
+                  s_cmd.append(target_exe)
+                  r_sig = subprocess.run(s_cmd, capture_output=True)
+                  if r_sig.returncode == 0:
+                      print('Podepsano Authenticode:', os.path.basename(target_exe), ('(' + ts_url + ')' if ts_url else '(bez TS)'))
+                      return
+              print('VAROVANI: Podpis selhal pro', target_exe)
 
           if is_installer:
               csc_cands = [
@@ -724,6 +791,9 @@ jobs:
                   os.path.abspath('build_win/AppMeta.cs'), os.path.abspath('build_win/FluentSetup.cs')
               ], check=True)
 
+              sign_exe_if_configured(os.path.join(abs_onedir, f'{app_name}.exe'))
+              sign_exe_if_configured(uninst_out)
+
               payload_zip = os.path.abspath('build_win/payload.zip')
               print('Balim soubory aplikace do payload.zip...')
               with zipfile.ZipFile(payload_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -740,11 +810,17 @@ jobs:
                   '/d:INSTALLER', f'/out:{final_exe}', f'/resource:{abs_png},icon.png', f'/resource:{payload_zip},payload.zip',
                   os.path.abspath('build_win/AppMeta.cs'), os.path.abspath('build_win/FluentSetup.cs')
               ], check=True)
+              sign_exe_if_configured(final_exe)
           else:
               built_exe = os.path.join('dist', f'{app_name}.exe')
               final_name = f'{app_name}-Portable-{app_ver}.{build_num}.exe'
               final_exe = os.path.join('out_exe', final_name)
               shutil.move(built_exe, final_exe)
+              sign_exe_if_configured(final_exe)
+
+          if os.path.isfile(pfx_temp):
+              try: os.remove(pfx_temp)
+              except OSError: pass
 
           exe_size = os.path.getsize(final_exe)
           h256 = hashlib.sha256()

@@ -22,6 +22,7 @@ from src.autopilot_actions import (
     FIGHT_Y1,
     FIGHT_Y2,
 )
+from src.app_updater import get_current_version_info
 from src.multiworld_scheduler import MultiWorldScheduler
 from src.win32_input import IS_WIN, Win32Controller
 from src.win32_pixels import ScreenScanner
@@ -148,6 +149,12 @@ class AutopilotEngine(AutopilotActionsMixin):
             defaults["daily_fights_v2_by_world"] = {}
         if not isinstance(defaults.get("season_fights_by_world"), dict):
             defaults["season_fights_by_world"] = {}
+        if not isinstance(defaults.get("season_fights_day_by_world"), dict):
+            defaults["season_fights_day_by_world"] = {}
+        if not isinstance(defaults.get("day_start_season_by_world"), dict):
+            defaults["day_start_season_by_world"] = {}
+        if not isinstance(defaults.get("manual_fights_stamp_by_world"), dict):
+            defaults["manual_fights_stamp_by_world"] = {}
         return defaults
 
     def save_config(self) -> None:
@@ -401,8 +408,19 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.log(f"Oteviram {spec['title']} ({spec['czCode']}) v novem okne Chrome")
         return "launched"
 
-    def _reconcile_world_fights_locked(self, w_ltr: str, enriched: dict[str, Any]) -> None:
-        """Udrzuje denni i sezonni pocet boju s presnym pulnocnim nulovanim a ochranou proti 2 zalozkam i restartu Chrome."""
+    @staticmethod
+    def _day_key_diff_days(older_day: str, newer_day: str) -> int:
+        try:
+            import datetime as _dt
+
+            d1 = _dt.date.fromisoformat(str(older_day or "").strip())
+            d2 = _dt.date.fromisoformat(str(newer_day or "").strip())
+            return (d2 - d1).days
+        except Exception:
+            return 999
+
+    def _reconcile_world_fights_locked(self, w_ltr: str, enriched: dict[str, Any]) -> dict[str, Any]:
+        """Udrzuje denni i sezonni pocet boju s presnym pulnocnim nulovanim, odpoctem ze serveroveho battlesWon a ochranou proti 2 zalozkam."""
         today = time.strftime("%Y-%m-%d")
         dirty = False
         if "daily_fights_by_world" in self.config or "daily_fights_day" in self.config:
@@ -410,14 +428,28 @@ class AutopilotEngine(AutopilotActionsMixin):
             self.config.pop("daily_fights_day", None)
             dirty = True
 
-        if self.config.get("daily_fights_v2_day") != today:
+        season_map = dict(self.config.get("season_fights_by_world") or {})
+        season_day_map = dict(self.config.get("season_fights_day_by_world") or {})
+        prev_cfg_day = str(self.config.get("daily_fights_v2_day") or "").strip()
+
+        if prev_cfg_day != today:
+            new_day_start: dict[str, int] = {}
+            if self._day_key_diff_days(prev_cfg_day, today) == 1:
+                for sw, sf_val in season_map.items():
+                    if not season_day_map or season_day_map.get(sw) == prev_cfg_day:
+                        try:
+                            new_day_start[sw] = max(0, int(sf_val))
+                        except Exception:
+                            pass
             self.config["daily_fights_v2_day"] = today
             self.config["daily_fights_v2_by_world"] = {}
+            self.config["day_start_season_by_world"] = new_day_start
             self._last_raw_fights_by_tab.clear()
             dirty = True
 
         daily_map = dict(self.config.get("daily_fights_v2_by_world") or {})
-        season_map = dict(self.config.get("season_fights_by_world") or {})
+        day_start_map = dict(self.config.get("day_start_season_by_world") or {})
+        manual_stamp_map = dict(self.config.get("manual_fights_stamp_by_world") or {})
 
         raw_session = max(0, int(enriched.get("sessionFights") or 0))
         stored_daily = max(0, int(daily_map.get(w_ltr) or 0))
@@ -426,11 +458,22 @@ class AutopilotEngine(AutopilotActionsMixin):
         fights_persisted = bool(enriched.get("fightsPersisted"))
         payload_day = str(enriched.get("fightsDayKey") or "").strip()
         prev_tab_raw = self._last_raw_fights_by_tab.get(tab_key)
+        is_stale_day_pkt = bool(payload_day and payload_day != today)
+
+        manual_stamp = max(0, int(enriched.get("manualFightsStamp") or 0))
+        stored_manual_stamp = max(0, int(manual_stamp_map.get(w_ltr) or 0))
+        is_new_manual_override = (not is_stale_day_pkt) and (manual_stamp > stored_manual_stamp)
 
         delta = 0
-        if payload_day and payload_day != today:
+        if is_stale_day_pkt:
             # Dobihajici paket ze vcerejsiho dne tesne kolem pulnoci — neprepisovat novy den!
             new_daily = stored_daily
+        elif is_new_manual_override:
+            new_daily = raw_session
+            manual_stamp_map[w_ltr] = manual_stamp
+            self.config["manual_fights_stamp_by_world"] = manual_stamp_map
+            self._last_raw_fights_by_tab[tab_key] = raw_session
+            dirty = True
         elif fights_persisted:
             # Novy PmCbStit uklada denni boje primo v localStorage podle Europe/Prague dne
             if raw_session >= stored_daily:
@@ -462,19 +505,71 @@ class AutopilotEngine(AutopilotActionsMixin):
         clean_sf: int | None = None
         if isinstance(raw_season, (int, float)) and int(raw_season) >= 0:
             clean_sf = int(raw_season)
-            if season_map.get(w_ltr) != clean_sf:
+            if season_map.get(w_ltr) != clean_sf or season_day_map.get(w_ltr) != today:
                 season_map[w_ltr] = clean_sf
+                season_day_map[w_ltr] = today
                 self.config["season_fights_by_world"] = season_map
+                self.config["season_fights_day_by_world"] = season_day_map
                 dirty = True
             enriched["seasonFights"] = clean_sf
         elif w_ltr in season_map:
             upd_sf = max(0, int(season_map[w_ltr])) + max(0, delta)
             clean_sf = upd_sf
-            if upd_sf != season_map[w_ltr]:
+            if upd_sf != season_map[w_ltr] or (delta > 0 and season_day_map.get(w_ltr) != today):
                 season_map[w_ltr] = upd_sf
+                if delta > 0:
+                    season_day_map[w_ltr] = today
+                    self.config["season_fights_day_by_world"] = season_day_map
                 self.config["season_fights_by_world"] = season_map
                 dirty = True
             enriched["seasonFights"] = upd_sf
+
+        raw_payload_ds = enriched.get("dayStartSeasonFights")
+        payload_ds: int | None = int(raw_payload_ds) if (isinstance(raw_payload_ds, (int, float)) and int(raw_payload_ds) >= 0) else None
+
+        if not is_stale_day_pkt:
+            if is_new_manual_override and clean_sf is not None:
+                if clean_sf < new_daily:
+                    clean_sf = new_daily
+                    season_map[w_ltr] = clean_sf
+                    self.config["season_fights_by_world"] = season_map
+                    enriched["seasonFights"] = clean_sf
+                day_start_map[w_ltr] = clean_sf - new_daily
+                self.config["day_start_season_by_world"] = day_start_map
+                dirty = True
+            elif (
+                today == "2026-12-24"
+                and w_ltr == "H"
+                and w_ltr not in day_start_map
+                and stored_manual_stamp == 0
+                and clean_sf is not None
+                and clean_sf >= 25000
+            ):
+                day_start_map["H"] = 25000
+                self.config["day_start_season_by_world"] = day_start_map
+                dirty = True
+            elif w_ltr not in day_start_map:
+                if payload_ds is not None and (clean_sf is None or payload_ds <= clean_sf):
+                    day_start_map[w_ltr] = payload_ds
+                    self.config["day_start_season_by_world"] = day_start_map
+                    dirty = True
+                elif clean_sf is not None and clean_sf >= new_daily:
+                    day_start_map[w_ltr] = clean_sf - new_daily
+                    self.config["day_start_season_by_world"] = day_start_map
+                    dirty = True
+
+            day_start = day_start_map.get(w_ltr)
+            if clean_sf is not None and day_start is not None:
+                if clean_sf < day_start:
+                    # Zacalo nove 11denni kolo CB (ctvrtek 08:00) — battlesWon se vynulovalo
+                    day_start = max(0, clean_sf - new_daily)
+                    day_start_map[w_ltr] = day_start
+                    self.config["day_start_season_by_world"] = day_start_map
+                    dirty = True
+                else:
+                    from_season = clean_sf - int(day_start)
+                    if from_season > new_daily:
+                        new_daily = from_season
 
         if clean_sf is not None and new_daily > clean_sf:
             new_daily = raw_session if (fights_persisted and raw_session <= clean_sf) else clean_sf
@@ -484,9 +579,21 @@ class AutopilotEngine(AutopilotActionsMixin):
             self.config["daily_fights_v2_by_world"] = daily_map
             dirty = True
         enriched["sessionFights"] = new_daily
+        if w_ltr in day_start_map:
+            enriched["dayStartSeasonFights"] = int(day_start_map[w_ltr])
 
         if dirty:
             self.save_config()
+
+        sync_patch: dict[str, Any] = {}
+        if not is_stale_day_pkt and fights_persisted:
+            cur_ds = day_start_map.get(w_ltr)
+            if new_daily > raw_session or (cur_ds is not None and payload_ds != int(cur_ds)):
+                sync_patch["syncDayKey"] = today
+                sync_patch["syncTodayFights"] = new_daily
+                if cur_ds is not None:
+                    sync_patch["syncDayStartSeason"] = int(cur_ds)
+        return sync_patch
 
     def ingest_telemetry(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = time.time()
@@ -523,7 +630,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             enriched["worldLetter"] = w_ltr
             if not enriched.get("worldLabel"):
                 enriched["worldLabel"] = get_world_spec(w_ltr)["title"]
-            self._reconcile_world_fights_locked(w_ltr, enriched)
+            fight_sync_patch = self._reconcile_world_fights_locked(w_ltr, enriched)
             self._worlds_telemetry[w_ltr] = enriched
             self._worlds_telemetry_at[w_ltr] = now
 
@@ -543,6 +650,8 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self.save_config()
 
             patch: dict[str, Any] = {}
+            if fight_sync_patch:
+                patch.update(fight_sync_patch)
             if is_active and self._pending_browser_patch:
                 patch.update(self._pending_browser_patch)
                 self._pending_browser_patch.clear()
@@ -637,6 +746,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             tel = {"worldLetter": view_w, "worldLabel": v_spec["title"], "worldUrl": get_world_url(view_w)}
 
         return {
+            "appVersion": str(get_current_version_info().get("full_version") or "1.0"),
             "activeWorld": act_w,
             "viewWorld": view_w,
             "execWorld": exec_w,

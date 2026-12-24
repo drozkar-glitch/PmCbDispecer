@@ -9,14 +9,20 @@ import threading
 import webbrowser
 from typing import Any
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QClipboard, QFont, QGuiApplication, QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
-    QSystemTrayIcon, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
+    QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
+from src.app_updater import (
+    check_latest_release,
+    download_update_installer,
+    get_current_version_info,
+    launch_silent_update_and_relaunch,
+)
 from src.worlds_meta import FOE_WORLDS, get_world_spec
 
 IS_WIN = sys.platform == "win32"
@@ -101,6 +107,7 @@ def build_stylesheet(dark: bool) -> str:
     QPushButton#btnCbTrial[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
     QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
     QPushButton#btnEnterCb {{ background-color: #0284c7; color: #ffffff; border-color: #0284c7; font-weight: 700; }}
+    QPushButton#btnUpdate[hasUpdate="true"] {{ background-color: #0284c7; color: #ffffff; border-color: #38bdf8; font-weight: 700; }}
     QPushButton.wdChip {{ padding: 6px 8px; font-size: 12px; font-weight: 700; }}
     QPushButton[f9Armed="true"] {{ border: 1.5px solid #10b981; }}
     QPushButton[activeMode="true"] {{ border: 2px solid {acc}; color: {acc}; }}
@@ -112,6 +119,10 @@ def build_stylesheet(dark: bool) -> str:
 class DispecerMainWindow(QMainWindow):
     """Hlavni okno PM CB Dispecera s podporou svetu A-H, CB, KI, udrzby Chrome a System Tray."""
 
+    _sig_update_checked = pyqtSignal(dict, bool)
+    _sig_update_progress = pyqtSignal(int, int)
+    _sig_update_downloaded = pyqtSignal(dict)
+
     def __init__(self, engine: Any, server: Any, app_icon: QIcon) -> None:
         super().__init__()
         self.engine = engine
@@ -122,8 +133,16 @@ class DispecerMainWindow(QMainWindow):
         self._updating_combo = False
         self._updating_cbt_ui = False
         self._last_server_cbt_sig: tuple[str, int] | None = None
+        self._ver_info = get_current_version_info()
+        self._app_version = str(self._ver_info.get("full_version") or "1.0")
+        self._pending_update: dict[str, Any] | None = None
+        self._update_busy = False
 
-        self.setWindowTitle("PM CB Dispečer — FoE Autopilot (CB + KI) & VPN Server")
+        self._sig_update_checked.connect(self._on_update_checked)
+        self._sig_update_progress.connect(self._on_update_progress)
+        self._sig_update_downloaded.connect(self._on_update_downloaded)
+
+        self.setWindowTitle(f"PM CB Dispečer v{self._app_version} — FoE Autopilot (CB + KI) & VPN Server")
         self.setWindowIcon(app_icon)
         self.setMinimumSize(655, 865)
         self.resize(705, 925)
@@ -142,6 +161,12 @@ class DispecerMainWindow(QMainWindow):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh_ui)
         self._timer.start(450)
+
+        self._upd_periodic_timer = QTimer(self)
+        self._upd_periodic_timer.timeout.connect(lambda: self._start_update_check(manual=False))
+        self._upd_periodic_timer.start(4 * 3600 * 1000)
+        QTimer.singleShot(3500, lambda: self._start_update_check(manual=False))
+
         self.refresh_ui()
 
     def _make_card(self) -> tuple[QFrame, QVBoxLayout]:
@@ -422,9 +447,18 @@ class DispecerMainWindow(QMainWindow):
         main.addWidget(log_card, 1)
 
         foot = QHBoxLayout()
-        lbl_copy = QLabel("© 2026 Created by Pavel Mareš  •  Zavření křížkem schová dispečera do lišty u hodin")
+        lbl_copy = QLabel(
+            f"© 2026 Created by Pavel Mareš  •  v{self._app_version}  •  Zavření křížkem schová do lišty"
+        )
         lbl_copy.setProperty("class", "sub")
         foot.addWidget(lbl_copy, 1)
+        self.btn_update = QPushButton("🔄 Aktualizovat")
+        self.btn_update.setObjectName("btnUpdate")
+        self.btn_update.setToolTip(
+            "Zkontroluje novou verzi PM CB Dispečera na GitHubu a nainstaluje ji na 1 klik bez varování prohlížeče"
+        )
+        self.btn_update.clicked.connect(self._on_btn_update_clicked)
+        foot.addWidget(self.btn_update)
         btn_quit = QPushButton("✖ Ukončit program")
         btn_quit.clicked.connect(self.quit_completely)
         foot.addWidget(btn_quit)
@@ -461,6 +495,9 @@ class DispecerMainWindow(QMainWindow):
         act_disp.triggered.connect(lambda: self.engine.turn_off_pc_displays())
         menu.addAction(act_disp)
         menu.addSeparator()
+        self.act_tray_update = QAction(f"🔄 Zkontrolovat aktualizaci (v{self._app_version})", self)
+        self.act_tray_update.triggered.connect(self._on_tray_update_clicked)
+        menu.addAction(self.act_tray_update)
         act_show = QAction("🪟 Otevřít okno dispečera", self)
         act_show.triggered.connect(self.restore_from_tray)
         menu.addAction(act_show)
@@ -862,6 +899,182 @@ class DispecerMainWindow(QMainWindow):
             if sb is not None:
                 sb.setValue(sb.maximum())
 
+    def _set_update_btn_highlight(self, active: bool) -> None:
+        val = "true" if active else "false"
+        if self.btn_update.property("hasUpdate") != val:
+            self.btn_update.setProperty("hasUpdate", val)
+            self.btn_update.style().unpolish(self.btn_update)
+            self.btn_update.style().polish(self.btn_update)
+
+    def _on_tray_update_clicked(self) -> None:
+        self.restore_from_tray()
+        self._on_btn_update_clicked()
+
+    def _on_btn_update_clicked(self) -> None:
+        if self._update_busy:
+            return
+        if self._pending_update is not None:
+            self._start_update_download(self._pending_update)
+            return
+        self._start_update_check(manual=True)
+
+    def _start_update_check(self, manual: bool = False) -> None:
+        if self._update_busy:
+            return
+        if manual:
+            self._update_busy = True
+            self.btn_update.setEnabled(False)
+            self.btn_update.setText("⏳ Kontroluji…")
+
+        cfg_snap = dict(self.engine.config)
+
+        def _worker() -> None:
+            res = check_latest_release(config=cfg_snap)
+            self._sig_update_checked.emit(res, manual)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_checked(self, res: dict[str, Any], is_manual: bool) -> None:
+        self._update_busy = False
+        self.btn_update.setEnabled(True)
+
+        if not res.get("ok"):
+            if self._pending_update is None:
+                self.btn_update.setText("🔄 Aktualizovat")
+            if is_manual:
+                err_msg = str(res.get("error") or "Kontrola aktualizace selhala.")
+                self.engine.log(f"⚠️ Aktualizace: {err_msg}")
+                if res.get("needs_token"):
+                    tok, ok = QInputDialog.getText(
+                        self,
+                        "GitHub Token pro aktualizace",
+                        "Repozitář na GitHubu vyžaduje přihlašovací token.\n"
+                        "Zadej jednorázově svůj GitHub Personal Access Token (uloží se pouze lokálně v PC):",
+                        QLineEdit.EchoMode.Password,
+                    )
+                    if ok and tok.strip():
+                        self.engine.config["github_token"] = tok.strip()
+                        self.engine.save_config()
+                        self._start_update_check(manual=True)
+                    return
+                QMessageBox.warning(self, "Kontrola aktualizace", err_msg)
+            return
+
+        latest_v = str(res.get("latest_version") or "")
+        if res.get("has_update"):
+            prev_known = (self._pending_update or {}).get("latest_version")
+            self._pending_update = res
+            self._set_update_btn_highlight(True)
+            self.btn_update.setText(f"⬇️ Aktualizovat ({latest_v})")
+            size_mb = round(int(res.get("size_bytes") or 0) / (1024 * 1024), 1)
+            size_txt = f" ({size_mb} MB)" if size_mb > 0 else ""
+            self.btn_update.setToolTip(
+                f"Kliknutím stáhneš a tiše nainstaluješ novou verzi {latest_v}{size_txt} s automatickým restartem"
+            )
+            self.act_tray_update.setText(f"⬇️ Nainstalovat novou verzi {latest_v}")
+            if is_manual:
+                self._start_update_download(res)
+            elif prev_known != latest_v:
+                self.engine.log(
+                    f"⬇️ Dostupná nová verze PM CB Dispečera: v{latest_v} (aktuální v{self._app_version}) — klikni dole na Aktualizovat"
+                )
+                if self.tray.isVisible():
+                    self.tray.showMessage(
+                        f"Nová verze PM CB Dispečera ({latest_v})",
+                        "V okně dispečera nebo v menu u hodin klikni na Aktualizovat pro instalaci na 1 klik.",
+                        QSystemTrayIcon.MessageIcon.Information,
+                        4000,
+                    )
+            return
+
+        self._pending_update = None
+        self._set_update_btn_highlight(False)
+        self.act_tray_update.setText(f"🔄 Zkontrolovat aktualizaci (v{self._app_version})")
+
+        if is_manual:
+            if not res.get("is_frozen") and latest_v:
+                ans = QMessageBox.question(
+                    self,
+                    "Vývojový režim Pythonu",
+                    f"Aplikace nyní běží ze zdrojového kódu ({self._app_version}).\n"
+                    f"Na GitHubu je k dispozici sestavený instalátor v{latest_v}.\n\n"
+                    "Chceš ho stáhnout a nainstalovat do Windows?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self._start_update_download(res)
+                    return
+            self.engine.log(f"✅ PM CB Dispečer je aktuální (v{self._app_version})")
+            self.btn_update.setText(f"✅ Aktuální ({self._app_version})")
+            QTimer.singleShot(
+                4000,
+                lambda: (
+                    self.btn_update.setText("🔄 Aktualizovat")
+                    if (not self._update_busy and self._pending_update is None)
+                    else None
+                ),
+            )
+        else:
+            self.btn_update.setText("🔄 Aktualizovat")
+
+    def _start_update_download(self, rel_info: dict[str, Any]) -> None:
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self.btn_update.setEnabled(False)
+        latest_v = str(rel_info.get("latest_version") or "")
+        self.btn_update.setText(f"⬇️ Stahuji {latest_v} (0 %)…")
+        self.engine.log(f"⬇️ Stahuji aktualizaci PM CB Dispečera v{latest_v} přímo z GitHubu…")
+        cfg_snap = dict(self.engine.config)
+
+        def _worker() -> None:
+            dl_res = download_update_installer(
+                rel_info,
+                config=cfg_snap,
+                on_progress=lambda done, total: self._sig_update_progress.emit(int(done), int(total)),
+            )
+            dl_res["latest_version"] = latest_v
+            self._sig_update_downloaded.emit(dl_res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_progress(self, done_bytes: int, total_bytes: int) -> None:
+        if not self._update_busy:
+            return
+        if total_bytes > 0:
+            pct = min(100, max(0, int(round((done_bytes * 100.0) / total_bytes))))
+            self.btn_update.setText(f"⬇️ Stahuji ({pct} %)…")
+        else:
+            mb = round(done_bytes / (1024 * 1024), 1)
+            self.btn_update.setText(f"⬇️ Stahuji ({mb} MB)…")
+
+    def _on_update_downloaded(self, dl_res: dict[str, Any]) -> None:
+        if not dl_res.get("ok"):
+            self._update_busy = False
+            self.btn_update.setEnabled(True)
+            latest_v = str(dl_res.get("latest_version") or "")
+            self.btn_update.setText(f"⬇️ Aktualizovat ({latest_v})" if self._pending_update else "🔄 Aktualizovat")
+            err = str(dl_res.get("error") or "Stažení aktualizace selhalo.")
+            self.engine.log(f"❌ Aktualizace selhala: {err}")
+            QMessageBox.warning(self, "Chyba při aktualizaci", err)
+            return
+
+        installer_path = str(dl_res.get("installer_path") or "")
+        latest_v = str(dl_res.get("latest_version") or "")
+        self.btn_update.setText("🚀 Instaluji a restartuji…")
+        self.engine.log(f"✅ SHA-256 ověřeno — spouštím tichou instalaci v{latest_v} a restart programu…")
+
+        ok_launch, launch_err = launch_silent_update_and_relaunch(installer_path)
+        if not ok_launch:
+            self._update_busy = False
+            self.btn_update.setEnabled(True)
+            self.btn_update.setText(f"⬇️ Aktualizovat ({latest_v})")
+            self.engine.log(f"❌ {launch_err}")
+            QMessageBox.warning(self, "Chyba spuštění instalátoru", launch_err)
+            return
+
+        self.quit_completely()
+
     def closeEvent(self, event: Any) -> None:
         if self._force_quit or not self.tray.isVisible():
             event.accept()
@@ -878,6 +1091,7 @@ class DispecerMainWindow(QMainWindow):
     def quit_completely(self) -> None:
         self._force_quit = True
         self._timer.stop()
+        self._upd_periodic_timer.stop()
         self.tray.hide()
         self.server.shutdown()
         self.engine.shutdown()

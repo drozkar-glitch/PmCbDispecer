@@ -19,6 +19,7 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 | `src/server_api.py`, `src/mobile_web_html.py` | Lokální HTTP dispečer, PWA ovládání z mobilu |
 | `src/browser_watchdog.py` | Údržba a restart Chrome s návratem do CB |
 | `src/cb_trial_starter.py`, `src/cb_trial_pixels.py` | Automat startu CB před 8:00 a změna zkoušky `1–50` na další den u zapnutého světa přes klávesu `T` |
+| `src/app_updater.py` | Vestavěná 1-klik automatická aktualizace programu přímo z GitHub Release `exe-latest` (mimo prohlížeč, SHA-256 + tichý restart) |
 | `src/ki_autopilot.py` | Kvantové invaze |
 | `src/worlds_meta.py` | Metadata světů A–H |
 | `icon_gen.py` | Generátor 3D ikony bez textu |
@@ -32,6 +33,7 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 
 ## Poslední hotové změny
 - 2026-12-24:
+  - **Vestavěná 1-klik automatická aktualizace + Authenticode podpis `CN=Pavel Mareš` + dopočet denních bojů ze serveru (`battlesWon`):** přidán modul `src/app_updater.py` a tlačítko `🔄 Aktualizovat` v zápatí `gui_window.py` i v Tray menu (stahuje `Setup.exe` přímo přes Python mimo prohlížeč bez `Zone.Identifier` / blokace SmartScreen, ověří `SHA-256` proti `version.json` a spustí `Setup.exe --silent --relaunch --wait-pid=...`); v `.github/workflows/build.yml` doplněno podepisování `PmCbDispecer.exe`, `Uninstall.exe` i výsledného `Setup.exe` přes `signtool.exe` (`WIN_CSC_PFX_B64` + `WIN_CSC_PASSWORD`, lokální 10letý certifikát `CN=Pavel Mareš` uložený mimo Git v `%LOCALAPPDATA%\PmCbDispecer\cert\`); v `_reconcile_world_fights_locked` přidáno sledování půlnoční základny `day_start_season_by_world` (pro 24. 12. 2026 na Světě H základna `25000` -> přesných `3095`+ dnešních bojů) a obousměrná synchronizace s prohlížečem včetně ruční úpravy `manualFightsStamp`.
   - **Oprava přičítání denních bojů při 2 otevřených záložkách téhož světa, půlnočního nulování a filtru vedlejší záložky:** v `_reconcile_world_fights_locked` (`autopilot_engine.py`) odstraněno chybné přičítání celého `raw_session` při poklesu mezi dvěma záložkami (sledování podle `tabId`, přímé čtení `fightsPersisted` z `localStorage` prohlížeče, ignorování dobíhajících včerejších paketů podle `fightsDayKey` o půlnoci a migrace na čistý `daily_fights_v2_by_world` se smazáním poškozené hodnoty); v `ingest_telemetry` odfiltrována vedlejší duplicitní záložka téhož světa ve městě (`WAIT:MIMO_CB`), když hlavní záložka běží v mapě CB (`gg`).
 - 2026-12-23:
   - **Živá synchronizace zkoušky na další den (`selectedTrial`) ze hry a trvalý počet bojů (dnes + kolo CB):** v `cb_trial_starter.py` přidáno `sync_from_world_telemetry` (když hráč na PC ve hře změní nebo červeným `[X]` zruší zkoušku na další den, `selectedTrial == activeTrial` ihned vymaže `nextDayTrialsByWorld` a srovná uloženou zkoušku světa + denní expirace po půlnoci); v `autopilot_engine.py` přidáno `_reconcile_world_fights_locked`, takže denní počet bojů ani celkové boje za kolo CB (`seasonFights`) nikdy nezmizí po restartu Chrome.
