@@ -7,6 +7,8 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 
 © 2026 Created by Pavel Mareš
 
+> **Pravidlo prostředí:** Do složky originálního doplňku **`D:\ForgeHammer`** (`[JEN ČÍST] ForgeHammer`) se z VS Code ani z AI skriptů nikdy nezapisuje napřímo — slouží výhradně ke čtení. JS moduly se upravují pouze ve svých repozitářích v `d:\VSProjekty\*` a do `D:\ForgeHammer\js` si je stahuje `forge_hammer_sync.py` / `Update-ForgeHammer.ps1` z GitHubu.
+
 ## Architektura a klíčové soubory
 | Soubor | Úloha |
 |---|---|
