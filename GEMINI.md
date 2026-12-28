@@ -20,7 +20,7 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 | `src/browser_watchdog.py` | Údržba a restart Chrome s návratem do CB |
 | `src/cb_trial_starter.py`, `src/cb_trial_pixels.py` | Automat startu CB před 8:00 a změna zkoušky `1–50` na další den u zapnutého světa přes klávesu `T` |
 | `src/app_updater.py` | Vestavěná 1-klik automatická aktualizace programu přímo z GitHub Release `exe-latest` (mimo prohlížeč, SHA-256 + tichý restart) |
-| `src/forge_hammer_sync.py` | Tichá okamžitá synchronizace JS modulů (`pm-cb-stit.js`, `pm-podhozy.js`) z GitHubu přímo do `D:\ForgeHammer\js` + kontrola `?v=${Date.now()}` v `inject.js` |
+| `src/forge_hammer_sync.py` | Tichá okamžitá synchronizace JS modulů (`pm-podhozy.js`, `pm-cb-stit.js`, `pm-diamanty.js`) z GitHubu přímo do `D:\ForgeHammer\js` + kontrola `?v=${Date.now()}` a `setupPmDiamantyStorageBridge` v `inject.js` |
 | `src/ki_autopilot.py` | Kvantové invaze |
 | `src/worlds_meta.py` | Metadata světů A–H |
 | `icon_gen.py` | Generátor 3D ikony bez textu |
@@ -33,6 +33,8 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 - Pauza na načítací štít FoE (0,34 s + 1,05 s + 1,40 s) a přerušení stavby při `PREP:/OPEN:/FIGHT:` jsou záměrné, neměnit.
 
 ## Poslední hotové změny
+- 2026-12-28:
+  - **Sjednocení `forge_hammer_sync.py` s `Update-ForgeHammer.ps1` a Forge Hammerem 1.15/1.16:** do automatické synchronizace přidán i 3. modul `pm-diamanty.js` (`drozkar-glitch/PmDiamanty`), bezpečné načítání v `inject.js` přes `.catch(...)` bez předčasného navyšování interního počítadla `"internal"` a kontrola mostu `setupPmDiamantyStorageBridge()`.
 - 2026-12-24:
   - **Přepnutí z města / minimalizace do mapy CB přesně 1 minutu před bojem, 20minutová kontrola při nečinnosti a 3× pípnutí 5 s předem:** v `AutopilotEngine` (`autopilot_engine.py`) a `MultiWorldScheduler` (`multiworld_scheduler.py`) zrušeno brzké vracení z města po 15 s nečinnosti, když už je mapa CB načtená (`mapId`); návrat z města do mapy CB probíhá **1 minutu před odemčením terče** (`65 s` -> `3× pípnutí` `880 Hz` -> `5 s` odpočet -> v `60 s` přepnutí do CB a srovnání `LT`; stejné `3× pípnutí` + 5s předstih vybalí i minimalizované/zakryté okno s mapou CB nebo upozorní 1 minutu před bojem v otevřené mapě) a při delším pobytu hlídaného světa ve městě Dispečer **jednou za 20 minut při nečinnosti** (`>= 20 s` bez myši/klávesnice) rovněž **5 s předem 3× pípne** (při pohybu myši během 5 s přepnutí odloží) a nahlédne do mapy CB pro aktualizaci terčů.
   - **Automatické přepnutí z města do mapy CB při zapnutém `F9` (`WAIT:MIMO_CB` / `ENTER_CB:`) a spolehlivé vybalení minimalizovaného Chrome z lišty:** v `Win32Controller.bring_to_foreground` (`win32_input.py`) přesunuto odemčení zámku popředí Windows 11 (`AllowSetForegroundWindow` + atomický `SendInput(2)` Alt tap + `AttachThreadInput` + `SPI_SETFOREGROUNDLOCKTIMEOUT = 0`) **před** `ShowWindow(SW_RESTORE)` + `SwitchToThisWindow(True)` + `ShowWindowAsync/SC_RESTORE`, takže proces schovaný v Tray (`--tray`) spolehlivě obnoví i minimalizované okno Chrome (`IsIconic`) bez rozblikání ikony na liště; v `AutopilotEngine` (`autopilot_engine.py`) a `MultiWorldScheduler` (`multiworld_scheduler.py`) přidán automatický vstup z města do mapy CB (`enter_cb_from_city` + srovnání na `LT`).

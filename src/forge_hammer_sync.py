@@ -1,10 +1,11 @@
 # STAVITEL_WIN_APP: PmCbDispecer
-"""Okamzita ticha synchronizace JS modulu (pm-cb-stit.js, pm-podhozy.js) z GitHubu primo do D:\\ForgeHammer\\js."""
+"""Okamzita ticha synchronizace JS modulu (pm-podhozy.js, pm-cb-stit.js, pm-diamanty.js) z GitHubu primo do D:\\ForgeHammer\\js."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -17,9 +18,56 @@ DEFAULT_FORGE_HAMMER_DIR = r"D:\ForgeHammer"
 CUSTOM_HAMMER_MODULES: tuple[tuple[str, str], ...] = (
     ("pm-podhozy.js", "drozkar-glitch/PmPodhozy"),
     ("pm-cb-stit.js", "drozkar-glitch/PmCbStit"),
+    ("pm-diamanty.js", "drozkar-glitch/PmDiamanty"),
 )
 USER_AGENT = "PmCbDispecer-HammerSync/1.0"
 INJECT_ANCHOR = 'scriptLoaded("primed", "internal");'
+
+PM_DIAMANTY_BRIDGE_LINES: tuple[str, ...] = (
+    "function setupPmDiamantyStorageBridge() {",
+    '\tconst MSG_TYPE = "__PM_DIA_BRIDGE__";',
+    '\tconst KEY_PREFIX = "PmDiamanty_";',
+    '\twindow.addEventListener("message", function(event) {',
+    '\t\tif (event.source !== window || !event.data || event.data.type !== MSG_TYPE) return;',
+    '\t\tif (event.data.direction !== "to-ext") return;',
+    '\t\tconst { action, reqId, key, value } = event.data;',
+    '\t\tif (typeof key !== "string" || !key.startsWith(KEY_PREFIX) || typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) {',
+    '\t\t\twindow.postMessage({ type: MSG_TYPE, direction: "to-page", action: "response", reqId: reqId, ok: false }, "*");',
+    '\t\t\treturn;',
+    '\t\t}',
+    '\t\tif (action === "get") {',
+    '\t\t\tchrome.storage.local.get([key], function(res) {',
+    '\t\t\t\tconst ok = !chrome.runtime.lastError;',
+    '\t\t\t\tconst val = (ok && res && Object.prototype.hasOwnProperty.call(res, key)) ? res[key] : null;',
+    '\t\t\t\twindow.postMessage({ type: MSG_TYPE, direction: "to-page", action: "response", reqId: reqId, ok: ok, value: val }, "*");',
+    '\t\t\t});',
+    '\t\t} else if (action === "set") {',
+    '\t\t\tchrome.storage.local.set({ [key]: value }, function() {',
+    '\t\t\t\tconst ok = !chrome.runtime.lastError;',
+    '\t\t\t\twindow.postMessage({ type: MSG_TYPE, direction: "to-page", action: "response", reqId: reqId, ok: ok }, "*");',
+    '\t\t\t});',
+    '\t\t}',
+    '\t});',
+    '\tif (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {',
+    '\t\tchrome.storage.onChanged.addListener(function(changes, areaName) {',
+    '\t\t\tif (areaName !== "local") return;',
+    '\t\t\tfor (const key of Object.keys(changes)) {',
+    '\t\t\t\tif (key.startsWith(KEY_PREFIX)) {',
+    '\t\t\t\t\twindow.postMessage({',
+    '\t\t\t\t\t\ttype: MSG_TYPE,',
+    '\t\t\t\t\t\tdirection: "to-page",',
+    '\t\t\t\t\t\taction: "changed",',
+    '\t\t\t\t\t\tkey: key,',
+    '\t\t\t\t\t\tnewValue: changes[key].newValue',
+    '\t\t\t\t\t}, "*");',
+    '\t\t\t\t}',
+    '\t\t\t}',
+    '\t\t});',
+    '\t}',
+    "}",
+    "",
+    "setupPmDiamantyStorageBridge();",
+)
 
 _SYNC_LOCK = threading.Lock()
 _ETAG_CACHE: dict[str, tuple[str, bytes]] = {}
@@ -100,11 +148,23 @@ def _ensure_inject_js_hooks(inject_path: str, filenames: list[str]) -> bool:
     nl = "\r\n" if "\r\n" in txt else "\n"
     orig_txt = txt
 
+    if "pm-diamanty.js" in filenames and "setupPmDiamantyStorageBridge" not in txt:
+        bridge_block = nl.join(PM_DIAMANTY_BRIDGE_LINES)
+        m_inj = re.search(r"(?m)^([ \t]*inject\(\);)", txt)
+        if m_inj:
+            txt = txt[: m_inj.start()] + bridge_block + nl + txt[m_inj.start() :]
+
     for fn in filenames:
-        legacy = f'await promisedLoadCode(`${{extUrl}}js/{fn}?v=${{v}}`, "internal");'
-        modern = f'await promisedLoadCode(`${{extUrl}}js/{fn}?v=${{Date.now()}}`, "internal");'
-        if legacy in txt:
-            txt = txt.replace(legacy, modern)
+        legacy_v = f'await promisedLoadCode(`${{extUrl}}js/{fn}?v=${{v}}`, "internal");'
+        legacy_now = f'await promisedLoadCode(`${{extUrl}}js/{fn}?v=${{Date.now()}}`, "internal");'
+        modern = (
+            f'await promisedLoadCode(`${{extUrl}}js/{fn}?v=${{Date.now()}}`)'
+            f'.catch(function(e){{ console.warn("[PM] Nelze nacist {fn}:", e); }});'
+        )
+        if legacy_v in txt:
+            txt = txt.replace(legacy_v, modern)
+        elif legacy_now in txt:
+            txt = txt.replace(legacy_now, modern)
         elif fn not in txt and INJECT_ANCHOR in txt:
             txt = txt.replace(INJECT_ANCHOR, f"{modern}{nl}\t\t\t{INJECT_ANCHOR}", 1)
 
@@ -184,7 +244,7 @@ def sync_forge_hammer_modules(
             elif inject_patched:
                 log_fn("📜 Forge Hammer: opraveno napojení modulů v inject.js (?v=Date.now)")
             elif log_if_up_to_date:
-                log_fn("📜 Moduly Forge Hammeru (pm-cb-stit.js, pm-podhozy.js) jsou aktuální")
+                log_fn("📜 Moduly Forge Hammeru (pm-podhozy.js, pm-cb-stit.js, pm-diamanty.js) jsou aktuální")
 
         return {
             "ok": True,
