@@ -149,11 +149,16 @@ def main() -> int:
                 reason="Obnova po aktualizaci",
                 silent_beep=True,
             )
-        elif resume_state.get("cbt_armed"):
+        if resume_state.get("cbt_armed") and not res_watched:
             cb_trial.arm(
                 str(resume_state.get("cbt_world") or "H"),
                 int(resume_state.get("cbt_trial") or 50),
+                silent=True,
+                source="Obnova po aktualizaci",
             )
+
+    if not cb_trial.armed:
+        cb_trial.restore_persisted_arm_if_needed()
 
     win = DispecerMainWindow(engine, server, app_icon)
     if "--show" in sys.argv:
@@ -166,7 +171,11 @@ def main() -> int:
             else (
                 "Nová verze běží u hodin — pokračuji v KI Automatu."
                 if ki_auto.active
-                else "Nová verze běží schovaná na pozadí v liště u hodin."
+                else (
+                    f"Nová verze běží u hodin — naplánovaný start CB ({cb_trial.target_world} • Zk. {cb_trial.get_world_trial(cb_trial.target_world)}) zůstává aktivní."
+                    if cb_trial.armed
+                    else "Nová verze běží schovaná na pozadí v liště u hodin."
+                )
             )
         )
         QTimer.singleShot(

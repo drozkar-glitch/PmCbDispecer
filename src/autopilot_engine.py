@@ -24,6 +24,7 @@ from src.autopilot_actions import (
 )
 from src.app_updater import get_current_version_info
 from src.browser_watchdog import get_system_idle_seconds
+from src.cb_season_calendar import is_cb_off_season_break
 from src.multiworld_scheduler import MultiWorldScheduler
 from src.win32_input import IS_WIN, Win32Controller
 from src.win32_pixels import ScreenScanner
@@ -1108,6 +1109,8 @@ class AutopilotEngine(AutopilotActionsMixin):
     def should_auto_enter_cb_now(self, world: str | None = None) -> bool:
         """Rozhodne, zda hlidany svet lezici ve meste (WAIT:MIMO_CB) ma Dispecer automaticky prepnout do mapy CB."""
         if not self.auto_toggle or self._cb_nav_busy or self._cb_calib_busy:
+            return False
+        if is_cb_off_season_break():
             return False
         ki = getattr(self, "ki", None)
         if ki is not None and getattr(ki, "active", False):

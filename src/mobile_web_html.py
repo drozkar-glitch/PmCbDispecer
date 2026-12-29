@@ -520,9 +520,13 @@ async function refreshStatus() {
       bSea.style.display = 'none';
     }
 
+    const cbtPlanned = Boolean(cbt.plannedWait);
+    const cbtShortDt = String(cbt.nextRoundShortDate || '').trim();
     const seaFights = (t.seasonFights !== undefined && t.seasonFights !== null) ? ` • Kolo: ${t.seasonFights}` : '';
     document.getElementById('b-fights').textContent = `Dnes: ${t.sessionFights || 0}${seaFights}`;
-    document.getElementById('st-main').textContent = cbtOn ? (cbt.note || '🎯 Čekám na start kola CB...') : (kiOn ? (ki.note || '⚡ KI Automat běží') : (t.statusText || s.engineNote || s.cmd));
+    document.getElementById('st-main').textContent = (cbtOn && !(cbtPlanned && kiOn))
+      ? (cbt.note || '🎯 Čekám na start kola CB...')
+      : (kiOn ? (ki.note || '⚡ KI Automat běží') : (t.statusText || s.engineNote || s.cmd));
     const winInfo = s.foeWindowFound ? (s.foeForeground ? 'Okno v popředí' : 'Okno na pozadí') : 'Okno neběží';
     const mapTxt = ki.inKiMap ? 'Mapa KI' : (s.inCbMap ? 'Mapa CB' : 'Město');
     document.getElementById('st-sub').textContent = `Svět ${selectedWorld} • ${winInfo} • ${mapTxt} • ${s.cmd}`;
@@ -544,7 +548,9 @@ async function refreshStatus() {
       bCbtTop.className = 'badge ok';
       bCbtTop.textContent = cbtNdBusy
         ? `📅 Zkouška T: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`
-        : `🎯 Start CB: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`;
+        : (cbtPlanned
+            ? `📅 Plán CB: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50}${cbtShortDt ? ' • ' + cbtShortDt : ''})`
+            : `🎯 Start CB: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`);
     } else {
       bCbtTop.style.display = 'none';
     }
@@ -556,7 +562,9 @@ async function refreshStatus() {
     bCbtState.textContent = cbtNdBusy
       ? `📅 MĚNÍM (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`
       : (cbtOn
-          ? `🟢 AKTIVNÍ (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`
+          ? (cbtPlanned
+              ? `📅 PLÁN${cbtShortDt ? ' ' + cbtShortDt : ''} (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`
+              : `🟢 AKTIVNÍ (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`)
           : (selCbtRt.activeTrial
               ? (ndTrVal && ndTrVal !== selCbtRt.activeTrial ? `Dnes Zk. ${selCbtRt.activeTrial} → Zítra ${ndTrVal}` : `Dnes Zk. ${selCbtRt.activeTrial}`)
               : '⏸ VYPNUTO'));

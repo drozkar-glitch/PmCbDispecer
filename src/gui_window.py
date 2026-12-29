@@ -776,9 +776,14 @@ class DispecerMainWindow(QMainWindow):
         cbt_tr = int(cbt.get("trial") or 50)
         cbt_nd_busy = bool(cbt.get("nextDayBusy"))
         cbt_busy = bool(cbt.get("busy"))
+        cbt_planned = bool(cbt.get("plannedWait"))
+        cbt_short_dt = str(cbt.get("nextRoundShortDate") or "").strip()
         self.b_cbt.setVisible(cbt_on or cbt_nd_busy)
         if cbt_nd_busy:
             self.b_cbt.setText(f"📅 Zkouška T: {cbt_w} (Zk. {cbt_tr})")
+        elif cbt_on and cbt_planned:
+            dt_part = f" • {cbt_short_dt}" if cbt_short_dt else ""
+            self.b_cbt.setText(f"📅 Plán CB: {cbt_w} (Zk. {cbt_tr}{dt_part})")
         elif cbt_on:
             self.b_cbt.setText(f"🎯 Start CB: {cbt_w} (Zk. {cbt_tr})")
 
@@ -808,6 +813,9 @@ class DispecerMainWindow(QMainWindow):
         self.btn_cbt_arm.setEnabled(not cbt_nd_busy)
         if cbt_nd_busy:
             self.lbl_cbt_badge.setText(f"📅 MĚNÍM ({cbt_w} • Zk. {cbt_tr})")
+        elif cbt_on and cbt_planned:
+            dt_lbl = f" {cbt_short_dt}" if cbt_short_dt else ""
+            self.lbl_cbt_badge.setText(f"📅 PLÁN{dt_lbl} ({cbt_w} • Zk. {cbt_tr})")
         elif cbt_on:
             self.lbl_cbt_badge.setText(f"🟢 AKTIVNÍ ({cbt_w} • Zk. {cbt_tr})")
         else:
@@ -831,7 +839,7 @@ class DispecerMainWindow(QMainWindow):
         else:
             self.btn_cbt_arm.setText("⏹ Zrušit start CB" if cbt_on else "🎯 Zapnout start CB")
 
-        if cbt_on or cbt_nd_busy:
+        if cbt_nd_busy or (cbt_on and not (cbt_planned and ki_on)):
             self.lbl_status.setText(str(cbt.get("note") or "🎯 Nastavuji zkoušku CB..."))
         elif ki_on:
             self.lbl_status.setText(str(ki.get("note") or "⚡ KI Automat běží (filtr Artilerie + 10/10 zdraví)"))

@@ -123,6 +123,7 @@ class Win32Controller:
     def __init__(self) -> None:
         self.r_is_down = False
         self.wake_lock_active = False
+        self.wake_lock_mode = "off"
         self._last_wake_refresh = 0.0
         self.last_foe_hwnd = 0
         self.world_hwnds: dict[str, int] = {}
@@ -205,7 +206,11 @@ class Win32Controller:
         if not IS_WIN:
             return
         now = time.monotonic()
-        if not self.wake_lock_active or (now - self._last_wake_refresh) >= 30.0:
+        if (
+            not self.wake_lock_active
+            or self.wake_lock_mode != "full"
+            or (now - self._last_wake_refresh) >= 30.0
+        ):
             try:
                 self._k32.SetThreadExecutionState(
                     ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
@@ -213,15 +218,35 @@ class Win32Controller:
             except Exception:
                 pass
             self.wake_lock_active = True
+            self.wake_lock_mode = "full"
+            self._last_wake_refresh = now
+
+    def enable_system_only_wake_lock(self) -> None:
+        """Zabrani prechodu PC do S3 spanku pri cekani na ctvrtecni start CB, ale necha normalne zhasinat monitor."""
+        if not IS_WIN:
+            return
+        now = time.monotonic()
+        if (
+            not self.wake_lock_active
+            or self.wake_lock_mode != "system"
+            or (now - self._last_wake_refresh) >= 30.0
+        ):
+            try:
+                self._k32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+            except Exception:
+                pass
+            self.wake_lock_active = True
+            self.wake_lock_mode = "system"
             self._last_wake_refresh = now
 
     def disable_wake_lock(self) -> None:
-        if IS_WIN and self.wake_lock_active:
+        if IS_WIN and (self.wake_lock_active or self.wake_lock_mode != "off"):
             try:
                 self._k32.SetThreadExecutionState(ES_CONTINUOUS)
             except Exception:
                 pass
         self.wake_lock_active = False
+        self.wake_lock_mode = "off"
         self._last_wake_refresh = 0.0
 
     def is_lbutton_pressed(self) -> bool:

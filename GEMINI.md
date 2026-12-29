@@ -20,7 +20,8 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 | `src/multiworld_scheduler.py` | Plánovač více světů (priorita H, předávání mezi světy) |
 | `src/server_api.py`, `src/mobile_web_html.py` | Lokální HTTP dispečer, PWA ovládání z mobilu |
 | `src/browser_watchdog.py` | Údržba a restart Chrome s návratem do CB |
-| `src/cb_trial_starter.py`, `src/cb_trial_pixels.py` | Automat startu CB před 8:00 a změna zkoušky `1–50` na další den u zapnutého světa přes klávesu `T` |
+| `src/cb_season_calendar.py` | 14denní kalendář kol CB v pásmu `Europe/Prague` (rozlišení 72h přestávky, startovního čtvrtka a běžícího 11denního kola) |
+| `src/cb_trial_starter.py`, `src/cb_trial_pixels.py` | Automat startu CB před 8:00 (včetně tichého předplánování v přestávce mezi koly) a změna zkoušky `1–50` na další den přes klávesu `T` |
 | `src/app_updater.py` | Vestavěná 1-klik automatická aktualizace programu přímo z GitHub Release `exe-latest` (mimo prohlížeč, SHA-256 + tichý restart) |
 | `src/forge_hammer_sync.py` | Tichá okamžitá synchronizace JS modulů (`pm-podhozy.js`, `pm-cb-stit.js`, `pm-diamanty.js`) z GitHubu přímo do `D:\ForgeHammer\js` + kontrola `?v=${Date.now()}` a `setupPmDiamantyStorageBridge` v `inject.js` |
 | `src/ki_autopilot.py` | Kvantové invaze |
@@ -35,6 +36,8 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 - Pauza na načítací štít FoE (0,34 s + 1,05 s + 1,40 s) a přerušení stavby při `PREP:/OPEN:/FIGHT:` jsou záměrné, neměnit.
 
 ## Poslední hotové změny
+- 2026-12-29:
+  - **14denní kalendář kol CB a tiché předplánování startu CB dny dopředu (`cb_season_calendar.py`, `cb_trial_starter.py`):** přidán přesný 14denní kalendář FoE CB v pásmu `Europe/Prague` (CET/CEST i bez `tzdata`, ukotvený na ověřená kola `3. 12.` -> `17. 12.`–`28. 12. 08:00` -> `31. 12. 2026 08:00`). Při zapnutí `🎯 Zapnout start CB` v 72h přestávce mezi koly (Po `08:00` -> startovní Čt `07:55`) zůstane Dispečer **100% v klidu** (`PLANNED_WAIT` — žádné okamžité klikání na budovu CB, žádné úterní/středeční restarty v `07:55`, žádné rušení KI Automatu, šetrný `ES_SYSTEM_REQUIRED` zámek bez blokování zhasínání monitoru a trvalé uložení plánu v `config.json` přes restart PC i aktualizaci). Teprve ve startovní čtvrtek v `07:55` připraví/restartuje Chrome s čistou cache a mezi `07:59:40–08:45` (pokryje i `~08:05` na Světě H) počká na otevření CB, nastaví zkoušku `1–50` a předá do `F9`; v `autopilot_engine.py` a `browser_watchdog.py` zablokován automatický vstup z města do CB během přestávky mezi koly.
 - 2026-12-28:
   - **Sjednocení `forge_hammer_sync.py` s `Update-ForgeHammer.ps1` a Forge Hammerem 1.15/1.16:** do automatické synchronizace přidán i 3. modul `pm-diamanty.js` (`drozkar-glitch/PmDiamanty`), bezpečné načítání v `inject.js` přes `.catch(...)` bez předčasného navyšování interního počítadla `"internal"` a kontrola mostu `setupPmDiamantyStorageBridge()`.
 - 2026-12-24:

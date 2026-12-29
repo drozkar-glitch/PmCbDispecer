@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+from src.cb_season_calendar import is_cb_off_season_break
 from src.forge_hammer_sync import sync_forge_hammer_modules
 from src.win32_input import CB_TITLE_RE, IS_WIN, WORLD_TAG_RE
 from src.worlds_meta import get_world_spec
@@ -357,6 +358,22 @@ class BrowserWatchdog:
                 self._note = f"⏳ Čekám na dokreslení města ({spec['title']})..."
             time.sleep(9.5)
             if not self._running:
+                return
+
+            if is_cb_off_season_break():
+                stamp = time.strftime("%H:%M")
+                with self._lock:
+                    self._restart_count += 1
+                    self._last_restart_txt = stamp
+                    self._active_elapsed_s = 0.0
+                    self._note = f"✅ Poslední restart Chrome v {stamp} ({spec['title']} — přestávka CB, město načteno)"
+                self.engine.log(f"✅ Restart Chrome ({spec['title']}) hotov — přestávka mezi koly CB, zůstávám ve městě")
+                if restore_disp_off and self._running:
+                    time.sleep(0.9)
+                    with self._lock:
+                        self._manual_display_off = True
+                        self._manual_display_off_at = time.monotonic()
+                    self.engine.ctrl.turn_off_displays()
                 return
 
             entered_cb = self.engine._is_already_in_cb(self.engine._get_current_command()[1], target_world)
