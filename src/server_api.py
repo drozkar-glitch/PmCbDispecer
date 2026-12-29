@@ -320,7 +320,17 @@ class LocalDispatchServer:
                         return
                     if act == "arm_cb_trial":
                         if cbt is not None:
-                            st_cbt = cbt.arm(w_arg, data.get("trial"))
+                            raw_worlds = data.get("worlds")
+                            w_list = [str(x).strip() for x in raw_worlds if str(x).strip()] if isinstance(raw_worlds, list) else None
+                            st_cbt = cbt.arm(w_arg, data.get("trial"), worlds=w_list)
+                            self._reply_json({"ok": True, "cbTrial": st_cbt})
+                        else:
+                            self._reply_json({"ok": False, "error": "CB Trial starter unavailable"}, code=503)
+                        return
+                    if act == "toggle_cb_trial_world":
+                        if cbt is not None:
+                            inc = data.get("included") if isinstance(data.get("included"), bool) else None
+                            st_cbt = cbt.set_world_in_queue(w_arg or "H", included=inc, trial=data.get("trial"))
                             self._reply_json({"ok": True, "cbTrial": st_cbt})
                         else:
                             self._reply_json({"ok": False, "error": "CB Trial starter unavailable"}, code=503)
@@ -401,7 +411,23 @@ class LocalDispatchServer:
                         patch = data.get("patch")
                         if isinstance(patch, dict):
                             engine_ref.queue_browser_patch(patch, world=w_arg)
-                        self._reply_json({"ok": True})
+                        self._reply_json({"ok": True, "profile": engine_ref.get_world_profile(w_arg)})
+                        return
+                    if act == "update_world_profile":
+                        patch = data.get("patch") if isinstance(data.get("patch"), dict) else data
+                        prof = engine_ref.update_world_profile(w_arg, patch, push_to_browser=True)
+                        self._reply_json({"ok": True, "world": engine_ref.resolve_world(w_arg), "profile": prof})
+                        return
+                    if act == "move_world_priority":
+                        order_arg = data.get("order")
+                        if isinstance(order_arg, list) and order_arg:
+                            new_ord = engine_ref.set_world_priority_order([str(x) for x in order_arg])
+                        else:
+                            new_ord = engine_ref.move_world_priority(w_arg or "A", str(data.get("direction") or "up"))
+                        if cbt is not None and cbt.is_planned_quiet_wait():
+                            with cbt._lock:
+                                cbt._refresh_planned_wait_note_locked()
+                        self._reply_json({"ok": True, "worldPriorityOrder": new_ord})
                         return
                     if act == "display_off":
                         ok = engine_ref.turn_off_pc_displays()

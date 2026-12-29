@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import time
 from typing import Any
 
 from src.worlds_meta import get_world_spec, normalize_world_letter
+
+DEFAULT_WORLD_PRIORITY: tuple[str, ...] = ("H", "A", "B", "C", "D", "E", "F", "G")
 
 H_PREEMPT_UNLOCK_LEAD_SEC = 8.0
 SECONDARY_WAKE_LEAD_SEC = 7.2
@@ -30,9 +33,69 @@ class MultiWorldScheduler:
         self.manual_focus_until: float = 0.0
         self.idle_since: float = 0.0
 
+    def get_priority_order(self) -> list[str]:
+        """Vrati kompletni poradi priorit svetu A-H, kde Svet H je VZDY pevne na 1. miste."""
+        with self.engine._lock:
+            raw = self.engine.config.get("world_priority_order")
+            out: list[str] = ["H"]
+            if isinstance(raw, list):
+                for item in raw:
+                    ltr = normalize_world_letter(str(item or ""), "")
+                    if ltr and ltr in DEFAULT_WORLD_PRIORITY and ltr not in out:
+                        out.append(ltr)
+            for fallback_w in DEFAULT_WORLD_PRIORITY:
+                if fallback_w not in out:
+                    out.append(fallback_w)
+            return out
+
+    def set_priority_order(self, order: Iterable[str]) -> list[str]:
+        clean: list[str] = ["H"]
+        for item in order:
+            ltr = normalize_world_letter(str(item or ""), "")
+            if ltr and ltr in DEFAULT_WORLD_PRIORITY and ltr not in clean:
+                clean.append(ltr)
+        for fallback_w in DEFAULT_WORLD_PRIORITY:
+            if fallback_w not in clean:
+                clean.append(fallback_w)
+        with self.engine._lock:
+            self.engine.config["world_priority_order"] = clean
+            self.engine.save_config()
+        self.engine.log(f"🥇 Uloženo pořadí priorit světů: {' → '.join(clean)}")
+        return clean
+
+    def move_world_priority(self, world: str, direction: str) -> list[str]:
+        """Posune vedlejsi svet A-G o 1 pozici nahoru ('up') nebo dolu ('down'). Svet H je zamceny na #1."""
+        ltr = normalize_world_letter(world, "H")
+        order = self.get_priority_order()
+        if ltr == "H" or ltr not in order:
+            return order
+        idx = order.index(ltr)
+        d_clean = str(direction or "").strip().lower()
+        if d_clean in ("up", "left", "prev", "-1") and idx > 1:
+            order[idx - 1], order[idx] = order[idx], order[idx - 1]
+            return self.set_priority_order(order)
+        if d_clean in ("down", "right", "next", "+1", "1") and idx < len(order) - 1:
+            order[idx + 1], order[idx] = order[idx], order[idx + 1]
+            return self.set_priority_order(order)
+        return order
+
+    def world_priority_index(self, world: str) -> int:
+        ltr = normalize_world_letter(world, "H")
+        if ltr == "H":
+            return 0
+        order = self.get_priority_order()
+        return order.index(ltr) if ltr in order else 99
+
+    def sort_worlds(self, worlds: Iterable[str]) -> list[str]:
+        order = self.get_priority_order()
+        rank_map = {w: idx for idx, w in enumerate(order)}
+        unique = {normalize_world_letter(w, "") for w in worlds if str(w or "").strip()}
+        unique.discard("")
+        return sorted(unique, key=lambda w: (rank_map.get(w, 99), w))
+
     def ordered_watched(self) -> list[str]:
         with self.engine._lock:
-            return sorted(self.watched_worlds, key=lambda w: (0 if w == "H" else 1, w))
+            return self.sort_worlds(self.watched_worlds)
 
     def is_world_watched(self, world: str | None = None) -> bool:
         ltr = normalize_world_letter(world, self.engine.active_world) if world else self.engine.active_world
@@ -273,7 +336,7 @@ class MultiWorldScheduler:
             return True
         return False
 
-    def _work_rank(self, world: str, cmd: str, unlock_in: float) -> tuple[int, int, float, str]:
+    def _work_rank(self, world: str, cmd: str, unlock_in: float) -> tuple[int, int, int, float, str]:
         if cmd.startswith("FIGHT:"):
             tier = 0
         elif cmd.startswith("OPEN:") or (cmd.startswith("ENTER_CB:") and unlock_in <= H_CITY_PREEMPT_ACTIVE_FIGHT_LEAD_SEC):
@@ -291,7 +354,8 @@ class MultiWorldScheduler:
         else:
             tier = 9
         sticky = 0 if world == self.exec_world else 1
-        return (tier, sticky, unlock_in, world)
+        prio_idx = self.world_priority_index(world)
+        return (tier, sticky, prio_idx, unlock_in, world)
 
     def _perform_handover(
         self,
@@ -471,7 +535,7 @@ class MultiWorldScheduler:
             else:
                 sec_imm = [w for w in sec_worlds if 0.0 < states[w][2] <= SECONDARY_WAKE_LEAD_SEC]
                 if sec_imm and h_unl > 16.0:
-                    sec_imm.sort(key=lambda w: states[w][2])
+                    sec_imm.sort(key=lambda w: (self.world_priority_index(w), states[w][2]))
                     chosen_w = sec_imm[0]
                     self.idle_since = 0.0
                 elif self.exec_world in sec_worlds and mono < self.manual_focus_until:

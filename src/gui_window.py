@@ -142,6 +142,7 @@ class DispecerMainWindow(QMainWindow):
         self._pending_update: dict[str, Any] | None = None
         self._update_busy = False
         self._last_upd_check_mono = 0.0
+        self._last_profile_world_sig = ""
 
         self._sig_update_checked.connect(self._on_update_checked)
         self._sig_update_progress.connect(self._on_update_progress)
@@ -149,8 +150,8 @@ class DispecerMainWindow(QMainWindow):
 
         self.setWindowTitle(f"PM CB Dispečer v{self._app_version} — FoE Autopilot (CB + KI) & VPN Server")
         self.setWindowIcon(app_icon)
-        self.setMinimumSize(655, 865)
-        self.resize(705, 925)
+        self.setMinimumSize(665, 920)
+        self.resize(720, 975)
 
         self._build_ui()
         self._setup_tray()
@@ -323,17 +324,49 @@ class DispecerMainWindow(QMainWindow):
         for b in (self.btn_mode, self.btn_unl, self.btn_camps):
             r3.addWidget(b, 1)
         act_lay.addLayout(r3)
+
+        r4 = QHBoxLayout()
+        self.lbl_prio_info = QLabel("🥇 Priorita: #1 Svět H")
+        self.lbl_prio_info.setProperty("class", "sub")
+        r4.addWidget(self.lbl_prio_info, 1)
+        self.btn_prio_up = QPushButton("▲ Vyšší priorita")
+        self.btn_prio_up.setToolTip("Posune vybraný vedlejší svět v pořadí bojů i startu CB dopředu (Svět H je vždy #1)")
+        self.btn_prio_up.clicked.connect(lambda: self._move_active_world_priority("up"))
+        r4.addWidget(self.btn_prio_up)
+        self.btn_prio_down = QPushButton("▼ Nižší")
+        self.btn_prio_down.setToolTip("Posune vybraný vedlejší svět v pořadí bojů i startu CB dozadu")
+        self.btn_prio_down.clicked.connect(lambda: self._move_active_world_priority("down"))
+        r4.addWidget(self.btn_prio_down)
+        self.btn_panel_vis = QPushButton("👁️ Panel ve hře: SKRYTÝ")
+        self.btn_panel_vis.setToolTip("Zobrazí nebo úplně skryje plovoucí panel PM CB Štít uvnitř hry (ve hře i klávesou Alt+S)")
+        self.btn_panel_vis.clicked.connect(self._toggle_browser_panel_hidden)
+        r4.addWidget(self.btn_panel_vis)
+        act_lay.addLayout(r4)
         main.addWidget(act_card)
 
         cbt_card, cbt_lay = self._make_card()
         cbt_top = QHBoxLayout()
-        lbl_cbt_t = QLabel("🎯 Start kola CB & Zkouška (1–50)")
+        lbl_cbt_t = QLabel("🎯 Start kola CB & Zkouška (1–50 • více světů, priorita H)")
         lbl_cbt_t.setProperty("class", "secTitle")
         cbt_top.addWidget(lbl_cbt_t, 1)
         self.lbl_cbt_badge = QLabel("⏸ VYPNUTO")
         self.lbl_cbt_badge.setProperty("class", "badge")
         cbt_top.addWidget(self.lbl_cbt_badge)
         cbt_lay.addLayout(cbt_top)
+
+        cbt_q_row = QHBoxLayout()
+        cbt_q_row.setSpacing(5)
+        cbt_q_row.addWidget(QLabel("Fronta startu:"))
+        self.cbt_queue_btns: dict[str, QPushButton] = {}
+        for spec in sorted(FOE_WORLDS, key=lambda w: (0 if w["letter"] == "H" else 1, w["letter"])):
+            qltr = spec["letter"]
+            qb = QPushButton(f"{qltr}:50")
+            qb.setProperty("class", "wdChip")
+            qb.setToolTip(f"Kliknutím přidáš/odebereš {spec['title']} ({spec['czCode']}) do fronty startu CB")
+            qb.clicked.connect(lambda _chk=False, w=qltr: self._toggle_cbt_queue_world(w))
+            cbt_q_row.addWidget(qb, 1)
+            self.cbt_queue_btns[qltr] = qb
+        cbt_lay.addLayout(cbt_q_row)
 
         cbt_row = QHBoxLayout()
         cbt_row.addWidget(QLabel("Svět:"))
@@ -445,9 +478,9 @@ class DispecerMainWindow(QMainWindow):
         self.sp_att.setSingleStep(5)
         self.sp_att.setValue(110)
         lim_row.addWidget(self.sp_att)
-        btn_push_lim = QPushButton("💾 Poslat limity do aktivního světa")
-        btn_push_lim.clicked.connect(self._push_limits_to_browser)
-        lim_row.addWidget(btn_push_lim)
+        self.btn_push_lim = QPushButton("💾 Uložit profil & limity světa")
+        self.btn_push_lim.clicked.connect(self._push_limits_to_browser)
+        lim_row.addWidget(self.btn_push_lim)
         lim_row.addStretch(1)
         cfg_lay.addLayout(lim_row)
         main.addWidget(cfg_card)
@@ -553,6 +586,19 @@ class DispecerMainWindow(QMainWindow):
         self.engine.log(f"💾 Uložena Zkouška {saved_tr} pro {spec['title']} ({spec['czCode']})")
         self.refresh_ui()
 
+    def _toggle_cbt_queue_world(self, world: str) -> None:
+        cbt = getattr(self.engine, "cb_trial", None)
+        if cbt is None:
+            return
+        idx_cbt = self.cmb_cbt_world.findData(world)
+        if idx_cbt >= 0 and self.cmb_cbt_world.currentIndex() != idx_cbt:
+            self._updating_cbt_ui = True
+            self.cmb_cbt_world.setCurrentIndex(idx_cbt)
+            self.sp_cbt_trial.setValue(int(cbt.get_world_trial(world)))
+            self._updating_cbt_ui = False
+        cbt.set_world_in_queue(world)
+        self.refresh_ui()
+
     def _toggle_cb_trial(self) -> None:
         cbt = getattr(self.engine, "cb_trial", None)
         if cbt is None:
@@ -562,7 +608,11 @@ class DispecerMainWindow(QMainWindow):
         else:
             ltr = self._selected_cbt_world()
             tr = int(self.sp_cbt_trial.value())
-            st = cbt.arm(ltr, tr)
+            cbt.save_world_trial(ltr, tr)
+            queued = cbt.get_queued_worlds()
+            if ltr not in queued:
+                queued.append(ltr)
+            st = cbt.arm(ltr, tr, worlds=queued)
             self._last_server_cbt_sig = (str(st.get("targetWorld") or ltr), int(st.get("trial") or tr))
         self.refresh_ui()
 
@@ -678,17 +728,70 @@ class DispecerMainWindow(QMainWindow):
             )
 
     def _toggle_browser_mode(self) -> None:
-        self.engine.queue_browser_patch({"fightUnmarked": not bool(self.engine.telemetry.get("fightUnmarked"))})
+        cur = self.engine.get_world_profile(self.engine.active_world).get("fightUnmarked", True)
+        if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
+            cur = bool(self.engine.telemetry.get("fightUnmarked", cur))
+        saved = self.engine.update_world_profile(self.engine.active_world, {"fightUnmarked": not bool(cur)})
+        self.engine.log(
+            f"🎯 Profil {get_world_spec(self.engine.active_world)['title']}: Cíl = "
+            + ("VŠECHNY OTEVŘENÉ" if saved["fightUnmarked"] else "JEN TERČE")
+        )
+        self.refresh_ui()
 
     def _toggle_browser_unl(self) -> None:
-        self.engine.queue_browser_patch({"ignoreLimits": not bool(self.engine.telemetry.get("ignoreLimits"))})
+        cur = self.engine.get_world_profile(self.engine.active_world).get("ignoreLimits", False)
+        if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
+            cur = bool(self.engine.telemetry.get("ignoreLimits", cur))
+        saved = self.engine.update_world_profile(self.engine.active_world, {"ignoreLimits": not bool(cur)})
+        self.engine.log(
+            f"♾️ Profil {get_world_spec(self.engine.active_world)['title']}: Bez limitů = "
+            + ("ZAP" if saved["ignoreLimits"] else "VYP")
+        )
+        self.refresh_ui()
 
     def _toggle_browser_camps(self) -> None:
-        self.engine.queue_browser_patch({"autoBuildCamps": not bool(self.engine.telemetry.get("autoBuildCamps"))})
+        cur = self.engine.get_world_profile(self.engine.active_world).get("autoBuildCamps", False)
+        if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
+            cur = bool(self.engine.telemetry.get("autoBuildCamps", cur))
+        saved = self.engine.update_world_profile(self.engine.active_world, {"autoBuildCamps": not bool(cur)})
+        self.engine.log(
+            f"🏰 Profil {get_world_spec(self.engine.active_world)['title']}: Stavba táborů = "
+            + ("ZAP" if saved["autoBuildCamps"] else "VYP")
+        )
+        self.refresh_ui()
+
+    def _toggle_browser_panel_hidden(self) -> None:
+        cur = self.engine.get_world_profile(self.engine.active_world).get("panelHidden", True)
+        if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
+            cur = bool(self.engine.telemetry.get("panelHidden", cur))
+        saved = self.engine.update_world_profile(self.engine.active_world, {"panelHidden": not bool(cur)})
+        self.engine.log(
+            f"👁️ Panel Štítu ve hře ({get_world_spec(self.engine.active_world)['title']}): "
+            + ("SKRYTÝ (Alt+S pro zobrazení)" if saved["panelHidden"] else "VIDITELNÝ")
+        )
+        self.refresh_ui()
+
+    def _move_active_world_priority(self, direction: str) -> None:
+        act_w = self.engine.active_world
+        if act_w == "H":
+            return
+        self.engine.move_world_priority(act_w, direction)
+        cbt = getattr(self.engine, "cb_trial", None)
+        if cbt is not None and cbt.is_planned_quiet_wait():
+            with cbt._lock:
+                cbt._refresh_planned_wait_note_locked()
+        self.refresh_ui()
 
     def _push_limits_to_browser(self) -> None:
-        self.engine.queue_browser_patch({"maxPenalty": self.sp_pen.value(), "maxAttrition": self.sp_att.value()})
-        self.engine.log(f"Odeslany limity ({self.engine.active_world}): postih {self.sp_pen.value()} %, osl. {self.sp_att.value()}")
+        act_w = self.engine.active_world
+        self.engine.update_world_profile(
+            act_w,
+            {"maxPenalty": self.sp_pen.value(), "maxAttrition": self.sp_att.value()},
+        )
+        self.engine.log(
+            f"💾 Uložen profil ({get_world_spec(act_w)['title']}): postih {self.sp_pen.value()} %, stop osl. {self.sp_att.value()}"
+        )
+        self.refresh_ui()
 
     def refresh_ui(self) -> None:
         s = self.engine.get_status_snapshot()
@@ -778,21 +881,36 @@ class DispecerMainWindow(QMainWindow):
         cbt_busy = bool(cbt.get("busy"))
         cbt_planned = bool(cbt.get("plannedWait"))
         cbt_short_dt = str(cbt.get("nextRoundShortDate") or "").strip()
+        cbt_queued = [str(x) for x in (cbt.get("queuedWorlds") or [cbt_w]) if x]
+        cbt_q_set = set(cbt_queued)
+        cbt_by_w = cbt.get("trialsByWorld") or {}
+        cbt_q_short = ", ".join(f"{w}:{cbt_by_w.get(w, 50)}" for w in cbt_queued)
+
+        for qltr, qb in self.cbt_queue_btns.items():
+            q_in = qltr in cbt_q_set
+            q_tr = int(cbt_by_w.get(qltr) or 50)
+            qb.setText(f"{'✓ ' if q_in else ''}{qltr}:{q_tr}")
+            qb.setEnabled(not cbt_busy and (not cbt_on or cbt_planned))
+            if (qb.property("activeMode") == "true") != q_in:
+                qb.setProperty("activeMode", "true" if q_in else "false")
+                qb.style().unpolish(qb)
+                qb.style().polish(qb)
+
         self.b_cbt.setVisible(cbt_on or cbt_nd_busy)
         if cbt_nd_busy:
             self.b_cbt.setText(f"📅 Zkouška T: {cbt_w} (Zk. {cbt_tr})")
         elif cbt_on and cbt_planned:
             dt_part = f" • {cbt_short_dt}" if cbt_short_dt else ""
-            self.b_cbt.setText(f"📅 Plán CB: {cbt_w} (Zk. {cbt_tr}{dt_part})")
+            self.b_cbt.setText(f"📅 Plán CB: {cbt_q_short}{dt_part}")
         elif cbt_on:
-            self.b_cbt.setText(f"🎯 Start CB: {cbt_w} (Zk. {cbt_tr})")
+            self.b_cbt.setText(f"🎯 Start CB: {cbt_q_short}")
 
         srv_sig = (cbt_w, cbt_tr)
         if (
             self._last_server_cbt_sig != srv_sig
             and not self.sp_cbt_trial.hasFocus()
             and not self.cmb_cbt_world.hasFocus()
-        ) or cbt_on or cbt_nd_busy:
+        ) or (cbt_on and not cbt_planned) or cbt_nd_busy:
             self._updating_cbt_ui = True
             idx_cbt = self.cmb_cbt_world.findData(cbt_w)
             if idx_cbt >= 0:
@@ -804,10 +922,11 @@ class DispecerMainWindow(QMainWindow):
         sel_cbt_w = self._selected_cbt_world()
         sel_cbt_wi = worlds_by_ltr.get(sel_cbt_w) or {}
         sel_cbt_open = bool(sel_cbt_wi.get("windowOpen") or sel_cbt_wi.get("online"))
+        edit_locked = cbt_busy or (cbt_on and not cbt_planned)
 
-        self.cmb_cbt_world.setEnabled(not cbt_on and not cbt_busy)
-        self.sp_cbt_trial.setEnabled(not cbt_on and not cbt_busy)
-        self.btn_cbt_save.setEnabled(not cbt_on and not cbt_busy)
+        self.cmb_cbt_world.setEnabled(not edit_locked)
+        self.sp_cbt_trial.setEnabled(not edit_locked)
+        self.btn_cbt_save.setEnabled(not edit_locked)
         self.btn_cbt_next_day.setEnabled(sel_cbt_open and not cbt_on and not cbt_busy)
         self.btn_cbt_next_day.setText("⏳ Nastavuji (T)..." if cbt_nd_busy else "📅 Další den (T)")
         self.btn_cbt_arm.setEnabled(not cbt_nd_busy)
@@ -815,9 +934,9 @@ class DispecerMainWindow(QMainWindow):
             self.lbl_cbt_badge.setText(f"📅 MĚNÍM ({cbt_w} • Zk. {cbt_tr})")
         elif cbt_on and cbt_planned:
             dt_lbl = f" {cbt_short_dt}" if cbt_short_dt else ""
-            self.lbl_cbt_badge.setText(f"📅 PLÁN{dt_lbl} ({cbt_w} • Zk. {cbt_tr})")
+            self.lbl_cbt_badge.setText(f"📅 PLÁN{dt_lbl} ({cbt_q_short})")
         elif cbt_on:
-            self.lbl_cbt_badge.setText(f"🟢 AKTIVNÍ ({cbt_w} • Zk. {cbt_tr})")
+            self.lbl_cbt_badge.setText(f"🟢 AKTIVNÍ ({cbt_q_short})")
         else:
             act_tr_today = sel_cbt_wi.get("activeTrial")
             nd_tr_map = cbt.get("nextDayTrialsByWorld") or {}
@@ -831,13 +950,14 @@ class DispecerMainWindow(QMainWindow):
         if cbt.get("note"):
             self.lbl_cbt_note.setText(str(cbt["note"]))
 
+        arm_lbl = "⏹ Zrušit start CB" if cbt_on else f"🎯 Zapnout start CB ({', '.join(cbt_queued)})"
         if (self.btn_cbt_arm.property("armed") == "true") != cbt_on:
             self.btn_cbt_arm.setProperty("armed", "true" if cbt_on else "false")
-            self.btn_cbt_arm.setText("⏹ Zrušit start CB" if cbt_on else "🎯 Zapnout start CB")
+            self.btn_cbt_arm.setText(arm_lbl)
             self.btn_cbt_arm.style().unpolish(self.btn_cbt_arm)
             self.btn_cbt_arm.style().polish(self.btn_cbt_arm)
         else:
-            self.btn_cbt_arm.setText("⏹ Zrušit start CB" if cbt_on else "🎯 Zapnout start CB")
+            self.btn_cbt_arm.setText(arm_lbl)
 
         if cbt_nd_busy or (cbt_on and not (cbt_planned and ki_on)):
             self.lbl_status.setText(str(cbt.get("note") or "🎯 Nastavuji zkoušku CB..."))
@@ -920,14 +1040,39 @@ class DispecerMainWindow(QMainWindow):
         self.btn_enter_cb.setText(
             f"✅ Mapa CB otevřená ({act_spec['title']})" if in_cb else f"⚔️ Vstoupit do CB ({act_spec['title']})"
         )
-        self.btn_mode.setText("🗺️ Cíl: VŠECHNY OTEVŘENÉ" if t.get("fightUnmarked") else "🎯 Cíl: JEN TERČE")
-        self.btn_unl.setText("♾️ Bez limitů: ZAP" if t.get("ignoreLimits") else "♾️ Bez limitů: VYP")
-        self.btn_camps.setText("🏰 Oblehy: ZAP" if t.get("autoBuildCamps") else "🏰 Oblehy: VYP")
+        self.btn_mode.setText(
+            f"🗺️ Cíl ({act_w}): VŠECHNY" if t.get("fightUnmarked") else f"🎯 Cíl ({act_w}): JEN TERČE"
+        )
+        self.btn_unl.setText(
+            f"♾️ Bez limitů ({act_w}): ZAP" if t.get("ignoreLimits") else f"♾️ Bez limitů ({act_w}): VYP"
+        )
+        self.btn_camps.setText(
+            f"🏰 Oblehy ({act_w}): ZAP" if t.get("autoBuildCamps") else f"🏰 Oblehy ({act_w}): VYP"
+        )
 
-        if not self.sp_pen.hasFocus() and t.get("maxPenalty") is not None:
-            self.sp_pen.setValue(int(t["maxPenalty"]))
-        if not self.sp_att.hasFocus() and t.get("maxAttrition") is not None:
-            self.sp_att.setValue(int(t["maxAttrition"]))
+        prio_order = [str(x) for x in (s.get("worldPriorityOrder") or ["H", "A", "B", "C", "D", "E", "F", "G"]) if x]
+        act_rank = (prio_order.index(act_w) + 1) if act_w in prio_order else 8
+        prio_chain = " → ".join(prio_order[:5]) + ("…" if len(prio_order) > 5 else "")
+        self.lbl_prio_info.setText(
+            f"🥇 Priorita {act_spec['title']}: #{act_rank}"
+            + (" (H je vždy #1)" if act_w == "H" else f"  •  Pořadí: {prio_chain}")
+        )
+        self.btn_prio_up.setEnabled(act_w != "H" and act_rank > 2)
+        self.btn_prio_down.setEnabled(act_w != "H" and act_rank < len(prio_order))
+        panel_hid = bool(t.get("panelHidden", True))
+        self.btn_panel_vis.setText(
+            "👁️ Panel ve hře: SKRYTÝ" if panel_hid else "👁️ Panel ve hře: VIDITELNÝ"
+        )
+        self.btn_push_lim.setText(f"💾 Uložit limity ({act_spec['title']})")
+
+        prof_sig = f"{act_w}:{t.get('maxPenalty')}:{t.get('maxAttrition')}"
+        world_switched = not self._last_profile_world_sig.startswith(f"{act_w}:")
+        if world_switched or (not self.sp_pen.hasFocus() and not self.sp_att.hasFocus() and prof_sig != self._last_profile_world_sig):
+            if t.get("maxPenalty") is not None:
+                self.sp_pen.setValue(int(t["maxPenalty"]))
+            if t.get("maxAttrition") is not None:
+                self.sp_att.setValue(int(t["maxAttrition"]))
+            self._last_profile_world_sig = prof_sig
 
         logs_joined = "\n".join(s.get("logs") or [])
         if logs_joined != self._last_log_sig:
@@ -1139,6 +1284,7 @@ class DispecerMainWindow(QMainWindow):
             "ki_active": bool(ki_mod is not None and getattr(ki_mod, "active", False)),
             "cbt_armed": bool(cbt_mod is not None and getattr(cbt_mod, "armed", False)),
             "cbt_world": cbt_w,
+            "cbt_worlds": list(cbt_mod.get_queued_worlds()) if (cbt_mod is not None and hasattr(cbt_mod, "get_queued_worlds")) else [cbt_w],
             "cbt_trial": int(cbt_mod.get_world_trial(cbt_w)) if cbt_mod is not None else 50,
         }
         self.engine.save_config()

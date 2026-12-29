@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v7';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v8';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -174,12 +174,14 @@ body {
 
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
-    <b style="font-size:13px;">🎯 Start kola CB &amp; Zkouška (1–50)</b>
+    <b style="font-size:13px;">🎯 Start kola CB &amp; Zkouška (více světů • priorita H)</b>
     <span class="badge" id="b-cbt-state">⏸ VYPNUTO</span>
   </div>
+  <div class="sub" style="margin-bottom:5px;font-weight:600;">Fronta světů pro start CB (ťuknutím přidáš/odebereš svět):</div>
+  <div class="badges" id="cbt-queue-chips" style="margin-bottom:8px;"></div>
   <div class="grid2" style="margin-bottom:8px;">
     <div>
-      <label style="display:block;font-size:11px;color:var(--sub);font-weight:600;margin-bottom:4px;">Svět pro start CB</label>
+      <label style="display:block;font-size:11px;color:var(--sub);font-weight:600;margin-bottom:4px;">Upravit zkoušku světa</label>
       <select class="inp" id="sel-cbt-world">
         <option value="H">Svět H (cz8)</option>
         <option value="A">Svět A (cz1)</option>
@@ -201,7 +203,7 @@ body {
     <button class="btn" id="btn-cbt-save">💾 Uložit zkoušku</button>
     <button class="btn btn-main" id="btn-cbt-arm">🎯 Zapnout start CB</button>
   </div>
-  <div class="sub" id="cbt-note">Před 8:00 zkontroluje/restartuje Chrome (vyčistí cache), počká na start CB (i po 8:05), nastaví zkoušku a předá do F9.</div>
+  <div class="sub" id="cbt-note">Před 8:00 zkontroluje/restartuje Chrome, spustí nové kolo CB podle priority (H vždy 1.), nahraje profil světa a předá do F9.</div>
 </div>
 
 <div class="card">
@@ -217,11 +219,21 @@ body {
 </div>
 
 <div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:7px;gap:6px;">
+    <b style="font-size:13px;" id="prof-card-title">⚔️ Bojový profil &amp; Priorita (Svět H)</b>
+    <span class="badge" id="b-prio-rank">🥇 #1</span>
+  </div>
+  <div class="grid2" style="margin-bottom:7px;">
+    <button class="btn" id="btn-prio-up">▲ Vyšší priorita</button>
+    <button class="btn" id="btn-prio-down">▼ Nižší priorita</button>
+  </div>
+  <div class="sub" id="prio-order-note" style="margin-bottom:8px;">Pořadí: H → A → B → C → D → E → F → G</div>
   <button class="btn" id="btn-mode" style="margin-bottom:7px;">🎯 Cíl: JEN TERČE</button>
-  <div class="grid2">
+  <div class="grid2" style="margin-bottom:7px;">
     <button class="btn" id="btn-unl">♾️ Bez limitů: VYP</button>
     <button class="btn" id="btn-camps">🏰 Oblehy: VYP</button>
   </div>
+  <button class="btn" id="btn-panel-vis">👁️ Panel Štítu ve hře: SKRYTÝ</button>
 </div>
 
 <div class="card">
@@ -325,9 +337,18 @@ async function postAction(payload) {
 
 function pickWorld(ltr) {
   selectedWorld = ltr;
+  lastLimWorld = '';
   localStorage.setItem('pmcb_sel_world', ltr);
   const autoRunning = Boolean(lastState?.autoToggle || (Array.isArray(lastState?.watchedWorlds) && lastState.watchedWorlds.length > 0));
   postAction({action: 'select_world', world: ltr, focusWindow: !autoRunning});
+}
+
+let lastLimWorld = '';
+function toggleCbtQueueWorld(ltr) {
+  document.getElementById('sel-cbt-world').value = ltr;
+  const byW = lastState?.cbTrial?.trialsByWorld || {};
+  if (byW[ltr] !== undefined) document.getElementById('in-cbt-trial').value = byW[ltr];
+  postAction({action: 'toggle_cb_trial_world', world: ltr});
 }
 
 document.getElementById('btn-extra-w').onclick = () => {
@@ -369,20 +390,25 @@ document.getElementById('btn-cbt-arm').onclick = () => {
     const w = document.getElementById('sel-cbt-world').value || 'H';
     const tr = Math.max(1, Math.min(50, Number(document.getElementById('in-cbt-trial').value) || 50));
     document.getElementById('in-cbt-trial').value = tr;
+    const curQueued = Array.isArray(lastState?.cbTrial?.queuedWorlds) ? [...lastState.cbTrial.queuedWorlds] : [];
+    if (!curQueued.includes(w)) curQueued.push(w);
     selectedWorld = w;
     localStorage.setItem('pmcb_sel_world', w);
-    postAction({action: 'arm_cb_trial', world: w, trial: tr});
+    postAction({action: 'arm_cb_trial', world: w, trial: tr, worlds: curQueued});
   }
 };
 document.getElementById('btn-ki-toggle').onclick = () => postAction({action: 'toggle_ki', world: selectedWorld});
 document.getElementById('btn-enter-ki').onclick = () => postAction({action: 'enter_ki', world: selectedWorld});
-document.getElementById('btn-mode').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
-document.getElementById('btn-unl').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {ignoreLimits: !Boolean(lastState?.telemetry?.ignoreLimits)}});
-document.getElementById('btn-camps').onclick = () => postAction({action: 'browser_patch', world: selectedWorld, patch: {autoBuildCamps: !Boolean(lastState?.telemetry?.autoBuildCamps)}});
+document.getElementById('btn-prio-up').onclick = () => postAction({action: 'move_world_priority', world: selectedWorld, direction: 'up'});
+document.getElementById('btn-prio-down').onclick = () => postAction({action: 'move_world_priority', world: selectedWorld, direction: 'down'});
+document.getElementById('btn-mode').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
+document.getElementById('btn-unl').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {ignoreLimits: !Boolean(lastState?.telemetry?.ignoreLimits)}});
+document.getElementById('btn-camps').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {autoBuildCamps: !Boolean(lastState?.telemetry?.autoBuildCamps)}});
+document.getElementById('btn-panel-vis').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {panelHidden: !Boolean(lastState?.telemetry?.panelHidden ?? true)}});
 document.getElementById('btn-save-lim').onclick = () => {
   editingInputs = false;
   postAction({
-    action: 'browser_patch',
+    action: 'update_world_profile',
     world: selectedWorld,
     patch: {
       maxPenalty: Number(document.getElementById('in-pen').value) || 20,
@@ -542,6 +568,19 @@ async function refreshStatus() {
 
     const cbtNdBusy = Boolean(cbt.nextDayBusy);
     const cbtBusy = Boolean(cbt.busy);
+    const cbtQueued = Array.isArray(cbt.queuedWorlds) && cbt.queuedWorlds.length ? cbt.queuedWorlds : [cbt.targetWorld || 'H'];
+    const cbtQSet = new Set(cbtQueued);
+    const cbtByW = cbt.trialsByWorld || {};
+    const cbtQShort = cbtQueued.map(w => `${w}:${cbtByW[w] ?? 50}`).join(', ');
+    const prioOrder = Array.isArray(s.worldPriorityOrder) && s.worldPriorityOrder.length ? s.worldPriorityOrder : ['H','A','B','C','D','E','F','G'];
+    const editCbtLocked = cbtBusy || (cbtOn && !cbtPlanned);
+
+    document.getElementById('cbt-queue-chips').innerHTML = prioOrder.map(ltr => {
+      const inc = cbtQSet.has(ltr);
+      const qTr = cbtByW[ltr] ?? 50;
+      return `<button class="tbtn ${inc ? 'armed-w' : ''}" style="padding:6px 9px;" ${editCbtLocked ? 'disabled' : ''} onclick="toggleCbtQueueWorld('${ltr}')">${inc ? '✓ ' : ''}${ltr}:${qTr}</button>`;
+    }).join('');
+
     const bCbtTop = document.getElementById('b-cbt');
     if (cbtOn || cbtNdBusy) {
       bCbtTop.style.display = 'inline-block';
@@ -549,8 +588,8 @@ async function refreshStatus() {
       bCbtTop.textContent = cbtNdBusy
         ? `📅 Zkouška T: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`
         : (cbtPlanned
-            ? `📅 Plán CB: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50}${cbtShortDt ? ' • ' + cbtShortDt : ''})`
-            : `🎯 Start CB: ${cbt.targetWorld || 'H'} (Zk. ${cbt.trial || 50})`);
+            ? `📅 Plán CB: ${cbtQShort}${cbtShortDt ? ' • ' + cbtShortDt : ''}`
+            : `🎯 Start CB: ${cbtQShort}`);
     } else {
       bCbtTop.style.display = 'none';
     }
@@ -563,20 +602,20 @@ async function refreshStatus() {
       ? `📅 MĚNÍM (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`
       : (cbtOn
           ? (cbtPlanned
-              ? `📅 PLÁN${cbtShortDt ? ' ' + cbtShortDt : ''} (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`
-              : `🟢 AKTIVNÍ (${cbt.targetWorld || 'H'} • ${cbt.trial || 50})`)
+              ? `📅 PLÁN${cbtShortDt ? ' ' + cbtShortDt : ''} (${cbtQShort})`
+              : `🟢 AKTIVNÍ (${cbtQShort})`)
           : (selCbtRt.activeTrial
               ? (ndTrVal && ndTrVal !== selCbtRt.activeTrial ? `Dnes Zk. ${selCbtRt.activeTrial} → Zítra ${ndTrVal}` : `Dnes Zk. ${selCbtRt.activeTrial}`)
               : '⏸ VYPNUTO'));
     bCbtState.className = 'badge ' + ((cbtOn || cbtNdBusy) ? 'ok' : '');
-    if (!editingCbt && (!cbtSyncedOnce || cbtOn || cbtNdBusy)) {
+    if (!editingCbt && (!cbtSyncedOnce || (cbtOn && !cbtPlanned) || cbtNdBusy)) {
       if (cbt.targetWorld) document.getElementById('sel-cbt-world').value = cbt.targetWorld;
       if (cbt.trial !== undefined) document.getElementById('in-cbt-trial').value = cbt.trial;
       cbtSyncedOnce = true;
     }
-    document.getElementById('sel-cbt-world').disabled = cbtOn || cbtBusy;
-    document.getElementById('in-cbt-trial').disabled = cbtOn || cbtBusy;
-    document.getElementById('btn-cbt-save').disabled = cbtOn || cbtBusy;
+    document.getElementById('sel-cbt-world').disabled = editCbtLocked;
+    document.getElementById('in-cbt-trial').disabled = editCbtLocked;
+    document.getElementById('btn-cbt-save').disabled = editCbtLocked;
     const btnCbtNd = document.getElementById('btn-cbt-nextday');
     btnCbtNd.disabled = !selCbtOpen || cbtOn || cbtBusy;
     btnCbtNd.textContent = cbtNdBusy
@@ -584,7 +623,7 @@ async function refreshStatus() {
       : (selCbtOpen ? `📅 Změnit zkoušku na další den (T • Svět ${selCbtW})` : `⚪ Svět ${selCbtW} není zapnutý (změna na další den)`);
     const btnCbtArm = document.getElementById('btn-cbt-arm');
     btnCbtArm.disabled = cbtNdBusy;
-    btnCbtArm.textContent = cbtOn ? '⏹ Zrušit start CB' : '🎯 Zapnout start CB';
+    btnCbtArm.textContent = cbtOn ? '⏹ Zrušit start CB' : `🎯 Zapnout start CB (${cbtQueued.join(', ')})`;
     btnCbtArm.classList.toggle('armed', cbtOn);
     if (cbt.note) document.getElementById('cbt-note').textContent = cbt.note;
 
@@ -598,14 +637,25 @@ async function refreshStatus() {
     document.getElementById('b-ki-fights').className = 'badge ' + (kiOn ? 'ok' : '');
     if (ki.note) document.getElementById('ki-note').textContent = ki.note;
 
-    document.getElementById('btn-mode').textContent = t.fightUnmarked ? '🗺️ Cíl: VŠECHNY OTEVŘENÉ' : '🎯 Cíl: JEN TERČE';
-    document.getElementById('btn-unl').onclick && (document.getElementById('btn-unl').textContent = t.ignoreLimits ? '♾️ Bez limitů: ZAP' : '♾️ Bez limitů: VYP');
-    document.getElementById('btn-camps').textContent = t.autoBuildCamps ? '🏰 Oblehy: ZAP' : '🏰 Oblehy: VYP';
+    const selRank = Math.max(1, prioOrder.indexOf(selectedWorld) + 1);
+    document.getElementById('prof-card-title').textContent = `⚔️ Bojový profil & Priorita (Svět ${selectedWorld})`;
+    document.getElementById('b-prio-rank').textContent = selectedWorld === 'H' ? '🥇 #1 (H vždy 1.)' : `🥇 Priorita #${selRank}`;
+    document.getElementById('prio-order-note').textContent = `Pořadí bojů & startu CB: ${prioOrder.join(' → ')}`;
+    document.getElementById('btn-prio-up').disabled = (selectedWorld === 'H' || selRank <= 2);
+    document.getElementById('btn-prio-down').disabled = (selectedWorld === 'H' || selRank >= prioOrder.length);
 
-    if (!editingInputs && s.bridgeOnline) {
+    document.getElementById('btn-mode').textContent = t.fightUnmarked ? `🗺️ Cíl (${selectedWorld}): VŠECHNY OTEVŘENÉ` : `🎯 Cíl (${selectedWorld}): JEN TERČE`;
+    document.getElementById('btn-unl').textContent = t.ignoreLimits ? `♾️ Bez limitů (${selectedWorld}): ZAP` : `♾️ Bez limitů (${selectedWorld}): VYP`;
+    document.getElementById('btn-camps').textContent = t.autoBuildCamps ? `🏰 Oblehy (${selectedWorld}): ZAP` : `🏰 Oblehy (${selectedWorld}): VYP`;
+    const pHid = (t.panelHidden !== undefined) ? Boolean(t.panelHidden) : true;
+    document.getElementById('btn-panel-vis').textContent = pHid ? `👁️ Panel Štítu ve hře (${selectedWorld}): SKRYTÝ` : `👁️ Panel Štítu ve hře (${selectedWorld}): VIDITELNÝ`;
+    document.getElementById('btn-save-lim').textContent = `💾 Uložit limity (Svět ${selectedWorld})`;
+
+    if (!editingInputs || lastLimWorld !== selectedWorld) {
       if (t.maxPenalty !== undefined) document.getElementById('in-pen').value = t.maxPenalty;
       if (t.maxAttrition !== undefined) document.getElementById('in-att').value = t.maxAttrition;
       if (t.stopMargin !== undefined) document.getElementById('in-mar').value = t.stopMargin;
+      lastLimWorld = selectedWorld;
     }
 
     const iv = Number(wd.intervalMin ?? 60);

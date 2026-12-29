@@ -150,9 +150,12 @@ def main() -> int:
                 silent_beep=True,
             )
         if resume_state.get("cbt_armed") and not res_watched:
+            raw_cbt_ws = resume_state.get("cbt_worlds")
+            cbt_ws = [str(x).strip() for x in raw_cbt_ws if str(x).strip()] if isinstance(raw_cbt_ws, list) else None
             cb_trial.arm(
                 str(resume_state.get("cbt_world") or "H"),
                 int(resume_state.get("cbt_trial") or 50),
+                worlds=cbt_ws,
                 silent=True,
                 source="Obnova po aktualizaci",
             )
@@ -172,7 +175,7 @@ def main() -> int:
                 "Nová verze běží u hodin — pokračuji v KI Automatu."
                 if ki_auto.active
                 else (
-                    f"Nová verze běží u hodin — naplánovaný start CB ({cb_trial.target_world} • Zk. {cb_trial.get_world_trial(cb_trial.target_world)}) zůstává aktivní."
+                    f"Nová verze běží u hodin — naplánovaný start CB ({cb_trial._format_queue_summary()}) zůstává aktivní."
                     if cb_trial.armed
                     else "Nová verze běží schovaná na pozadí v liště u hodin."
                 )

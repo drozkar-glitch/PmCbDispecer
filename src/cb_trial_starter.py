@@ -55,6 +55,8 @@ class CbTrialStarter:
         self._next_day_abort = False
         self._planned_for_epoch = 0
         self._active_mode_prepared = False
+        self._completed_worlds: set[str] = set()
+        self._world_started_mono: dict[str, float] = {}
         self._live_active_by_world: dict[str, int] = {}
         self._live_selected_by_world: dict[str, int] = {}
 
@@ -69,6 +71,10 @@ class CbTrialStarter:
             self.engine.save_config()
         init_w = normalize_world_letter(str(self.engine.config.get("cb_trial_target_world") or "H"), "H")
         self.target_world = init_w
+        raw_sel_w = self.engine.config.get("cb_trial_selected_worlds")
+        if not isinstance(raw_sel_w, list) or not raw_sel_w:
+            self.engine.config["cb_trial_selected_worlds"] = [init_w]
+            self.engine.save_config()
         if self.engine.config.get("cb_trial_target_world") != init_w:
             self.engine.config["cb_trial_target_world"] = init_w
             self.engine.save_config()
@@ -192,12 +198,87 @@ class CbTrialStarter:
         with self._lock:
             self._active_mode_prepared = True
 
+    def _sort_worlds_prio(self, worlds: Any) -> list[str]:
+        if hasattr(self.engine, "sort_worlds_by_priority"):
+            return self.engine.sort_worlds_by_priority(worlds)
+        uniq = {normalize_world_letter(str(w or ""), "") for w in (worlds or []) if str(w or "").strip()}
+        uniq.discard("")
+        return sorted(uniq, key=lambda w: (0 if w == "H" else 1, w))
+
+    def get_queued_worlds(self) -> list[str]:
+        """Vrati svety vybrane pro start CB serazene podle priority (Svet H vzdy #1)."""
+        with self.engine._lock:
+            raw = self.engine.config.get("cb_trial_selected_worlds")
+        ordered = self._sort_worlds_prio(raw if isinstance(raw, list) else [])
+        if not ordered:
+            ordered = [normalize_world_letter(self.target_world, "H")]
+        return ordered
+
+    def _format_queue_summary(self, worlds: list[str] | None = None) -> str:
+        lst = worlds if worlds is not None else self.get_queued_worlds()
+        return " → ".join(f"{w}:Zk.{self.get_world_trial(w)}" for w in lst)
+
+    def _refresh_planned_wait_note_locked(self) -> None:
+        if not (self.armed and self._phase == "PLANNED_WAIT"):
+            return
+        cal = get_cb_calendar_state()
+        q_worlds = self.get_queued_worlds()
+        self.target_world = q_worlds[0]
+        q_txt = self._format_queue_summary(q_worlds)
+        self._note = (
+            f"📅 Naplánováno na {cal['nextStartLabel']} (za {cal['countdownToStartTxt']}) • "
+            f"Fronta startu: {q_txt} — do čtvrtka 07:55 v klidu."
+        )
+
+    def set_world_in_queue(
+        self,
+        world: str,
+        included: bool | None = None,
+        trial: Any = None,
+    ) -> dict[str, Any]:
+        """Prida nebo odebere svet z fronty pro start CB (funguje i behem aktivniho PLANNED_WAIT)."""
+        ltr = normalize_world_letter(world, self.target_world)
+        if trial is not None:
+            self.save_world_trial(ltr, trial)
+        with self._lock:
+            cur = set(self.get_queued_worlds())
+            want_in = (ltr not in cur) if included is None else bool(included)
+            if want_in:
+                cur.add(ltr)
+                self._completed_worlds.discard(ltr)
+            else:
+                cur.discard(ltr)
+
+            if not cur:
+                if self.armed and self._phase == "PLANNED_WAIT":
+                    with self.engine._lock:
+                        self.engine.config["cb_trial_selected_worlds"] = [ltr]
+                        self.engine.save_config()
+                    return self.disarm(reason="Poslední svět odebrán — plánovaný start CB zrušen.")
+                # Kdyz je starter vypnuty, ponechame alespon prave vybrany svet
+                cur.add("H" if ltr != "H" else ltr)
+
+            ordered = self._sort_worlds_prio(cur)
+            self.target_world = ordered[0]
+            with self.engine._lock:
+                self.engine.config["cb_trial_selected_worlds"] = ordered
+                self.engine.config["cb_trial_target_world"] = self.target_world
+                self.engine.save_config()
+
+            q_txt = self._format_queue_summary(ordered)
+            if self.armed and self._phase == "PLANNED_WAIT":
+                self._refresh_planned_wait_note_locked()
+                self.engine.log(f"📅 Upravena fronta plánovaného startu CB: {q_txt}")
+            elif not self.armed and not self._next_day_busy:
+                self._note = f"Fronta pro start CB: {q_txt} (priorita H vždy 1.)."
+        return self.get_status_dict()
+
     def restore_persisted_arm_if_needed(self) -> bool:
         """Po restartu PC / Dispecera potichu obnovi predplanovany start CB, pokud jeho okno jeste neuplynulo."""
         with self.engine._lock:
             persisted = bool(self.engine.config.get("cb_trial_armed", False))
             planned_ep = int(self.engine.config.get("cb_trial_planned_for_epoch") or 0)
-            saved_w = normalize_world_letter(str(self.engine.config.get("cb_trial_target_world") or "H"), "H")
+            saved_worlds = self.get_queued_worlds()
         if not persisted or self.armed:
             return False
 
@@ -208,8 +289,8 @@ class CbTrialStarter:
 
         poll_grace_sec = self.POLL_WINDOW_END_SEC - 8 * 3600
         if planned_ep > 0 and now <= (planned_ep + poll_grace_sec):
-            tr = self.get_world_trial(saved_w)
-            self.arm(saved_w, tr, silent=True, source="Obnova po startu PC")
+            first_w = saved_worlds[0]
+            self.arm(first_w, self.get_world_trial(first_w), worlds=saved_worlds, silent=True, source="Obnova po startu PC")
             return True
 
         self._persist_armed_state(False, 0)
@@ -346,16 +427,23 @@ class CbTrialStarter:
     def get_status_dict(self) -> dict[str, Any]:
         cal = get_cb_calendar_state()
         with self._lock:
-            ltr = self.target_world
+            queued = self.get_queued_worlds()
+            completed = [w for w in queued if w in self._completed_worlds]
+            pending = [w for w in queued if w not in self._completed_worlds]
+            ltr = (pending[0] if (self.armed and pending) else self.target_world) or "H"
             tr = self.get_world_trial(ltr)
             by_w = {k: clamp_trial_number(v, 50) for k, v in (self.engine.config.get("cb_trial_by_world") or {}).items()}
+            for qw in queued:
+                by_w.setdefault(qw, self.get_world_trial(qw))
             by_w.setdefault(ltr, tr)
             is_planned_wait = bool(self.armed and self._phase == "PLANNED_WAIT")
+            q_sum = self._format_queue_summary(queued)
             with self.engine._lock:
                 nd_by_w = self._ensure_today_next_day_map_locked()
             return {
                 "supported": True,
                 "nextDaySupported": True,
+                "multiWorldSupported": True,
                 "armed": bool(self.armed),
                 "plannedWait": is_planned_wait,
                 "busy": bool(self._busy or self._next_day_busy),
@@ -363,6 +451,10 @@ class CbTrialStarter:
                 "phase": self._phase,
                 "targetWorld": ltr,
                 "trial": tr,
+                "queuedWorlds": queued,
+                "completedWorlds": completed,
+                "pendingWorlds": pending,
+                "queueSummary": q_sum,
                 "trialsByWorld": by_w,
                 "nextDayTrialsByWorld": nd_by_w,
                 "lastDoneTxt": self._last_done_txt,
@@ -379,11 +471,37 @@ class CbTrialStarter:
         self,
         world: str | None = None,
         trial: Any = None,
+        worlds: list[str] | None = None,
         silent: bool = False,
         source: str = "Uživatel",
     ) -> dict[str, Any]:
-        ltr, tr = self.save_world_trial(world, trial)
-        spec = get_world_spec(ltr)
+        if world is not None or trial is not None:
+            ltr, _ = self.save_world_trial(world, trial)
+        else:
+            ltr = normalize_world_letter(self.target_world, "H")
+
+        if isinstance(worlds, list) and worlds:
+            ordered_q = self._sort_worlds_prio(worlds)
+        else:
+            existing_q = self.get_queued_worlds()
+            if len(existing_q) > 1:
+                ordered_q = self._sort_worlds_prio(list(existing_q) + ([ltr] if world else []))
+            elif world:
+                ordered_q = self._sort_worlds_prio([ltr] if existing_q == [self.target_world] or ltr in existing_q else (existing_q + [ltr]))
+            else:
+                ordered_q = existing_q
+        if not ordered_q:
+            ordered_q = [ltr]
+
+        first_w = ordered_q[0]
+        first_tr = self.get_world_trial(first_w)
+        first_spec = get_world_spec(first_w)
+        with self.engine._lock:
+            self.engine.config["cb_trial_selected_worlds"] = ordered_q
+            self.engine.config["cb_trial_target_world"] = first_w
+            self.engine.save_config()
+
+        q_summary = self._format_queue_summary(ordered_q)
         cal = get_cb_calendar_state()
         cal_state = str(cal["state"])
 
@@ -392,9 +510,12 @@ class CbTrialStarter:
             self._disarm_f9_if_any()
             ki = getattr(self.engine, "ki", None)
             if not (ki is not None and getattr(ki, "active", False)):
-                self.engine._set_active_world_quiet(ltr)
+                self.engine._set_active_world_quiet(first_w)
             planned_ep = int(cal["nextStartEpoch"])
             with self._lock:
+                self.target_world = first_w
+                self._completed_worlds.clear()
+                self._world_started_mono.clear()
                 self.armed = True
                 self._phase = "PLANNED_WAIT"
                 self._planned_for_epoch = planned_ep
@@ -406,7 +527,7 @@ class CbTrialStarter:
                 self._next_poll_mono = 0.0
                 self._note = (
                     f"📅 Naplánováno na {cal['nextStartLabel']} (za {cal['countdownToStartTxt']}) • "
-                    f"{spec['title']} ({spec['czCode']}) • Zkouška {tr} — do čtvrtka 07:55 v klidu."
+                    f"Fronta startu: {q_summary} — do čtvrtka 07:55 v klidu."
                 )
             self._persist_armed_state(True, planned_ep)
             self.engine.sync_wake_lock()
@@ -414,14 +535,17 @@ class CbTrialStarter:
                 self.engine.ctrl.beep(760, 75)
                 self.engine.ctrl.beep(1020, 95)
             self.engine.log(
-                f"📅 Start CB & Zkouška NAPLÁNOVÁNO [{source}]: {spec['title']} ({spec['czCode']}) -> Zkouška {tr} "
+                f"📅 Start CB & Zkouška NAPLÁNOVÁNO [{source}]: {q_summary} "
                 f"(čekám v klidu na {cal['nextPrecheckLabel']}, start CB {cal['nextStartLabel']})"
             )
             return self.get_status_dict()
 
         planned_ep = int(cal["nextStartEpoch"]) if cal_state in ("START_PRECHECK", "START_POLL_WINDOW") else 0
-        self._prepare_active_cb_start_mode(ltr)
+        self._prepare_active_cb_start_mode(first_w)
         with self._lock:
+            self.target_world = first_w
+            self._completed_worlds.clear()
+            self._world_started_mono.clear()
             self.armed = True
             self._phase = "WAITING_8AM" if cal_state == "START_PRECHECK" else "ARMED"
             self._planned_for_epoch = planned_ep
@@ -430,23 +554,26 @@ class CbTrialStarter:
             self._burst_exhausted = False
             self._pre8_check_done_day = ""
             self._next_poll_mono = 0.0
-            self._note = f"🎯 Aktivováno pro {spec['title']} ({spec['czCode']}) • Zkouška {tr} — kontroluji Chrome a stav CB..."
+            self._note = (
+                f"🎯 Aktivováno ({q_summary}) — první na řadě {first_spec['title']} (Zkouška {first_tr}), kontroluji Chrome a stav CB..."
+            )
 
         self._persist_armed_state(bool(planned_ep > 0), planned_ep)
         if not silent:
             self.engine.ctrl.beep(760, 75)
             self.engine.ctrl.beep(1020, 95)
-        self.engine.log(f"🎯 Start CB & Zkouška ZAPNUTO [{source}]: {spec['title']} ({spec['czCode']}) -> Zkouška {tr}")
+        self.engine.log(f"🎯 Start CB & Zkouška ZAPNUTO [{source}]: {q_summary}")
         return self.get_status_dict()
 
     def disarm(self, reason: str = "", silent: bool = False) -> dict[str, Any]:
         with self._lock:
             was_armed = self.armed
-            ltr = self.target_world
-            tr = self.get_world_trial(ltr)
+            q_sum = self._format_queue_summary()
             self.armed = False
             self._planned_for_epoch = 0
             self._active_mode_prepared = False
+            self._completed_worlds.clear()
+            self._world_started_mono.clear()
             if not self._next_day_busy:
                 self._phase = "IDLE"
             self._burst_attempts_done = 0
@@ -454,13 +581,13 @@ class CbTrialStarter:
             if reason:
                 self._note = reason
             elif was_armed:
-                self._note = f"⏹ Nastavení zkoušky zrušeno (Svět {ltr} • Zkouška {tr})."
+                self._note = f"⏹ Start CB zrušen ({q_sum})."
         self._persist_armed_state(False, 0)
         self.engine.sync_wake_lock()
         if was_armed and not silent:
             self.engine.ctrl.beep(430, 110)
         if was_armed:
-            self.engine.log(f"⏹ Start CB & Zkouška VYPNUTO (Svět {ltr})" + (f" — {reason}" if reason else ""))
+            self.engine.log(f"⏹ Start CB & Zkouška VYPNUTO ({q_sum})" + (f" — {reason}" if reason else ""))
         return self.get_status_dict()
 
     def trigger_next_day_trial_async(self, world: str | None = None, trial: Any = None) -> dict[str, Any]:
@@ -683,33 +810,105 @@ class CbTrialStarter:
                 return restart_and_clean_world_browser(self, world, f"přepnutí prohlížeče na {spec['title']}")
         return hwnd
 
+    def _push_stored_profile_to_world(self, world: str) -> None:
+        """Nahraje ulozeny bojovy profil sveta (tabory, cil, limity, skryti panelu) do PmCbStit pred zapnutim F9."""
+        if hasattr(self.engine, "get_world_profile") and hasattr(self.engine, "queue_browser_patch"):
+            prof = self.engine.get_world_profile(world)
+            patch = {
+                k: prof[k]
+                for k in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden")
+                if k in prof
+            }
+            if patch:
+                self.engine.queue_browser_patch(patch, world=world)
+
+    def _higher_priority_started_world_fighting(self, next_world: str) -> tuple[str, str]:
+        """Zjisti, zda jiz spusteny svet s vyssi prioritou (zejmena Svet H!) prave bojuje nebo se mu do 22 s otevre terc."""
+        sched = getattr(self.engine, "scheduler", None)
+        if sched is None:
+            return "", ""
+        now_mono = time.monotonic()
+        now_ep = time.time()
+        next_idx = sched.world_priority_index(next_world) if hasattr(sched, "world_priority_index") else (0 if next_world == "H" else 1)
+        with self._lock:
+            started = [w for w in self.get_queued_worlds() if w in self._completed_worlds]
+            started_times = dict(self._world_started_mono)
+
+        for sw in started:
+            sw_idx = sched.world_priority_index(sw) if hasattr(sched, "world_priority_index") else (0 if sw == "H" else 1)
+            if sw_idx >= next_idx:
+                continue
+            # Tesne po vstupu do CB na vyssim svete (napr. H) pockame 4.2 s, aby Stit stihl vyhodnotit otevrene sektory u zakladny
+            if (now_mono - started_times.get(sw, 0.0)) < 4.2:
+                return sw, "načítání terčů u základny"
+            if getattr(self.engine, "was_in_fight", False) and getattr(sched, "exec_world", "") == sw:
+                return sw, "FIGHT"
+            _, sw_cmd, sw_unl, _ = sched._read_world_live_state(sw, now_ep)
+            if sw_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:", "ENTER_CB:")):
+                return sw, sw_cmd.split(":", 1)[0]
+            if 0.0 < sw_unl <= 22.0:
+                return sw, f"terč za {int(round(sw_unl))}s"
+        return "", ""
+
     def _finish_and_handover_to_f9(self, world: str, trial_num: int, already_active: bool) -> None:
         spec = get_world_spec(world)
         stamp = time.strftime("%H:%M")
-        msg = (
-            f"✅ {spec['title']}: Mapa CB už běží ({stamp}) — jednorázový start vypnut, předáno do F9 bojů."
-            if already_active
-            else f"✅ {spec['title']}: Zkouška {trial_num} nastavena v {stamp} — startér vypnut, zapínám F9 boje!"
-        )
+        self._push_stored_profile_to_world(world)
+
         with self._lock:
-            self.armed = False
-            self._planned_for_epoch = 0
-            self._active_mode_prepared = False
-            self._phase = "DONE"
-            self._burst_attempts_done = 0
-            self._burst_exhausted = False
-            self._last_done_txt = f"{spec['title']} • Zkouška {trial_num} ({stamp})"
-            self._note = msg
-        self._persist_armed_state(False, 0)
+            self._completed_worlds.add(world)
+            self._world_started_mono[world] = time.monotonic()
+            queued = self.get_queued_worlds()
+            completed_ordered = [w for w in queued if w in self._completed_worlds]
+            pending = [w for w in queued if w not in self._completed_worlds]
+
+            if not pending:
+                done_sum = " → ".join(f"{w}:Zk.{self.get_world_trial(w)}" for w in completed_ordered)
+                msg = (
+                    f"✅ Start CB dokončen ({done_sum} v {stamp}) — všechny světy předány do F9 (priorita {' → '.join(completed_ordered)})!"
+                    if len(completed_ordered) > 1
+                    else (
+                        f"✅ {spec['title']}: Mapa CB už běží ({stamp}) — jednorázový start vypnut, předáno do F9 bojů."
+                        if already_active
+                        else f"✅ {spec['title']}: Zkouška {trial_num} nastavena v {stamp} — startér vypnut, zapínám F9 boje!"
+                    )
+                )
+                self.armed = False
+                self._planned_for_epoch = 0
+                self._active_mode_prepared = False
+                self._phase = "DONE"
+                self._burst_attempts_done = 0
+                self._burst_exhausted = False
+                self._last_done_txt = f"{done_sum} ({stamp})" if len(completed_ordered) > 1 else f"{spec['title']} • Zkouška {trial_num} ({stamp})"
+                self._note = msg
+                all_done = True
+            else:
+                next_w = pending[0]
+                self.target_world = next_w
+                self._phase = "WAITING_NEXT_WORLD"
+                self._burst_attempts_done = 0
+                self._burst_exhausted = False
+                self._next_poll_mono = time.monotonic() + 3.5
+                rem_txt = ", ".join(f"{w} (Zk.{self.get_world_trial(w)})" for w in pending)
+                msg = (
+                    f"✅ {spec['title']} připraven ({'mapa CB již běžela' if already_active else f'Zkouška {trial_num}'}, {stamp}) "
+                    f"a zapnut v F9 — zbývá spustit: {rem_txt}"
+                )
+                self._note = msg
+                all_done = False
+
+        if all_done:
+            self._persist_armed_state(False, 0)
 
         self.engine.invalidate_camera_state()
         self.engine.ctrl.beep(880, 85)
         self.engine.ctrl.beep(1180, 115)
         self.engine.log(msg)
-        time.sleep(1.1)
+        time.sleep(1.0)
         if self._running:
             self.engine.align_map_lt_manual(world)
             time.sleep(0.35)
+            self._push_stored_profile_to_world(world)
             self.engine.set_auto_toggle(True, from_remote=True, world=world)
 
     def _attempt_cb_entry_and_trial(self, world: str, trial_num: int) -> str:
@@ -774,14 +973,23 @@ class CbTrialStarter:
                     continue
 
                 with self._lock:
-                    world = self.target_world
+                    queued_worlds = self.get_queued_worlds()
+                    pending_worlds = [w for w in queued_worlds if w not in self._completed_worlds]
+                    if not pending_worlds:
+                        self.armed = False
+                        self._phase = "DONE"
+                        continue
+                    world = pending_worlds[0]
+                    self.target_world = world
                     trial_num = self.get_world_trial(world)
                     burst_done = self._burst_attempts_done
                     burst_exhausted = self._burst_exhausted
                     planned_ep = self._planned_for_epoch
                     active_prepared = self._active_mode_prepared
+                    any_started = bool(self._completed_worlds)
 
                 spec = get_world_spec(world)
+                q_summary = self._format_queue_summary(queued_worlds)
                 cal = get_cb_calendar_state()
                 cal_state = str(cal["state"])
                 today_key = str(cal["todayKey"])
@@ -793,78 +1001,108 @@ class CbTrialStarter:
                     self._set_phase_note(
                         "PLANNED_WAIT",
                         f"📅 Naplánováno na {cal['nextStartLabel']} (za {cal['countdownToStartTxt']}) • "
-                        f"{spec['title']} ({spec['czCode']}) • Zkouška {trial_num} — do čtvrtka 07:55 v klidu.",
+                        f"Fronta startu: {q_summary} — do čtvrtka 07:55 v klidu.",
                     )
                     self.engine.sync_wake_lock()
                     time.sleep(1.5)
                     continue
 
-                # 2) Startovni ctvrtek 07:55:00 .. 07:59:39: probudit prostredi a preventivne vycistit/zkontrolovat Chrome
+                # 2) Startovni ctvrtek 07:55:00 .. 07:59:39: probudit prostredi a pripravit Chrome (Svet H jako posledni, at zustane v popredi!)
                 if cal_state == "START_PRECHECK":
                     if not active_prepared:
                         self.engine.log(
-                            f"⏰ Nastalo 07:55 startovního čtvrtka — připravuji {spec['title']} ({spec['czCode']}) "
-                            f"na start nového kola CB po 08:00 (Zkouška {trial_num})..."
+                            f"⏰ Nastalo 07:55 startovního čtvrtka — připravuji světy ({q_summary}) "
+                            "na start nového kola CB po 08:00..."
                         )
-                        self._prepare_active_cb_start_mode(world)
+                        self._prepare_active_cb_start_mode(queued_worlds[0])
                     if self._pre8_check_done_day != today_key:
                         self._busy = True
+                        self.engine._cb_nav_busy = True
                         try:
-                            self._ensure_healthy_browser(world, is_pre8_window=True)
+                            for qw in reversed(queued_worlds):
+                                if not self._is_active_run():
+                                    break
+                                q_spec = get_world_spec(qw)
+                                self._set_phase_note(
+                                    "WAITING_8AM",
+                                    f"🌐 Příprava před 8:00: kontroluji/čistím Chrome pro {q_spec['title']} ({q_spec['czCode']})...",
+                                )
+                                self._push_stored_profile_to_world(qw)
+                                self._ensure_healthy_browser(qw, is_pre8_window=True)
+                                self._push_stored_profile_to_world(qw)
                             with self._lock:
                                 self._pre8_check_done_day = today_key
                                 self._phase = "WAITING_8AM"
                         finally:
+                            self.engine._cb_nav_busy = False
                             self._busy = False
                         continue
                     m_rem, s_rem = divmod(max(0, self.POLL_WINDOW_START_SEC - sec_of_day), 60)
                     self._set_phase_note(
                         "WAITING_8AM",
-                        f"✅ {spec['title']} připraven (cache čistá) — start nového kola CB za {m_rem}m {s_rem:02d}s -> Zkouška {trial_num}",
+                        f"✅ Chrome připraven ({q_summary}) — start nového kola CB za {m_rem}m {s_rem:02d}s (1. na řadě {spec['title']})",
                     )
                     self.engine.sync_wake_lock()
                     time.sleep(0.8)
                     continue
 
-                # 3) Startovni ctvrtek 07:59:40 .. 08:45:00: polling otevreni CB kazdych 20 s (pokryje ~08:05 na Svete H)
-                if cal_state == "START_POLL_WINDOW":
+                # Pokud uz vyssi prioritni svet (napr. Svet H!) odstartoval a prave bojuje uvodni sektory, nesebrat mu mys!
+                if any_started:
+                    busy_w, busy_reason = self._higher_priority_started_world_fighting(world)
+                    if busy_w:
+                        b_spec = get_world_spec(busy_w)
+                        rem_list = ", ".join(f"{w}:Zk.{self.get_world_trial(w)}" for w in pending_worlds)
+                        self._set_phase_note(
+                            "WAITING_H_IDLE",
+                            f"⚔️ {b_spec['title']} má prioritu a právě bojuje ({busy_reason}) — "
+                            f"jakmile dobojuje otevřené terče, spustím CB na: {rem_list}",
+                        )
+                        time.sleep(1.0)
+                        continue
+
+                # 3) Startovni ctvrtek 07:59:40 .. 08:45:00 (nebo dokonceni dalsich svetu ve fronte po 08:45, pokud H bojoval)
+                in_extended_multi_window = bool(any_started and cal["isStartThursday"] and sec_of_day <= (10 * 3600 + 30 * 60))
+                if cal_state == "START_POLL_WINDOW" or in_extended_multi_window:
                     if not active_prepared:
                         self._prepare_active_cb_start_mode(world)
                     if now_mono >= self._next_poll_mono:
                         self._busy = True
+                        self.engine._cb_nav_busy = True
+                        self.engine.ctrl.release_r()
                         try:
+                            self._push_stored_profile_to_world(world)
                             res = self._attempt_cb_entry_and_trial(world, trial_num)
-                            if self.armed and res in ("not_started_yet", "no_window"):
+                            if self.armed and world not in self._completed_worlds and res in ("not_started_yet", "no_window"):
                                 with self._lock:
                                     self._next_poll_mono = time.monotonic() + self.POLL_INTERVAL_SEC
                                     self._phase = "POLLING_CB"
                                     self._note = (
                                         f"⏳ {spec['title']}: CB v {time.strftime('%H:%M:%S')} ještě nezačaly "
-                                        f"(servery otevírají ~08:00–08:05) — další pokus za {int(self.POLL_INTERVAL_SEC)} s -> Zkouška {trial_num}"
+                                        f"(servery otevírají ~08:00–08:05) — další pokus za {int(self.POLL_INTERVAL_SEC)} s ({q_summary})"
                                     )
                         finally:
+                            self.engine._cb_nav_busy = False
                             self._busy = False
                     else:
                         rem_p = max(1, int(round(self._next_poll_mono - now_mono)))
                         self._set_phase_note(
                             "POLLING_CB",
-                            f"⏳ {spec['title']}: Čekám na otevření nového kola CB (další pokus za {rem_p} s) -> Zkouška {trial_num}",
+                            f"⏳ {spec['title']}: Čekám na otevření kola CB (další pokus za {rem_p} s) • Fronta: {q_summary}",
                         )
                     time.sleep(0.6)
                     continue
 
                 # 4) Bezici 11denni kolo CB (ACTIVE_ROUND)
-                if planned_ep > 0:
-                    # Pokud jsme meli predplanovany ctvrtecni start a ani do 08:45 se CB neotevrely, ciste zastavime
+                if planned_ep > 0 and not any_started:
                     fail_msg = (
-                        f"⚠️ {spec['title']} ({spec['czCode']}): Nové kolo CB se do 08:45 nepodařilo otevřít — "
+                        f"⚠️ Nové kolo CB se do 08:45 nepodařilo otevřít ({q_summary}) — "
                         "zkontroluj přihlášení ve FoE a F7 bod budovy CB."
                     )
                     self.disarm(reason=fail_msg, silent=True)
                     self.engine.ctrl.beep(380, 140)
                     continue
 
-                if not active_prepared:
+                if not active_prepared and not any_started:
                     self._prepare_active_cb_start_mode(world)
 
                 max_burst = self.BURST_MAX_ATTEMPTS_DAYTIME
@@ -872,16 +1110,37 @@ class CbTrialStarter:
                     if now_mono >= self._next_poll_mono:
                         attempt_no = burst_done + 1
                         self._busy = True
+                        self.engine._cb_nav_busy = True
+                        self.engine.ctrl.release_r()
                         try:
+                            self._push_stored_profile_to_world(world)
                             res = self._attempt_cb_entry_and_trial(world, trial_num)
-                            if self.armed and res in ("not_started_yet", "no_window"):
+                            if self.armed and world not in self._completed_worlds and res in ("not_started_yet", "no_window"):
                                 if attempt_no >= max_burst:
-                                    fail_msg = (
-                                        f"⚠️ {spec['title']} ({spec['czCode']}): Po {max_burst} pokusech se CB neotevřely — "
-                                        "zkontroluj přihlášení a F7 bod budovy CB."
-                                    )
-                                    self.disarm(reason=fail_msg, silent=True)
-                                    self.engine.ctrl.beep(380, 140)
+                                    # Pokud selhal vedlejsi svet ve fronte, preskocime ho a nechame bezet F9 na uz spustenych!
+                                    if len(pending_worlds) > 1 or any_started:
+                                        self.engine.log(
+                                            f"⚠️ {spec['title']} ({spec['czCode']}): Po {max_burst} pokusech se CB neotevřely — přeskakuji tento svět."
+                                        )
+                                        with self._lock:
+                                            self._completed_worlds.add(world)
+                                            self._burst_attempts_done = 0
+                                            self._burst_exhausted = False
+                                            self._next_poll_mono = 0.0
+                                            rem_after = [w for w in queued_worlds if w not in self._completed_worlds]
+                                            if not rem_after:
+                                                self.armed = False
+                                                self._phase = "DONE"
+                                                self._note = f"⚠️ Dokončeno s přeskočením {spec['title']} (zkontroluj jeho F7 bod CB)."
+                                        if not self.armed:
+                                            self._persist_armed_state(False, 0)
+                                    else:
+                                        fail_msg = (
+                                            f"⚠️ {spec['title']} ({spec['czCode']}): Po {max_burst} pokusech se CB neotevřely — "
+                                            "zkontroluj přihlášení a F7 bod budovy CB."
+                                        )
+                                        self.disarm(reason=fail_msg, silent=True)
+                                        self.engine.ctrl.beep(380, 140)
                                 else:
                                     with self._lock:
                                         self._burst_attempts_done = attempt_no
@@ -892,6 +1151,7 @@ class CbTrialStarter:
                                             f"— další za {int(self.BURST_RETRY_INTERVAL_SEC)} s..."
                                         )
                         finally:
+                            self.engine._cb_nav_busy = False
                             self._busy = False
                     else:
                         rem_b = max(1, int(round(self._next_poll_mono - now_mono)))

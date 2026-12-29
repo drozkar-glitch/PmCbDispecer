@@ -119,6 +119,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         self._world_auto_enter_fails: dict[str, int] = {}
         self._pending_browser_patch: dict[str, Any] = {}
         self._pending_patches_by_world: dict[str, dict[str, Any]] = {}
+        self._profile_synced_tabs: dict[str, str] = {}
         self._wol_info: dict[str, Any] = {
             "mac": str(self.config.get("wol_mac") or ""),
             "ip": "",
@@ -170,6 +171,10 @@ class AutopilotEngine(AutopilotActionsMixin):
             defaults["day_start_season_by_world"] = {}
         if not isinstance(defaults.get("manual_fights_stamp_by_world"), dict):
             defaults["manual_fights_stamp_by_world"] = {}
+        if not isinstance(defaults.get("world_cb_profiles"), dict):
+            defaults["world_cb_profiles"] = {}
+        if not isinstance(defaults.get("world_priority_order"), list):
+            defaults["world_priority_order"] = ["H", "A", "B", "C", "D", "E", "F", "G"]
         return defaults
 
     def save_config(self) -> None:
@@ -681,6 +686,11 @@ class AutopilotEngine(AutopilotActionsMixin):
             patch: dict[str, Any] = {}
             if fight_sync_patch:
                 patch.update(fight_sync_patch)
+
+            prof_sync_patch = self._reconcile_world_profile_on_telemetry_locked(w_ltr, in_tab_id, enriched)
+            if prof_sync_patch:
+                patch.update(prof_sync_patch)
+
             if is_active and self._pending_browser_patch:
                 patch.update(self._pending_browser_patch)
                 self._pending_browser_patch.clear()
@@ -693,9 +703,172 @@ class AutopilotEngine(AutopilotActionsMixin):
                 patch[sk] = sv
             return {"ok": True, "world": w_ltr, "patch": patch}
 
+    @staticmethod
+    def _default_world_profile(ltr: str) -> dict[str, Any]:
+        return {
+            "autoBuildCamps": False,
+            "fightUnmarked": True,
+            "ignoreLimits": False,
+            "maxPenalty": 20,
+            "maxAttrition": 110 if ltr == "H" else 40,
+            "stopMargin": 0,
+            "panelHidden": True,
+            "userConfigured": False,
+        }
+
+    @classmethod
+    def _sanitize_world_profile_dict(cls, ltr: str, raw: dict[str, Any] | None) -> dict[str, Any]:
+        defs = cls._default_world_profile(ltr)
+        src = raw if isinstance(raw, dict) else {}
+        try:
+            pen = max(0, min(100, int(src.get("maxPenalty", defs["maxPenalty"]))))
+        except Exception:
+            pen = defs["maxPenalty"]
+        try:
+            att = max(1, min(5000, int(src.get("maxAttrition", defs["maxAttrition"]))))
+        except Exception:
+            att = defs["maxAttrition"]
+        try:
+            mar = max(0, min(50, int(src.get("stopMargin", defs["stopMargin"]))))
+        except Exception:
+            mar = defs["stopMargin"]
+        return {
+            "autoBuildCamps": bool(src.get("autoBuildCamps", defs["autoBuildCamps"])),
+            "fightUnmarked": bool(src.get("fightUnmarked", defs["fightUnmarked"])),
+            "ignoreLimits": bool(src.get("ignoreLimits", defs["ignoreLimits"])),
+            "maxPenalty": pen,
+            "maxAttrition": att,
+            "stopMargin": mar,
+            "panelHidden": bool(src.get("panelHidden", defs["panelHidden"])),
+            "userConfigured": bool(src.get("userConfigured", False)),
+        }
+
+    def get_world_profile(self, world: str | None = None) -> dict[str, Any]:
+        ltr = normalize_world_letter(world, self.active_world) if world else self.active_world
+        with self._lock:
+            all_p = self.config.get("world_cb_profiles")
+            raw = all_p.get(ltr) if isinstance(all_p, dict) else None
+            return self._sanitize_world_profile_dict(ltr, raw)
+
+    def get_all_world_profiles(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            all_p = self.config.get("world_cb_profiles")
+            src = all_p if isinstance(all_p, dict) else {}
+            return {spec["letter"]: self._sanitize_world_profile_dict(spec["letter"], src.get(spec["letter"])) for spec in FOE_WORLDS}
+
+    def _apply_patch_to_stored_profile_locked(self, ltr: str, patch: dict[str, Any]) -> bool:
+        profile_keys = ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden")
+        if not any(k in patch for k in profile_keys):
+            return False
+        all_p = dict(self.config.get("world_cb_profiles") or {})
+        cur = self._sanitize_world_profile_dict(ltr, all_p.get(ltr))
+        merged = dict(cur)
+        for k in profile_keys:
+            if k in patch and patch[k] is not None:
+                merged[k] = patch[k]
+        merged["userConfigured"] = True
+        clean = self._sanitize_world_profile_dict(ltr, merged)
+        if all_p.get(ltr) != clean:
+            all_p[ltr] = clean
+            self.config["world_cb_profiles"] = all_p
+            self.save_config()
+            return True
+        return False
+
+    def update_world_profile(
+        self,
+        world: str | None,
+        patch: dict[str, Any],
+        push_to_browser: bool = True,
+    ) -> dict[str, Any]:
+        """Ulozi trvaly bojovy profil sveta A-H (i kdyz je Chrome zavreny) a odesle ho do hry, pokud bezi."""
+        ltr = normalize_world_letter(world, self.active_world) if world else self.active_world
+        profile_keys = ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden")
+        filtered = {k: patch[k] for k in profile_keys if isinstance(patch, dict) and k in patch and patch[k] is not None}
+        with self._lock:
+            self._apply_patch_to_stored_profile_locked(ltr, filtered)
+            saved = self.get_world_profile(ltr)
+            # Aktualizujeme i ulozeny snapshot telemetrie pro okamzite prekresleni UI u offline/online sveta
+            if ltr in self._worlds_telemetry:
+                wt = dict(self._worlds_telemetry[ltr])
+                for k in profile_keys:
+                    if k in saved:
+                        wt[k] = saved[k]
+                self._worlds_telemetry[ltr] = wt
+                if ltr == self.active_world:
+                    self.telemetry = wt
+            if push_to_browser and filtered:
+                bucket = dict(self._pending_patches_by_world.get(ltr) or {})
+                bucket.update({k: saved[k] for k in filtered})
+                self._pending_patches_by_world[ltr] = bucket
+        return saved
+
+    def _reconcile_world_profile_on_telemetry_locked(
+        self, w_ltr: str, in_tab_id: str, enriched: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Pri pripojeni nove zalozky sveta nahraje ulozeny profil do Stitu; u jiz synchronni zalozky prebira zmeny ze hry."""
+        profile_keys = ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden")
+        all_p = dict(self.config.get("world_cb_profiles") or {})
+        prof = self._sanitize_world_profile_dict(w_ltr, all_p.get(w_ltr))
+        tab_token = in_tab_id or "legacy"
+        prev_tab = self._profile_synced_tabs.get(w_ltr)
+        pending_w = self._pending_patches_by_world.get(w_ltr) or {}
+        has_pending_prof = any(k in pending_w for k in profile_keys)
+
+        if prev_tab != tab_token and prof.get("userConfigured"):
+            self._profile_synced_tabs[w_ltr] = tab_token
+            out_patch: dict[str, Any] = {}
+            for k in profile_keys:
+                if k not in pending_w:
+                    out_patch[k] = prof[k]
+                    enriched[k] = prof[k]
+            return out_patch
+
+        self._profile_synced_tabs[w_ltr] = tab_token
+        if has_pending_prof:
+            return {}
+
+        changed = False
+        updated_raw = dict(prof)
+        for k in profile_keys:
+            if k in enriched and enriched[k] is not None:
+                updated_raw[k] = enriched[k]
+        clean_from_tel = self._sanitize_world_profile_dict(w_ltr, updated_raw)
+        for k in profile_keys:
+            if clean_from_tel[k] != prof[k]:
+                changed = True
+                break
+        if changed or w_ltr not in all_p:
+            all_p[w_ltr] = clean_from_tel
+            self.config["world_cb_profiles"] = all_p
+            self.save_config()
+        return {}
+
+    def get_world_priority_order(self) -> list[str]:
+        return self.scheduler.get_priority_order()
+
+    def set_world_priority_order(self, order: list[str]) -> list[str]:
+        return self.scheduler.set_priority_order(order)
+
+    def move_world_priority(self, world: str, direction: str) -> list[str]:
+        return self.scheduler.move_world_priority(world, direction)
+
+    def sort_worlds_by_priority(self, worlds: Any) -> list[str]:
+        return self.scheduler.sort_worlds(worlds)
+
     def queue_browser_patch(self, patch: dict[str, Any], world: str | None = None) -> None:
         with self._lock:
             ltr = normalize_world_letter(world, self.active_world) if world else self.active_world
+            if isinstance(patch, dict):
+                self._apply_patch_to_stored_profile_locked(ltr, patch)
+                if ltr in self._worlds_telemetry:
+                    wt = dict(self._worlds_telemetry[ltr])
+                    for k in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden"):
+                        if k in patch and patch[k] is not None:
+                            wt[k] = patch[k]
+                    self._worlds_telemetry[ltr] = wt
+                    if ltr == self.active_world:
+                        self.telemetry = wt
             bucket = dict(self._pending_patches_by_world.get(ltr) or {})
             bucket.update(patch)
             self._pending_patches_by_world[ltr] = bucket
@@ -708,6 +881,9 @@ class AutopilotEngine(AutopilotActionsMixin):
         with self._lock:
             act_w = self.active_world
             view_w = normalize_world_letter(requested_world, act_w) if requested_world else act_w
+            prio_order = self.scheduler.get_priority_order()
+            prio_rank_map = {w: idx + 1 for idx, w in enumerate(prio_order)}
+            all_profiles = self.get_all_world_profiles()
             watched_list = self.scheduler.ordered_watched()
             watched_set = set(watched_list)
             exec_w = self.scheduler.exec_world if self.scheduler.exec_world in watched_set else (watched_list[0] if watched_list else "")
@@ -716,6 +892,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             for spec in FOE_WORLDS:
                 ltr = spec["letter"]
                 wtel = self._worlds_telemetry.get(ltr) or {}
+                wprof = all_profiles.get(ltr) or self._default_world_profile(ltr)
                 wat = float(self._worlds_telemetry_at.get(ltr) or 0.0)
                 w_online = (now - wat) < 4.8 if wat > 0 else False
                 if w_online:
@@ -725,10 +902,18 @@ class AutopilotEngine(AutopilotActionsMixin):
                 w_cmd = (str(wtel.get("cmd") or "") if w_online else "") or (str(win_item["cmd"]) if win_item and win_item.get("cmd") else "IDLE")
                 w_incb = (str(wtel.get("activeMap") or "") == "gg") if w_online else bool(win_item and w_cmd not in ("WAIT:MIMO_CB", "IDLE", ""))
                 cx, cy = self.get_world_cb_entry(ltr)
+                eff_max_att = int(wtel.get("maxAttrition") if (w_online and wtel.get("maxAttrition") is not None) else wprof["maxAttrition"])
+                eff_max_pen = int(wtel.get("maxPenalty") if (w_online and wtel.get("maxPenalty") is not None) else wprof["maxPenalty"])
+                eff_stop_mar = int(wtel.get("stopMargin") if (w_online and wtel.get("stopMargin") is not None) else wprof["stopMargin"])
+                eff_ignore = bool(wtel.get("ignoreLimits")) if (w_online and "ignoreLimits" in wtel) else bool(wprof["ignoreLimits"])
+                eff_unmarked = bool(wtel.get("fightUnmarked")) if (w_online and "fightUnmarked" in wtel) else bool(wprof["fightUnmarked"])
+                eff_camps = bool(wtel.get("autoBuildCamps")) if (w_online and "autoBuildCamps" in wtel) else bool(wprof["autoBuildCamps"])
+                eff_panel_hid = bool(wtel.get("panelHidden")) if (w_online and "panelHidden" in wtel) else bool(wprof["panelHidden"])
                 worlds_out.append({
                     "letter": ltr,
                     "czCode": spec["czCode"],
                     "title": spec["title"],
+                    "priorityRank": prio_rank_map.get(ltr, 8),
                     "online": w_online,
                     "windowOpen": w_win,
                     "inCbMap": w_incb,
@@ -739,8 +924,13 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "selectedTrial": wtel.get("selectedTrial") if w_win else None,
                     "sessionFights": int(wtel.get("sessionFights") or 0) if w_win else 0,
                     "seasonFights": wtel.get("seasonFights") if w_win else None,
-                    "maxAttrition": int(wtel.get("maxAttrition") or 110),
-                    "ignoreLimits": bool(wtel.get("ignoreLimits")),
+                    "maxAttrition": eff_max_att,
+                    "maxPenalty": eff_max_pen,
+                    "stopMargin": eff_stop_mar,
+                    "ignoreLimits": eff_ignore,
+                    "fightUnmarked": eff_unmarked,
+                    "autoBuildCamps": eff_camps,
+                    "panelHidden": eff_panel_hid,
                     "statusText": str(wtel.get("statusText") or "") if w_online else "",
                     "cmd": w_cmd,
                     "cbEntryX": cx,
@@ -748,6 +938,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                 })
 
             tel = dict(self._worlds_telemetry.get(view_w) or {})
+            view_prof = dict(all_profiles.get(view_w) or self._default_world_profile(view_w))
             tel_at = float(self._worlds_telemetry_at.get(view_w) or 0.0)
             tel_age = (now - tel_at) if tel_at > 0 else 9999.0
             bridge_online = tel_age < 4.8
@@ -773,12 +964,21 @@ class AutopilotEngine(AutopilotActionsMixin):
         if not tel:
             v_spec = get_world_spec(view_w)
             tel = {"worldLetter": view_w, "worldLabel": v_spec["title"], "worldUrl": get_world_url(view_w)}
+        if not bridge_online:
+            for pk in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden"):
+                tel[pk] = view_prof[pk]
+        else:
+            for pk in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden"):
+                if pk not in tel or tel[pk] is None:
+                    tel[pk] = view_prof[pk]
 
         return {
             "appVersion": str(get_current_version_info().get("full_version") or "1.0"),
             "activeWorld": act_w,
             "viewWorld": view_w,
             "execWorld": exec_w,
+            "worldPriorityOrder": prio_order,
+            "worldProfiles": all_profiles,
             "watchedWorlds": watched_list,
             "worldWatched": view_w in watched_set,
             "autoToggle": auto_on,
@@ -1116,7 +1316,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         if ki is not None and getattr(ki, "active", False):
             return False
         cbt = getattr(self, "cb_trial", None)
-        if cbt is not None and (getattr(cbt, "armed", False) or getattr(cbt, "_next_day_busy", False)):
+        if cbt is not None and (getattr(cbt, "_busy", False) or getattr(cbt, "_next_day_busy", False)):
             return False
         wd = getattr(self, "watchdog", None)
         if wd is not None and bool(wd.get_status_dict().get("restarting")):
