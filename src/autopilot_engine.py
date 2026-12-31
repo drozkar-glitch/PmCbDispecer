@@ -24,7 +24,11 @@ from src.autopilot_actions import (
 )
 from src.app_updater import get_current_version_info
 from src.browser_watchdog import get_system_idle_seconds
-from src.cb_season_calendar import is_cb_off_season_break
+from src.cb_season_calendar import (
+    format_day_key_short_cz,
+    get_current_cb_round_info,
+    is_cb_off_season_break,
+)
 from src.multiworld_scheduler import MultiWorldScheduler
 from src.win32_input import IS_WIN, Win32Controller
 from src.win32_pixels import ScreenScanner
@@ -439,13 +443,103 @@ class AutopilotEngine(AutopilotActionsMixin):
         except Exception:
             return 999
 
+    def _get_world_cb_round_stats_snapshot_locked(
+        self, w_ltr: str, round_info: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Sestavi prehled boju a postavenych oblehu za aktualni 11denni kolo CB (vcetne rozpisu po dnech)."""
+        r_info = round_info or get_current_cb_round_info()
+        cur_round_key = str(r_info["roundKey"])
+        today = str(r_info["todayKey"])
+        round_lbl = str(r_info["labelCz"])
+        all_rs = self.config.get("cb_round_stats_by_world")
+        w_rs = (all_rs.get(w_ltr) if isinstance(all_rs, dict) else None) or {}
+        if not isinstance(w_rs, dict) or str(w_rs.get("roundKey") or "") != cur_round_key:
+            daily_today = 0
+            if str(self.config.get("daily_fights_v2_day") or "") == today:
+                daily_today = max(0, int((self.config.get("daily_fights_v2_by_world") or {}).get(w_ltr) or 0))
+            days_list = [
+                {
+                    "dayKey": today,
+                    "label": format_day_key_short_cz(today),
+                    "isToday": True,
+                    "fights": daily_today,
+                    "camps": 0,
+                }
+            ]
+            return {
+                "roundKey": cur_round_key,
+                "roundLabel": round_lbl,
+                "totalFights": daily_today,
+                "totalCamps": 0,
+                "todayFights": daily_today,
+                "todayCamps": 0,
+                "fromServer": False,
+                "playerRank": None,
+                "days": days_list,
+            }
+
+        raw_days = w_rs.get("days") if isinstance(w_rs.get("days"), dict) else {}
+        clean_days: dict[str, dict[str, int]] = {}
+        for dk, dv in raw_days.items():
+            if not isinstance(dk, str) or dk < cur_round_key or not isinstance(dv, dict):
+                continue
+            clean_days[dk] = {
+                "fights": max(0, int(dv.get("fights") or 0)),
+                "camps": max(0, int(dv.get("camps") or 0)),
+            }
+        if today >= cur_round_key and today not in clean_days:
+            clean_days[today] = {"fights": 0, "camps": 0}
+
+        sum_fights = sum(v["fights"] for v in clean_days.values())
+        sum_camps = sum(v["camps"] for v in clean_days.values())
+        srv_sf = w_rs.get("serverSeasonFights")
+        has_srv = isinstance(srv_sf, (int, float)) and int(srv_sf) >= 0
+        total_fights = max(int(srv_sf), sum_fights) if has_srv else sum_fights
+        today_entry = clean_days.get(today) or {"fights": 0, "camps": 0}
+        rank_val = w_rs.get("playerRank")
+        clean_rank = int(rank_val) if isinstance(rank_val, (int, float)) and int(rank_val) > 0 else None
+
+        days_out = [
+            {
+                "dayKey": dk,
+                "label": format_day_key_short_cz(dk),
+                "isToday": dk == today,
+                "fights": clean_days[dk]["fights"],
+                "camps": clean_days[dk]["camps"],
+            }
+            for dk in sorted(clean_days.keys(), reverse=True)
+            if clean_days[dk]["fights"] > 0 or clean_days[dk]["camps"] > 0 or dk == today
+        ]
+        return {
+            "roundKey": cur_round_key,
+            "roundLabel": round_lbl,
+            "totalFights": total_fights,
+            "totalCamps": sum_camps,
+            "todayFights": today_entry["fights"],
+            "todayCamps": today_entry["camps"],
+            "fromServer": has_srv,
+            "playerRank": clean_rank,
+            "days": days_out,
+        }
+
     def _reconcile_world_fights_locked(self, w_ltr: str, enriched: dict[str, Any]) -> dict[str, Any]:
-        """Udrzuje denni i sezonni pocet boju s presnym pulnocnim nulovanim, odpoctem ze serveroveho battlesWon a ochranou proti 2 zalozkam."""
-        today = time.strftime("%Y-%m-%d")
+        """Udrzuje denni i celokolovou statistiku boju a oblehu s automatickym vynulovanim pri startu noveho kola CB."""
+        round_info = get_current_cb_round_info()
+        cur_round_key = str(round_info["roundKey"])
+        today = str(round_info["todayKey"])
         dirty = False
         if "daily_fights_by_world" in self.config or "daily_fights_day" in self.config:
             self.config.pop("daily_fights_by_world", None)
             self.config.pop("daily_fights_day", None)
+            dirty = True
+
+        # Pri prechodu na nove 11denni kolo CB (napr. Ct 31.12. 08:00) okamzite zahodime stare sezonni soucty z minuleho kola!
+        prev_round_cfg = str(self.config.get("season_fights_round_key") or "").strip()
+        if prev_round_cfg != cur_round_key:
+            self.config["season_fights_round_key"] = cur_round_key
+            self.config["season_fights_by_world"] = {}
+            self.config["season_fights_day_by_world"] = {}
+            self.config["day_start_season_by_world"] = {}
             dirty = True
 
         season_map = dict(self.config.get("season_fights_by_world") or {})
@@ -454,7 +548,7 @@ class AutopilotEngine(AutopilotActionsMixin):
 
         if prev_cfg_day != today:
             new_day_start: dict[str, int] = {}
-            if self._day_key_diff_days(prev_cfg_day, today) == 1:
+            if today > cur_round_key and self._day_key_diff_days(prev_cfg_day, today) == 1:
                 for sw, sf_val in season_map.items():
                     if not season_day_map or season_day_map.get(sw) == prev_cfg_day:
                         try:
@@ -477,6 +571,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         tab_key = f"{w_ltr}:{tab_id or 'legacy'}"
         fights_persisted = bool(enriched.get("fightsPersisted"))
         payload_day = str(enriched.get("fightsDayKey") or "").strip()
+        payload_round_key = str(enriched.get("statsRoundKey") or "").strip()
         prev_tab_raw = self._last_raw_fights_by_tab.get(tab_key)
         is_stale_day_pkt = bool(payload_day and payload_day != today)
 
@@ -486,7 +581,6 @@ class AutopilotEngine(AutopilotActionsMixin):
 
         delta = 0
         if is_stale_day_pkt:
-            # Dobihajici paket ze vcerejsiho dne tesne kolem pulnoci — neprepisovat novy den!
             new_daily = stored_daily
         elif is_new_manual_override:
             new_daily = raw_session
@@ -495,20 +589,16 @@ class AutopilotEngine(AutopilotActionsMixin):
             self._last_raw_fights_by_tab[tab_key] = raw_session
             dirty = True
         elif fights_persisted:
-            # Novy PmCbStit uklada denni boje primo v localStorage podle Europe/Prague dne
             if raw_session >= stored_daily:
                 delta = max(0, raw_session - stored_daily) if (prev_tab_raw is not None and (raw_session - prev_tab_raw) <= 5) else 0
                 new_daily = raw_session
             elif prev_tab_raw is not None and 0 < (raw_session - prev_tab_raw) <= 5:
-                # Fallback pouze pro pripad rucniho smazani localStorage uprostred dne (0 -> 1 -> 2)
                 delta = raw_session - prev_tab_raw
                 new_daily = stored_daily + delta
             else:
                 new_daily = stored_daily
             self._last_raw_fights_by_tab[tab_key] = raw_session
         else:
-            # Zpetna kompatibilita pro starou nenaaktualizovanou zalozku bez fightsPersisted:
-            # pri prvnim videni (nebo hned po pulnoci) jen nastavi baseline bez kopirovani vcerejsich boju!
             if prev_tab_raw is None:
                 new_daily = max(stored_daily, raw_session) if (stored_daily == 0 and raw_session <= 3) else stored_daily
             elif 0 < (raw_session - prev_tab_raw) <= 5:
@@ -521,7 +611,16 @@ class AutopilotEngine(AutopilotActionsMixin):
                 new_daily = stored_daily
             self._last_raw_fights_by_tab[tab_key] = raw_session
 
+        # Prijmeme seasonFights z prohlizece jen pokud uz patri do aktualniho kola CB (ne 53894 z minuleho kola!)
         raw_season = enriched.get("seasonFights")
+        browser_round_valid = (payload_round_key == cur_round_key) or (
+            not payload_round_key
+            and isinstance(raw_season, (int, float))
+            and not (today == cur_round_key and int(raw_season) > (max(new_daily, raw_session) + 500))
+        )
+        if not browser_round_valid:
+            raw_season = None
+
         clean_sf: int | None = None
         if isinstance(raw_season, (int, float)) and int(raw_season) >= 0:
             clean_sf = int(raw_season)
@@ -531,7 +630,6 @@ class AutopilotEngine(AutopilotActionsMixin):
                 self.config["season_fights_by_world"] = season_map
                 self.config["season_fights_day_by_world"] = season_day_map
                 dirty = True
-            enriched["seasonFights"] = clean_sf
         elif w_ltr in season_map:
             upd_sf = max(0, int(season_map[w_ltr])) + max(0, delta)
             clean_sf = upd_sf
@@ -542,30 +640,23 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self.config["season_fights_day_by_world"] = season_day_map
                 self.config["season_fights_by_world"] = season_map
                 dirty = True
-            enriched["seasonFights"] = upd_sf
 
-        raw_payload_ds = enriched.get("dayStartSeasonFights")
+        raw_payload_ds = enriched.get("dayStartSeasonFights") if browser_round_valid else None
         payload_ds: int | None = int(raw_payload_ds) if (isinstance(raw_payload_ds, (int, float)) and int(raw_payload_ds) >= 0) else None
 
         if not is_stale_day_pkt:
-            if is_new_manual_override and clean_sf is not None:
+            if today == cur_round_key:
+                # 1. den noveho kola CB (startovni ctvrtek): na startu v 08:00 je pocet boju v kole vzdy 0
+                if day_start_map.get(w_ltr) != 0:
+                    day_start_map[w_ltr] = 0
+                    self.config["day_start_season_by_world"] = day_start_map
+                    dirty = True
+            elif is_new_manual_override and clean_sf is not None:
                 if clean_sf < new_daily:
                     clean_sf = new_daily
                     season_map[w_ltr] = clean_sf
                     self.config["season_fights_by_world"] = season_map
-                    enriched["seasonFights"] = clean_sf
                 day_start_map[w_ltr] = clean_sf - new_daily
-                self.config["day_start_season_by_world"] = day_start_map
-                dirty = True
-            elif (
-                today == "2026-12-24"
-                and w_ltr == "H"
-                and w_ltr not in day_start_map
-                and stored_manual_stamp == 0
-                and clean_sf is not None
-                and clean_sf >= 25000
-            ):
-                day_start_map["H"] = 25000
                 self.config["day_start_season_by_world"] = day_start_map
                 dirty = True
             elif w_ltr not in day_start_map:
@@ -581,7 +672,6 @@ class AutopilotEngine(AutopilotActionsMixin):
             day_start = day_start_map.get(w_ltr)
             if clean_sf is not None and day_start is not None:
                 if clean_sf < day_start:
-                    # Zacalo nove 11denni kolo CB (ctvrtek 08:00) — battlesWon se vynulovalo
                     day_start = max(0, clean_sf - new_daily)
                     day_start_map[w_ltr] = day_start
                     self.config["day_start_season_by_world"] = day_start_map
@@ -598,19 +688,84 @@ class AutopilotEngine(AutopilotActionsMixin):
             daily_map[w_ltr] = new_daily
             self.config["daily_fights_v2_by_world"] = daily_map
             dirty = True
-        enriched["sessionFights"] = new_daily
-        if w_ltr in day_start_map:
-            enriched["dayStartSeasonFights"] = int(day_start_map[w_ltr])
+
+        # --- Denni a celokolova statistika boju + postavenych oblehu (cb_round_stats_by_world) ---
+        all_rs = dict(self.config.get("cb_round_stats_by_world") or {})
+        raw_w_rs = all_rs.get(w_ltr)
+        if not isinstance(raw_w_rs, dict) or str(raw_w_rs.get("roundKey") or "") != cur_round_key:
+            w_rs: dict[str, Any] = {
+                "roundKey": cur_round_key,
+                "serverSeasonFights": None,
+                "playerRank": None,
+                "days": {},
+            }
+            dirty = True
+        else:
+            w_rs = {
+                "roundKey": cur_round_key,
+                "serverSeasonFights": raw_w_rs.get("serverSeasonFights"),
+                "playerRank": raw_w_rs.get("playerRank"),
+                "days": dict(raw_w_rs.get("days") or {}),
+            }
+
+        days_map: dict[str, dict[str, int]] = {
+            dk: {
+                "fights": max(0, int((dv or {}).get("fights") or 0)),
+                "camps": max(0, int((dv or {}).get("camps") or 0)),
+            }
+            for dk, dv in (w_rs.get("days") or {}).items()
+            if isinstance(dk, str) and dk >= cur_round_key and isinstance(dv, dict)
+        }
+        prev_today_rec = days_map.get(today) or {"fights": 0, "camps": 0}
+        raw_camps = max(0, int(enriched.get("sessionCampsBuilt") or 0))
+        stored_today_camps = prev_today_rec["camps"]
+        new_today_camps = stored_today_camps if is_stale_day_pkt else max(stored_today_camps, raw_camps)
+
+        new_today_rec = {"fights": new_daily, "camps": new_today_camps}
+        if days_map.get(today) != new_today_rec:
+            days_map[today] = new_today_rec
+            dirty = True
+        w_rs["days"] = days_map
+
+        if clean_sf is not None:
+            if w_rs.get("serverSeasonFights") != clean_sf:
+                w_rs["serverSeasonFights"] = clean_sf
+                dirty = True
+        raw_rank = enriched.get("playerRank") if browser_round_valid else None
+        if isinstance(raw_rank, (int, float)) and int(raw_rank) > 0 and w_rs.get("playerRank") != int(raw_rank):
+            w_rs["playerRank"] = int(raw_rank)
+            dirty = True
+
+        if all_rs.get(w_ltr) != w_rs:
+            all_rs[w_ltr] = w_rs
+            self.config["cb_round_stats_by_world"] = all_rs
+            dirty = True
 
         if dirty:
             self.save_config()
 
+        cb_stats = self._get_world_cb_round_stats_snapshot_locked(w_ltr, round_info)
+        enriched["sessionFights"] = new_daily
+        enriched["sessionCampsBuilt"] = new_today_camps
+        enriched["seasonFights"] = cb_stats["totalFights"]
+        enriched["seasonCamps"] = cb_stats["totalCamps"]
+        enriched["cbRoundStats"] = cb_stats
+        if not browser_round_valid:
+            enriched["playerRank"] = cb_stats["playerRank"]
+        if w_ltr in day_start_map:
+            enriched["dayStartSeasonFights"] = int(day_start_map[w_ltr])
+
         sync_patch: dict[str, Any] = {}
+        if not browser_round_valid or (payload_round_key and payload_round_key != cur_round_key):
+            sync_patch["resetSeasonRoundKey"] = cur_round_key
         if not is_stale_day_pkt and fights_persisted:
             cur_ds = day_start_map.get(w_ltr)
-            if new_daily > raw_session or (cur_ds is not None and payload_ds != int(cur_ds)):
+            need_f_sync = new_daily > raw_session or (cur_ds is not None and payload_ds != int(cur_ds))
+            need_c_sync = new_today_camps > raw_camps
+            if need_f_sync or need_c_sync:
                 sync_patch["syncDayKey"] = today
                 sync_patch["syncTodayFights"] = new_daily
+                sync_patch["syncTodayCamps"] = new_today_camps
                 if cur_ds is not None:
                     sync_patch["syncDayStartSeason"] = int(cur_ds)
         return sync_patch
@@ -878,6 +1033,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         win_by_world = {w["world"]: w for w in wins if w.get("world")}
         now = time.time()
 
+        round_info = get_current_cb_round_info(now)
         with self._lock:
             act_w = self.active_world
             view_w = normalize_world_letter(requested_world, act_w) if requested_world else act_w
@@ -893,6 +1049,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                 ltr = spec["letter"]
                 wtel = self._worlds_telemetry.get(ltr) or {}
                 wprof = all_profiles.get(ltr) or self._default_world_profile(ltr)
+                w_cb_stats = self._get_world_cb_round_stats_snapshot_locked(ltr, round_info)
                 wat = float(self._worlds_telemetry_at.get(ltr) or 0.0)
                 w_online = (now - wat) < 4.8 if wat > 0 else False
                 if w_online:
@@ -909,6 +1066,9 @@ class AutopilotEngine(AutopilotActionsMixin):
                 eff_unmarked = bool(wtel.get("fightUnmarked")) if (w_online and "fightUnmarked" in wtel) else bool(wprof["fightUnmarked"])
                 eff_camps = bool(wtel.get("autoBuildCamps")) if (w_online and "autoBuildCamps" in wtel) else bool(wprof["autoBuildCamps"])
                 eff_panel_hid = bool(wtel.get("panelHidden")) if (w_online and "panelHidden" in wtel) else bool(wprof["panelHidden"])
+                w_st_txt = str(wtel.get("statusText") or "") if w_online else ""
+                if (ltr in watched_set) and w_st_txt.startswith("Hlídač pozastaven"):
+                    w_st_txt = "⏳ Synchronizuji F9 hlídač s prohlížečem..."
                 worlds_out.append({
                     "letter": ltr,
                     "czCode": spec["czCode"],
@@ -922,8 +1082,11 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "attrition": wtel.get("attrition") if w_online else None,
                     "activeTrial": wtel.get("activeTrial") if w_win else None,
                     "selectedTrial": wtel.get("selectedTrial") if w_win else None,
-                    "sessionFights": int(wtel.get("sessionFights") or 0) if w_win else 0,
-                    "seasonFights": wtel.get("seasonFights") if w_win else None,
+                    "sessionFights": int(w_cb_stats["todayFights"]),
+                    "seasonFights": int(w_cb_stats["totalFights"]),
+                    "sessionCampsBuilt": int(w_cb_stats["todayCamps"]),
+                    "seasonCamps": int(w_cb_stats["totalCamps"]),
+                    "cbRoundStats": w_cb_stats,
                     "maxAttrition": eff_max_att,
                     "maxPenalty": eff_max_pen,
                     "stopMargin": eff_stop_mar,
@@ -931,13 +1094,14 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "fightUnmarked": eff_unmarked,
                     "autoBuildCamps": eff_camps,
                     "panelHidden": eff_panel_hid,
-                    "statusText": str(wtel.get("statusText") or "") if w_online else "",
+                    "statusText": w_st_txt,
                     "cmd": w_cmd,
                     "cbEntryX": cx,
                     "cbEntryY": cy,
                 })
 
             tel = dict(self._worlds_telemetry.get(view_w) or {})
+            view_cb_stats = self._get_world_cb_round_stats_snapshot_locked(view_w, round_info)
             view_prof = dict(all_profiles.get(view_w) or self._default_world_profile(view_w))
             tel_at = float(self._worlds_telemetry_at.get(view_w) or 0.0)
             tel_age = (now - tel_at) if tel_at > 0 else 9999.0
@@ -964,6 +1128,15 @@ class AutopilotEngine(AutopilotActionsMixin):
         if not tel:
             v_spec = get_world_spec(view_w)
             tel = {"worldLetter": view_w, "worldLabel": v_spec["title"], "worldUrl": get_world_url(view_w)}
+        tel["sessionFights"] = int(view_cb_stats["todayFights"])
+        tel["seasonFights"] = int(view_cb_stats["totalFights"])
+        tel["sessionCampsBuilt"] = int(view_cb_stats["todayCamps"])
+        tel["seasonCamps"] = int(view_cb_stats["totalCamps"])
+        tel["cbRoundStats"] = view_cb_stats
+        if view_cb_stats.get("playerRank") is not None and tel.get("playerRank") is None:
+            tel["playerRank"] = view_cb_stats["playerRank"]
+        if (view_w in watched_set) and str(tel.get("statusText") or "").startswith("Hlídač pozastaven"):
+            tel["statusText"] = "⏳ Synchronizuji F9 hlídač s prohlížečem..."
         if not bridge_online:
             for pk in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden"):
                 tel[pk] = view_prof[pk]

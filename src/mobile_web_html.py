@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v8';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v9';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -97,6 +97,10 @@ body {
 .ivbtn.sel { border: 1.5px solid var(--ok); color: var(--ok); }
 .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .badge { font-size: 12px; font-weight: 700; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--brd); background: var(--inp); }
+.badge.clickable { cursor: pointer; user-select: none; }
+.badge.active-pill { border-color: var(--acc); color: var(--acc); }
+.stats-panel { background: var(--inp); border: 1px solid var(--brd); border-radius: 12px; padding: 9px 11px; margin: 4px 0 8px; display: none; }
+.stats-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; padding: 4px 0; border-top: 1px solid var(--brd); }
 .badge.ok { border-color: var(--ok); color: var(--ok); }
 .badge.warn { border-color: var(--warn); color: var(--warn); }
 .badge.err { border-color: var(--err); color: var(--err); }
@@ -154,8 +158,9 @@ body {
     <span class="badge" id="b-ki">⚡ KI: VYP</span>
     <span class="badge" id="b-att">Oslabení: ?</span>
     <span class="badge" id="b-season" style="display:none"></span>
-    <span class="badge" id="b-fights">Bojů: 0</span>
+    <span class="badge clickable" id="b-fights" title="Ťuknutím zobrazíš statistiku celého CB">CB dnes: 0 ▾</span>
   </div>
+  <div class="stats-panel" id="cb-stats-box"></div>
   <div class="status-box" id="st-main">Načítám stav serveru...</div>
   <div class="sub" id="st-sub">Čekám na spojení...</div>
 </div>
@@ -288,7 +293,7 @@ body {
 const PRIMARY_W = [{l:'A',c:'cz1'},{l:'B',c:'cz2'},{l:'H',c:'cz8'}];
 const EXTRA_W = [{l:'C',c:'cz3'},{l:'D',c:'cz4'},{l:'E',c:'cz5'},{l:'F',c:'cz6'},{l:'G',c:'cz7'}];
 let selectedWorld = localStorage.getItem('pmcb_sel_world') || 'H';
-let syncedFirst = false, showExtraW = false, showPreview = false, remoteClickArmed = false, lastState = null, editingInputs = false;
+let syncedFirst = false, showExtraW = false, showPreview = false, remoteClickArmed = false, showCbStats = false, lastState = null, editingInputs = false;
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
@@ -354,6 +359,12 @@ function toggleCbtQueueWorld(ltr) {
 document.getElementById('btn-extra-w').onclick = () => {
   showExtraW = !showExtraW;
   document.getElementById('w-extra').style.display = showExtraW ? 'flex' : 'none';
+};
+document.getElementById('b-fights').onclick = () => {
+  showCbStats = !showCbStats;
+  document.getElementById('cb-stats-box').style.display = showCbStats ? 'block' : 'none';
+  document.getElementById('b-fights').classList.toggle('active-pill', showCbStats);
+  if (lastState) refreshStatus();
 };
 document.getElementById('btn-focus-w').onclick = () => postAction({action: 'select_world', world: selectedWorld, focusWindow: true});
 document.getElementById('btn-new-w').onclick = () => postAction({action: 'open_world_window', world: selectedWorld, newWindow: true});
@@ -549,7 +560,32 @@ async function refreshStatus() {
     const cbtPlanned = Boolean(cbt.plannedWait);
     const cbtShortDt = String(cbt.nextRoundShortDate || '').trim();
     const seaFights = (t.seasonFights !== undefined && t.seasonFights !== null) ? ` • Kolo: ${t.seasonFights}` : '';
-    document.getElementById('b-fights').textContent = `Dnes: ${t.sessionFights || 0}${seaFights}`;
+    const todayCamps = Number(t.sessionCampsBuilt || 0);
+    const pendCamps = Number(t.pendingCampsCount || 0);
+    const campsTxt = (todayCamps > 0 || pendCamps > 0) ? ` • 🏰 ${todayCamps}${pendCamps > 0 ? ' (+' + pendCamps + ')' : ''}` : '';
+    const bFightsEl = document.getElementById('b-fights');
+    bFightsEl.textContent = `CB dnes: ${t.sessionFights || 0}${seaFights}${campsTxt} ${showCbStats ? '▴' : '▾'}`;
+    bFightsEl.classList.toggle('active-pill', showCbStats);
+
+    const stBox = document.getElementById('cb-stats-box');
+    stBox.style.display = showCbStats ? 'block' : 'none';
+    if (showCbStats) {
+      const rs = t.cbRoundStats || {};
+      const rLbl = rs.roundLabel ? ` (${rs.roundLabel})` : '';
+      const totF = (rs.totalFights !== undefined && rs.totalFights !== null) ? rs.totalFights : (t.seasonFights ?? (t.sessionFights || 0));
+      const totC = (rs.totalCamps !== undefined && rs.totalCamps !== null) ? rs.totalCamps : todayCamps;
+      const rk = rs.playerRank || t.playerRank;
+      const rkTxt = rk ? ` • 🏆 #${rk} v cechu` : '';
+      const days = Array.isArray(rs.days) ? rs.days : [];
+      const rowsHtml = days.length
+        ? days.map(d => `<div class="stats-row"><span><b>${d.label || d.dayKey}</b>${d.isToday ? ' (dnes)' : ''}</span><span>⚔️ <b>${d.fights || 0}</b> &nbsp;•&nbsp; 🏰 <b>${d.camps || 0}</b></span></div>`).join('')
+        : `<div class="stats-row"><span><b>Dnes</b></span><span>⚔️ <b>${t.sessionFights || 0}</b> &nbsp;•&nbsp; 🏰 <b>${todayCamps}</b></span></div>`;
+      stBox.innerHTML =
+        `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;font-size:12.5px;font-weight:700;">` +
+        `<span>📊 Statistika kola CB • Svět ${selectedWorld}${rLbl}</span></div>` +
+        `<div style="font-size:12.5px;font-weight:700;color:var(--ok);margin-bottom:5px;">⚔️ Boje za CB: ${totF} &nbsp;•&nbsp; 🏰 Oblehy za CB: ${totC}${rkTxt}</div>` +
+        rowsHtml;
+    }
     document.getElementById('st-main').textContent = (cbtOn && !(cbtPlanned && kiOn))
       ? (cbt.note || '🎯 Čekám na start kola CB...')
       : (kiOn ? (ki.note || '⚡ KI Automat běží') : (t.statusText || s.engineNote || s.cmd));

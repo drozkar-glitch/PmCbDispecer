@@ -398,27 +398,149 @@ def close_cb_trial_window(engine: Any, max_attempts: int = 4) -> bool:
     return classify_cb_trial_screen(sc)[0] == "NONE"
 
 
-def close_offseason_cb_popup(engine: Any) -> None:
-    """Zavre pripadne odpoctove/info okno CB (kdyz nove kolo v 8:00 jeste nezacalo) krizkem [X] nebo OK."""
+def _is_fh_window_header_rgb(r: int, g: int, b: int) -> bool:
+    """Rozpozna tmave vinove/hnede zahlavi HTML okna Forge Hammeru (.window-head, R~70-138, G~10-66, B~0-32)."""
+    return 70 <= r <= 138 and 10 <= g <= 66 and 0 <= b <= 32 and (r - g) >= 40 and (r - b) >= 62
+
+
+def _is_fh_window_dark_body_rgb(r: int, g: int, b: int) -> bool:
+    """Rozpozna tmave hnede/sede pruhy tabulky HTML okna Forge Hammeru (#GuildPlayers apod., R~16-74, G~10-64, B~0-58)."""
+    return 14 <= r <= 74 and 8 <= g <= 64 and 0 <= b <= 58 and r >= (g - 2) and g >= (b - 2)
+
+
+def _close_fh_box_covering_cb_pixel_fallback(engine: Any, cb_x: int, cb_y: int) -> bool:
+    """Zalozni GDI zavreni HTML okna Forge Hammeru (napr. Prehled hracu), pokud zakryva bod budovy CB a most mel zpozdeni."""
+    if not IS_WIN:
+        return False
+    u32, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+    hdc = u32.GetDC(None)
+    if not hdc:
+        return False
+    mx, my = int(getattr(engine.scanner, "mon_x", 0)), int(getattr(engine.scanner, "mon_y", 0))
+    click_xy: tuple[int, int] | None = None
+    try:
+        # Overime, zda je primo v okoli budovy CB tmave HTML telo okna Forge Hammeru
+        dark_hits = 0
+        for dx in (-45, 0, 45, 95):
+            for dy in (-20, 20):
+                px = max(20, min(1895, cb_x + dx))
+                py = max(60, min(1020, cb_y + dy))
+                c = int(gdi.GetPixel(ctypes.c_void_p(hdc), mx + px, my + py))
+                if c >= 0 and _is_fh_window_dark_body_rgb((c & 0xFF), ((c >> 8) & 0xFF), ((c >> 16) & 0xFF)):
+                    dark_hits += 1
+        if dark_hits >= 5:
+            # Hledame nad cb_y vodorovnou vinovou listu .window-head a jeji pravy okraj s krizkem [x]
+            for hy in range(28, min(cb_y - 12, 320), 3):
+                hdr_xs: list[int] = []
+                for hx in range(max(960, cb_x - 220), 1902, 8):
+                    c = int(gdi.GetPixel(ctypes.c_void_p(hdc), mx + hx, my + hy))
+                    if c >= 0 and _is_fh_window_header_rgb((c & 0xFF), ((c >> 8) & 0xFF), ((c >> 16) & 0xFF)):
+                        hdr_xs.append(hx)
+                if len(hdr_xs) >= 36 and (hdr_xs[-1] - hdr_xs[0]) >= 340 and hdr_xs[0] <= cb_x:
+                    probe_xs = (hdr_xs[2], hdr_xs[len(hdr_xs) // 2], hdr_xs[-3])
+                    band_ys: list[int] = []
+                    for py_b in range(max(20, hy - 6), min(cb_y - 6, hy + 28)):
+                        for px_b in probe_xs:
+                            cb_p = int(gdi.GetPixel(ctypes.c_void_p(hdc), mx + px_b, my + py_b))
+                            if cb_p >= 0 and _is_fh_window_header_rgb(
+                                (cb_p & 0xFF), ((cb_p >> 8) & 0xFF), ((cb_p >> 16) & 0xFF)
+                            ):
+                                band_ys.append(py_b)
+                                break
+                    top_y = band_ys[0] if band_ys else hy
+                    bot_y = band_ys[-1] if band_ys else (hy + 18)
+                    mid_y = (top_y + bot_y) // 2
+                    edge_probe_y = min(bot_y, top_y + 2)
+                    right_edge = hdr_xs[0]
+                    for fine_x in range(hdr_xs[0], 1912, 2):
+                        cf = int(gdi.GetPixel(ctypes.c_void_p(hdc), mx + fine_x, my + edge_probe_y))
+                        if cf >= 0 and _is_fh_window_header_rgb((cf & 0xFF), ((cf >> 8) & 0xFF), ((cf >> 16) & 0xFF)):
+                            right_edge = fine_x
+                        elif (fine_x - right_edge) > 32:
+                            break
+                    if cb_x <= (right_edge + 24):
+                        click_xy = (max(1050, right_edge - 9), mid_y)
+                        break
+    finally:
+        u32.ReleaseDC(None, ctypes.c_void_p(hdc))
+
+    if click_xy is not None:
+        engine._click_local(click_xy[0], click_xy[1], hold_ms=20)
+        time.sleep(0.04)
+        engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+        time.sleep(0.22)
+        return True
+    return False
+
+
+def close_forge_hammer_html_boxes(
+    engine: Any,
+    world: str | None = None,
+    suppress_sec: int = 90,
+    wait_bridge_s: float = 0.46,
+) -> None:
+    """Pozada PmCbStit o okamzite zavreni a docasne zablokovani HTML oken Forge Hammeru (#GuildPlayers aj.) + pixel fallback."""
+    target_w = engine.resolve_world(world) if hasattr(engine, "resolve_world") else (world or getattr(engine, "active_world", "H"))
+    stamp_ms = int(time.time() * 1000)
+    if hasattr(engine, "queue_browser_patch"):
+        engine.queue_browser_patch(
+            {"closeFhStamp": stamp_ms, "suppressFhBoxesSec": max(10, int(suppress_sec))},
+            world=target_w,
+        )
+
+    if wait_bridge_s > 0:
+        deadline = time.monotonic() + wait_bridge_s
+        while time.monotonic() < deadline:
+            time.sleep(0.11)
+            if hasattr(engine, "_get_world_tel_pair"):
+                tel, tel_at = engine._get_world_tel_pair(target_w)
+                if (time.time() - tel_at) < 0.42 and int(tel.get("openHammerBoxes") or 0) == 0:
+                    break
+
+    cb_x, cb_y = engine.get_world_cb_entry(target_w) if hasattr(engine, "get_world_cb_entry") else (1353, 342)
+    tel_now, tel_at_now = engine._get_world_tel_pair(target_w) if hasattr(engine, "_get_world_tel_pair") else ({}, 0.0)
+    bridge_fresh = (time.time() - tel_at_now) < 2.5 and "openHammerBoxes" in tel_now
+    if not bridge_fresh or int(tel_now.get("openHammerBoxes") or 0) > 0:
+        _close_fh_box_covering_cb_pixel_fallback(engine, cb_x, cb_y)
+
+
+def close_offseason_cb_popup(engine: Any, world: str | None = None) -> None:
+    """Zavre pripadne odpoctove/info okno CB (kdyz nove kolo po 8:00 jeste nezacalo) i HTML okno Prehled hracu z Forge Hammeru."""
+    target_w = engine.resolve_world(world) if hasattr(engine, "resolve_world") else (world or getattr(engine, "active_world", "H"))
+    if hasattr(engine, "queue_browser_patch"):
+        engine.queue_browser_patch(
+            {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 120},
+            world=target_w,
+        )
     sc = engine.scanner
     sc.refresh_snapshot()
-    if classify_cb_trial_screen(sc)[0] != "NONE" or engine.dismiss_modal_popup_if_open(False) > 0:
+    if classify_cb_trial_screen(sc)[0] != "NONE":
         return
-    for hy in range(255, 455, 4):
-        if _is_crimson(*sc.get_rgb(760, hy)) and _is_crimson(*sc.get_rgb(1080, hy)):
-            bxs, bys = [], []
-            for by in range(max(235, hy - 10), min(475, hy + 18), 2):
-                for bx in range(1140, 1368, 3):
-                    r, _, b = sc.get_rgb(bx, by)
-                    if b >= r + 10 and b >= 78:
-                        bxs.append(bx)
-                        bys.append(by)
-            if len(bxs) >= 5:
-                engine._click_local(int(round(sum(bxs) / len(bxs))), int(round(sum(bys) / len(bys))), hold_ms=20)
-                time.sleep(0.04)
-                engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
-                time.sleep(0.28)
-                return
+    promo_x, promo_y = sc.find_promo_offer_close_btn()
+    if promo_x > 0 and promo_y > 0:
+        engine._click_local(promo_x + random.randint(-2, 2), promo_y + random.randint(-2, 2), hold_ms=20)
+        time.sleep(0.04)
+        engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+        time.sleep(0.26)
+        sc.refresh_snapshot()
+    if engine.dismiss_modal_popup_if_open(False) == 0:
+        for hy in range(255, 455, 4):
+            if _is_crimson(*sc.get_rgb(760, hy)) and _is_crimson(*sc.get_rgb(1080, hy)):
+                bxs, bys = [], []
+                for by in range(max(235, hy - 10), min(475, hy + 18), 2):
+                    for bx in range(1140, 1368, 3):
+                        r, _, b = sc.get_rgb(bx, by)
+                        if b >= r + 10 and b >= 78:
+                            bxs.append(bx)
+                            bys.append(by)
+                if len(bxs) >= 5:
+                    engine._click_local(int(round(sum(bxs) / len(bxs))), int(round(sum(bys) / len(bys))), hold_ms=20)
+                    time.sleep(0.04)
+                    engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+                    time.sleep(0.28)
+                    break
+    # Pokryje i 500ms zpozdeny GlobalRankingTimeout z Forge Hammeru (guildfights.js -> ShowPlayerBox)
+    close_forge_hammer_html_boxes(engine, world=target_w, suppress_sec=120, wait_bridge_s=0.58)
 
 
 def _navigate_trial_pages(

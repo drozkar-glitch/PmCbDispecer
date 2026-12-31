@@ -19,6 +19,7 @@ from src.cb_trial_pixels import (
     clamp_trial_number,
     classify_cb_trial_screen,
     close_cb_trial_window,
+    close_forge_hammer_html_boxes,
     close_offseason_cb_popup,
     find_strict_world_hwnd,
     get_hwnd_process_age_sec,
@@ -41,6 +42,8 @@ class CbTrialStarter:
     PRECHECK_START_SEC = CAL_PRECHECK_START_SEC
     POLL_WINDOW_START_SEC = CAL_POLL_WINDOW_START_SEC
     POLL_WINDOW_END_SEC = CAL_POLL_WINDOW_END_SEC
+    POLL_FAST_UNTIL_SEC = 8 * 3600 + 12 * 60
+    POLL_INTERVAL_FAST_SEC = 12.0
     POLL_INTERVAL_SEC = 20.0
     BURST_RETRY_INTERVAL_SEC = 15.0
     BURST_MAX_ATTEMPTS_DAYTIME = 6
@@ -667,7 +670,8 @@ class CbTrialStarter:
                         "NEXT_DAY_ENTERING_CB",
                         f"⚔️ {spec['title']}: Vstupuji z města do mapy CB ({cb_x}, {cb_y}) pro změnu zkoušky...",
                     )
-                    self.engine._align_city_to_rt_for_cb(hwnd)
+                    close_forge_hammer_html_boxes(self.engine, world=world, suppress_sec=45, wait_bridge_s=0.38)
+                    self.engine._align_city_to_rt_for_cb(hwnd, world=world)
                     self.engine._click_local(cb_x, cb_y, hold_ms=24)
                     time.sleep(0.04)
                     self.engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
@@ -684,7 +688,7 @@ class CbTrialStarter:
                             break
 
                     if not in_cb and not already_open_trial:
-                        close_offseason_cb_popup(self.engine)
+                        close_offseason_cb_popup(self.engine, world=world)
                         msg = f"⚠️ {spec['title']}: Nepodařilo se otevřít mapu CB (zkontroluj, zda běží kolo CB a F7 bod)."
                         self._set_phase_note("IDLE", msg)
                         self.engine.ctrl.beep(380, 130)
@@ -931,6 +935,14 @@ class CbTrialStarter:
             self._finish_and_handover_to_f9(world, trial_num, already_active=True)
             return "already_in_cb"
 
+        for _ in range(2):
+            self.engine.scanner.refresh_snapshot()
+            promo_x, promo_y = self.engine.scanner.find_promo_offer_close_btn()
+            if promo_x <= 0 or promo_y <= 0:
+                break
+            self.engine._click_local(promo_x, promo_y, hold_ms=20)
+            time.sleep(0.25)
+
         dismiss_splash = getattr(self.engine, "_dismiss_dimmed_city_splash_if_any", None)
         if callable(dismiss_splash):
             for _ in range(3):
@@ -941,7 +953,8 @@ class CbTrialStarter:
 
         cb_x, cb_y = self.engine.get_world_cb_entry(world)
         self._set_phase_note("OPENING_CB", f"⚔️ {spec['title']}: Srovnávám město na RT a zkouším otevřít CB ({cb_x}, {cb_y})...")
-        self.engine._align_city_to_rt_for_cb(hwnd)
+        close_forge_hammer_html_boxes(self.engine, world=world, suppress_sec=120, wait_bridge_s=0.45)
+        self.engine._align_city_to_rt_for_cb(hwnd, world=world)
         self.engine._click_local(cb_x, cb_y, hold_ms=24)
         time.sleep(0.04)
         self.engine._move_local(SAFE_MAP_X, SAFE_MAP_Y)
@@ -958,7 +971,7 @@ class CbTrialStarter:
                 self._finish_and_handover_to_f9(world, trial_num, already_active=True)
                 return "already_in_cb"
 
-        close_offseason_cb_popup(self.engine)
+        close_offseason_cb_popup(self.engine, world=world)
         return "not_started_yet"
 
     def _starter_loop(self) -> None:
@@ -1030,6 +1043,11 @@ class CbTrialStarter:
                                 self._push_stored_profile_to_world(qw)
                                 self._ensure_healthy_browser(qw, is_pre8_window=True)
                                 self._push_stored_profile_to_world(qw)
+                                if hasattr(self.engine, "queue_browser_patch"):
+                                    self.engine.queue_browser_patch(
+                                        {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 420},
+                                        world=qw,
+                                    )
                             with self._lock:
                                 self._pre8_check_done_day = today_key
                                 self._phase = "WAITING_8AM"
@@ -1060,11 +1078,16 @@ class CbTrialStarter:
                         time.sleep(1.0)
                         continue
 
-                # 3) Startovni ctvrtek 07:59:40 .. 08:45:00 (nebo dokonceni dalsich svetu ve fronte po 08:45, pokud H bojoval)
+                # 3) Startovni ctvrtek 08:00:02 .. 08:45:00 (nebo dokonceni dalsich svetu ve fronte po 08:45, pokud H bojoval)
                 in_extended_multi_window = bool(any_started and cal["isStartThursday"] and sec_of_day <= (10 * 3600 + 30 * 60))
                 if cal_state == "START_POLL_WINDOW" or in_extended_multi_window:
                     if not active_prepared:
                         self._prepare_active_cb_start_mode(world)
+                    poll_iv = (
+                        self.POLL_INTERVAL_FAST_SEC
+                        if (cal["isStartThursday"] and sec_of_day <= self.POLL_FAST_UNTIL_SEC)
+                        else self.POLL_INTERVAL_SEC
+                    )
                     if now_mono >= self._next_poll_mono:
                         self._busy = True
                         self.engine._cb_nav_busy = True
@@ -1074,11 +1097,11 @@ class CbTrialStarter:
                             res = self._attempt_cb_entry_and_trial(world, trial_num)
                             if self.armed and world not in self._completed_worlds and res in ("not_started_yet", "no_window"):
                                 with self._lock:
-                                    self._next_poll_mono = time.monotonic() + self.POLL_INTERVAL_SEC
+                                    self._next_poll_mono = time.monotonic() + poll_iv
                                     self._phase = "POLLING_CB"
                                     self._note = (
                                         f"⏳ {spec['title']}: CB v {time.strftime('%H:%M:%S')} ještě nezačaly "
-                                        f"(servery otevírají ~08:00–08:05) — další pokus za {int(self.POLL_INTERVAL_SEC)} s ({q_summary})"
+                                        f"(servery otevírají ~08:00–08:06) — další pokus za {int(poll_iv)} s ({q_summary})"
                                     )
                         finally:
                             self.engine._cb_nav_busy = False

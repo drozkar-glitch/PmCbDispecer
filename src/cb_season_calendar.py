@@ -27,7 +27,7 @@ ANCHOR_START_THU_ORD = ANCHOR_START_THU.toordinal()
 CYCLE_DAYS = 14
 
 PRECHECK_START_SEC = 7 * 3600 + 55 * 60
-POLL_WINDOW_START_SEC = 7 * 3600 + 59 * 60 + 40
+POLL_WINDOW_START_SEC = 8 * 3600 + 2
 ROUND_OPEN_SEC = 8 * 3600
 POLL_WINDOW_END_SEC = 8 * 3600 + 45 * 60
 
@@ -128,8 +128,8 @@ def get_cb_calendar_state(now_epoch: float | None = None) -> dict[str, Any]:
 
     Mozne hodnoty `state`:
     - 'OFF_SEASON': prestavka mezi koly (Po 08:00 -> startovni Ct 07:54:59) — starter je 100% v klidu.
-    - 'START_PRECHECK': startovni ctvrtek 07:55:00..07:59:39 — kontrola/restart Chrome s cistou cache.
-    - 'START_POLL_WINDOW': startovni ctvrtek 07:59:40..08:45:00 — polling otevreni CB (pokryje ~08:05 na H).
+    - 'START_PRECHECK': startovni ctvrtek 07:55:00..08:00:01 — kontrola/restart Chrome s cistou cache.
+    - 'START_POLL_WINDOW': startovni ctvrtek 08:00:02..08:45:00 — polling otevreni CB (pokryje ~08:05–08:06 na H).
     - 'ACTIVE_ROUND': bezici 11denni kolo CB (od Ct 08:45:01 az do 2. pondeli 07:59:59).
     """
     p = prague_now_parts(now_epoch)
@@ -191,3 +191,40 @@ def get_cb_calendar_state(now_epoch: float | None = None) -> dict[str, Any]:
 def is_cb_off_season_break(now_epoch: float | None = None) -> bool:
     """Vrati True behem 72hodinove prestavky mezi koly CB (Po 08:00:00 -> startovni Ct 07:59:59)."""
     return bool(get_cb_calendar_state(now_epoch)["isOffSeasonBreak"])
+
+
+def format_day_key_short_cz(day_key: str) -> str:
+    """Prevede 'YYYY-MM-DD' na kratky cesky popis dne (napr. 'Čt 31.12.')."""
+    try:
+        d_obj = date.fromisoformat(str(day_key or "").strip())
+        return f"{_CZ_WEEKDAYS_SHORT[d_obj.weekday()]} {d_obj.day}.{d_obj.month}."
+    except Exception:
+        return str(day_key or "")
+
+
+def get_current_cb_round_info(now_epoch: float | None = None) -> dict[str, Any]:
+    """Vrati identifikator a rozsah aktualniho (nebo v 72h prestavce prave skonceneho) 11denniho kola CB."""
+    p = prague_now_parts(now_epoch)
+    cur_date: date = p["dateObj"]
+    sec_of_day = int(p["secOfDay"])
+    cyc = (cur_date.toordinal() - ANCHOR_START_THU_ORD) % CYCLE_DAYS
+    back_days = CYCLE_DAYS if (cyc == 0 and sec_of_day < ROUND_OPEN_SEC) else cyc
+    start_date = cur_date - timedelta(days=back_days)
+    end_date = start_date + timedelta(days=11)
+    is_break = bool(
+        cyc in (12, 13)
+        or (cyc == 11 and sec_of_day >= ROUND_OPEN_SEC)
+        or (cyc == 0 and sec_of_day < ROUND_OPEN_SEC)
+    )
+    round_key = f"{start_date.year:04d}-{start_date.month:02d}-{start_date.day:02d}"
+    label_cz = f"{start_date.day}.{start_date.month}. – {end_date.day}.{end_date.month}." + (
+        " (ukončeno)" if is_break else ""
+    )
+    return {
+        "roundKey": round_key,
+        "todayKey": str(p["dayKey"]),
+        "labelCz": label_cz,
+        "isBreak": is_break,
+        "startEpoch": prague_local_to_epoch(start_date.year, start_date.month, start_date.day, 8, 0, 0),
+        "endEpoch": prague_local_to_epoch(end_date.year, end_date.month, end_date.day, 8, 0, 0),
+    }

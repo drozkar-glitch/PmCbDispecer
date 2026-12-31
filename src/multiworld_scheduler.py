@@ -28,6 +28,7 @@ class MultiWorldScheduler:
         self.exec_world: str = ""
         self._handover_from_world: str = ""
         self.user_arm_seq: dict[str, int] = {}
+        self.last_tab_id: dict[str, str] = {}
         self.preempted_until: dict[str, float] = {}
         self.last_tab_switch_at: dict[str, float] = {}
         self.manual_focus_until: float = 0.0
@@ -120,15 +121,21 @@ class MultiWorldScheduler:
         return self.engine.active_world
 
     def on_telemetry(self, w_ltr: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Zpracuje zmenu tlacitka 'Zapnout hlidace (pro F9)' primo z panelu PM CB Stit v prohlizeci."""
+        """Zpracuje zmenu tlacitka 'Zapnout hlidace (pro F9)' v prohlizeci a obnovi armed:true po reloadu zalozky."""
         seq = int(payload.get("userArmSeq") or 0)
         p_armed = bool(payload.get("armed"))
         in_cmd = str(payload.get("cmd") or "").strip()
+        in_tab_id = str(payload.get("tabId") or "").strip()
         is_stop_cmd = in_cmd.startswith("STOP:")
         extra_patch: dict[str, Any] = {}
 
         with self.engine._lock:
             prev_seq = self.user_arm_seq.get(w_ltr)
+            prev_tab = self.last_tab_id.get(w_ltr, "")
+            is_new_tab = bool(in_tab_id and prev_tab and in_tab_id != prev_tab)
+            if in_tab_id:
+                self.last_tab_id[w_ltr] = in_tab_id
+
             if prev_seq is None:
                 self.user_arm_seq[w_ltr] = seq
                 ki_on = bool(getattr(getattr(self.engine, "ki", None), "active", False))
@@ -143,14 +150,18 @@ class MultiWorldScheduler:
                         beep=False,
                         wake_display=False,
                     )
+            elif is_new_tab:
+                self.user_arm_seq[w_ltr] = seq
+                if w_ltr in self.watched_worlds and not p_armed and not is_stop_cmd:
+                    extra_patch["armed"] = True
             elif seq > prev_seq:
                 self.user_arm_seq[w_ltr] = seq
                 if p_armed:
                     self._arm_world_internal(w_ltr, notify_browser=False, source="Panel CB")
                 else:
                     self._disarm_world_internal(w_ltr, notify_browser=False, source="Panel CB")
-            elif seq == 0 and prev_seq > 0:
-                self.user_arm_seq[w_ltr] = 0
+            else:
+                self.user_arm_seq[w_ltr] = seq
                 if w_ltr in self.watched_worlds and not p_armed and not is_stop_cmd:
                     extra_patch["armed"] = True
 

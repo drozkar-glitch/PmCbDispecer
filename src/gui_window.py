@@ -99,6 +99,9 @@ def build_stylesheet(dark: bool) -> str:
     QLabel.title {{ font-size: 17px; font-weight: 700; }}
     QLabel.secTitle {{ font-size: 13px; font-weight: 700; }}
     QLabel.badge {{ background-color: {inp}; border: 1px solid {brd}; border-radius: 10px; padding: 4px 10px; font-weight: 700; font-size: 12px; }}
+    QPushButton.badgeBtn {{ background-color: {inp}; border: 1px solid {brd}; border-radius: 10px; padding: 4px 10px; font-weight: 700; font-size: 12px; }}
+    QPushButton.badgeBtn:hover {{ background-color: {hov}; border-color: {acc}; }}
+    QPushButton.badgeBtn[activeMode="true"] {{ border: 1.5px solid {acc}; color: {acc}; }}
     QPushButton {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 9px; padding: 7px 11px; font-weight: 600; }}
     QPushButton:hover {{ background-color: {hov}; border-color: {acc}; }}
     QPushButton:disabled {{ color: {sub}; }}
@@ -143,6 +146,7 @@ class DispecerMainWindow(QMainWindow):
         self._update_busy = False
         self._last_upd_check_mono = 0.0
         self._last_profile_world_sig = ""
+        self._show_cb_round_stats = False
 
         self._sig_update_checked.connect(self._on_update_checked)
         self._sig_update_progress.connect(self._on_update_progress)
@@ -244,13 +248,33 @@ class DispecerMainWindow(QMainWindow):
         self.b_ki = QLabel("⚡ KI: VYP")
         self.b_bridge = QLabel("Prohlížeč: čekám")
         self.b_att = QLabel("Oslabení: ?")
-        self.b_fights = QLabel("Bojů: 0")
-        for b in (self.b_f9, self.b_cbt, self.b_ki, self.b_bridge, self.b_att, self.b_fights):
+        for b in (self.b_f9, self.b_cbt, self.b_ki, self.b_bridge, self.b_att):
             b.setProperty("class", "badge")
             badge_row.addWidget(b)
+        self.b_fights = QPushButton("CB dnes: 0 ▾")
+        self.b_fights.setProperty("class", "badgeBtn")
+        self.b_fights.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.b_fights.setToolTip("Kliknutím rozbalíš / skryješ statistiku bojů a oblehů za celé kolo CB")
+        self.b_fights.clicked.connect(self._toggle_cb_round_stats)
+        badge_row.addWidget(self.b_fights)
         self.b_cbt.setVisible(False)
         badge_row.addStretch(1)
         hdr_lay.addLayout(badge_row)
+
+        self.frm_cb_stats = QFrame()
+        self.frm_cb_stats.setProperty("class", "card")
+        cb_st_lay = QVBoxLayout(self.frm_cb_stats)
+        cb_st_lay.setContentsMargins(10, 8, 10, 8)
+        cb_st_lay.setSpacing(4)
+        self.lbl_cb_stats_hdr = QLabel("📊 Statistika kola CB")
+        self.lbl_cb_stats_hdr.setProperty("class", "secTitle")
+        cb_st_lay.addWidget(self.lbl_cb_stats_hdr)
+        self.lbl_cb_stats_days = QLabel("")
+        self.lbl_cb_stats_days.setProperty("class", "sub")
+        self.lbl_cb_stats_days.setWordWrap(True)
+        cb_st_lay.addWidget(self.lbl_cb_stats_days)
+        self.frm_cb_stats.setVisible(False)
+        hdr_lay.addWidget(self.frm_cb_stats)
 
         self.lbl_status = QLabel("Připraveno — čekám na otevření Cechovních bitev nebo Kvantových invazí.")
         self.lbl_status.setWordWrap(True)
@@ -691,6 +715,15 @@ class DispecerMainWindow(QMainWindow):
         if not self._update_busy and (time.monotonic() - self._last_upd_check_mono) >= 45.0:
             self._start_update_check(manual=False)
 
+    def _toggle_cb_round_stats(self) -> None:
+        self._show_cb_round_stats = not self._show_cb_round_stats
+        self.frm_cb_stats.setVisible(self._show_cb_round_stats)
+        if (self.b_fights.property("activeMode") == "true") != self._show_cb_round_stats:
+            self.b_fights.setProperty("activeMode", "true" if self._show_cb_round_stats else "false")
+            self.b_fights.style().unpolish(self.b_fights)
+            self.b_fights.style().polish(self.b_fights)
+        self.refresh_ui()
+
     def _on_system_theme_changed(self) -> None:
         if str(self.engine.config.get("theme_mode") or "auto") == "auto":
             self.apply_theme("auto")
@@ -873,7 +906,33 @@ class DispecerMainWindow(QMainWindow):
         camps = (f" • 🏰 {built_c}" + (f" (+{pend_c})" if pend_c > 0 else "")) if (built_c or pend_c) else ""
         sea_f = t.get("seasonFights")
         sea_f_txt = f" • Kolo: {int(sea_f)}" if isinstance(sea_f, (int, float)) and int(sea_f) >= 0 else ""
-        self.b_fights.setText(f"CB dnes: {t.get('sessionFights') or 0}{sea_f_txt}{camps}")
+        chev = "▴" if self._show_cb_round_stats else "▾"
+        self.b_fights.setText(f"CB dnes: {t.get('sessionFights') or 0}{sea_f_txt}{camps} {chev}")
+
+        if self._show_cb_round_stats:
+            rs = t.get("cbRoundStats") if isinstance(t.get("cbRoundStats"), dict) else {}
+            r_lbl = str(rs.get("roundLabel") or "").strip()
+            r_part = f" ({r_lbl})" if r_lbl else ""
+            tot_f = int(rs.get("totalFights") if rs.get("totalFights") is not None else (sea_f or t.get("sessionFights") or 0))
+            tot_c = int(rs.get("totalCamps") if rs.get("totalCamps") is not None else built_c)
+            p_rank = rs.get("playerRank") or t.get("playerRank")
+            rk_part = f"  •  🏆 #{int(p_rank)} v cechu" if isinstance(p_rank, (int, float)) and int(p_rank) > 0 else ""
+            self.lbl_cb_stats_hdr.setText(
+                f"📊 Statistika kola CB — {act_spec['title']}{r_part}:   ⚔️ Boje za CB: {tot_f}   •   🏰 Oblehy za CB: {tot_c}{rk_part}"
+            )
+            days_arr = rs.get("days") if isinstance(rs.get("days"), list) else []
+            if days_arr:
+                day_parts = []
+                for d_it in days_arr:
+                    if not isinstance(d_it, dict):
+                        continue
+                    d_lbl = str(d_it.get("label") or d_it.get("dayKey") or "")
+                    if d_it.get("isToday"):
+                        d_lbl += " (dnes)"
+                    day_parts.append(f"{d_lbl}: ⚔️ {int(d_it.get('fights') or 0)} • 🏰 {int(d_it.get('camps') or 0)}")
+                self.lbl_cb_stats_days.setText("   |   ".join(day_parts))
+            else:
+                self.lbl_cb_stats_days.setText(f"Dnes: ⚔️ {t.get('sessionFights') or 0} • 🏰 {built_c}")
 
         cbt_w = str(cbt.get("targetWorld") or "H")
         cbt_tr = int(cbt.get("trial") or 50)

@@ -84,7 +84,7 @@ class AutopilotActionsMixin:
                 c = int(gdi.GetPixel(ctypes.c_void_p(hdc), int(mx + lx), int(my + 885)))
                 if c >= 0:
                     r, g, b = (c & 0xFF), ((c >> 8) & 0xFF), ((c >> 16) & 0xFF)
-                    if 38 <= r <= 94 and 24 <= g <= 66 and 10 <= b <= 38 and (r - b) >= 14 and r > g > b:
+                    if 36 <= r <= 108 and 22 <= g <= 74 and 8 <= b <= 42 and (r - b) >= 14 and r > g > b:
                         dim_icons += 1
         finally:
             u32.ReleaseDC(None, ctypes.c_void_p(hdc))
@@ -94,12 +94,27 @@ class AutopilotActionsMixin:
             return True
         return False
 
-    def _align_city_to_rt_for_cb(self, hwnd: int) -> None:
-        """Maximalizuje okno, zavre pripadne bannery, oddali kameru mesta a 3 tahy ji dorazi do rohu RT."""
+    def _align_city_to_rt_for_cb(self, hwnd: int, world: str | None = None) -> None:
+        """Maximalizuje okno, uklidi HTML boxy Forge Hammeru i bannery, oddali mesto a 4 tahy mimo pravou zonu srovna roh RT."""
         self.ctrl.release_r()
+        target_w = self.resolve_world(world) if hasattr(self, "resolve_world") else (world or getattr(self, "active_world", "H"))
+        if hasattr(self, "queue_browser_patch"):
+            self.queue_browser_patch(
+                {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 45},
+                world=target_w,
+            )
         if hwnd:
             self.ctrl.ensure_maximized(hwnd)
         mx, my, _, _ = self._sync_monitor_for_hwnd(hwnd)
+        for _ in range(2):
+            self.scanner.refresh_snapshot()
+            px_off, py_off = self.scanner.find_promo_offer_close_btn()
+            if px_off <= 0 or py_off <= 0:
+                break
+            self._click_local(px_off + random.randint(-2, 2), py_off + random.randint(-2, 2), hold_ms=20)
+            time.sleep(0.24)
+            self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+            time.sleep(0.05)
         self.scanner.refresh_snapshot()
         self.dismiss_modal_popup_if_open(False)
         ok_bx, ok_by = self.scanner.find_provincni_budovy_ok_btn()
@@ -118,9 +133,10 @@ class AutopilotActionsMixin:
         self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
         time.sleep(0.03)
         self.ctrl.wheel_down(12)
-        time.sleep(0.08)
-        for _ in range(3):
-            self._drag_canvas(1460, 240, 435, 850, steps=6, hold_end_s=0.105)
+        time.sleep(0.12)
+        # Tazeni mimo pravou tretinu obrazovky (X <= 1060), kam Forge Hammer i Chrome staví okna a notifikace
+        for _ in range(4):
+            self._drag_canvas(1060, 230, 250, 840, steps=6, hold_end_s=0.105)
         time.sleep(0.18)
 
     def enter_cb_from_city(self, world: str | None = None) -> str:
@@ -152,7 +168,13 @@ class AutopilotActionsMixin:
 
             cb_x, cb_y = self.get_world_cb_entry(target_world)
             self.log(f"Srovnavam mesto (Svet {target_world}) na RT a oteviram Cechovni bitvy ({cb_x}, {cb_y})...")
-            self._align_city_to_rt_for_cb(hwnd)
+            try:
+                from src.cb_trial_pixels import close_forge_hammer_html_boxes
+
+                close_forge_hammer_html_boxes(self, world=target_world, suppress_sec=60, wait_bridge_s=0.40)
+            except Exception:
+                pass
+            self._align_city_to_rt_for_cb(hwnd, world=target_world)
             self._click_local(cb_x, cb_y, hold_ms=24)
 
             wait_until = time.monotonic() + 5.2
@@ -229,6 +251,13 @@ class AutopilotActionsMixin:
             if not cmd and not self.scanner.is_center_dialog_open():
                 return
             if self.dismiss_modal_popup_if_open(False) > 0:
+                continue
+            promo_x, promo_y = self.scanner.find_promo_offer_close_btn()
+            if promo_x > 0 and promo_y > 0:
+                self._click_local(promo_x + random.randint(-2, 2), promo_y + random.randint(-2, 2), hold_ms=20)
+                time.sleep(0.22)
+                self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+                time.sleep(0.04)
                 continue
             if self.scanner.is_battle_result_ok_open():
                 self._click_local(random.randint(935, 985), random.randint(821, 827), hold_ms=16)

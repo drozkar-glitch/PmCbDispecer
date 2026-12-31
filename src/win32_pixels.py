@@ -277,10 +277,14 @@ class ScreenScanner:
             return False
 
         mid_hdr_y = int(round(sum(hdr_ys) / len(hdr_ys)))
-        p_start = max(565, mid_hdr_y + 235)
-        p_end = min(745, mid_hdr_y + 355)
+        p_start = max(555, mid_hdr_y + 220)
+        p_end = min(755, mid_hdr_y + 395)
         for py in range(p_start, p_end, 5):
-            if self.is_parchment(585, py) and self.is_parchment(960, py) and self.is_parchment(1265, py):
+            if (
+                (self.is_parchment(585, py) or self.is_parchment(612, py))
+                and self.is_parchment(960, py)
+                and self.is_parchment(1265, py)
+            ):
                 grn_ok = any(
                     self.is_green_modal_btn(928, gy) and self.is_green_modal_btn(992, gy)
                     for gy in range(735, 865, 4)
@@ -655,8 +659,90 @@ class ScreenScanner:
                     return True
         return False
 
+    def find_promo_offer_close_btn(self) -> tuple[int, int]:
+        """Najde zaviraci krizek [X] (napr. 1224, 317) vyskakovaci Specialni nabidky FoE ve meste i v CB (nikdy neklika DO OBCHODU)."""
+        if (
+            self.is_provincni_budovy_open()
+            or self.is_army_management_open()
+            or self.is_battle_result_ok_open()
+            or self.is_battle_wave2_open()
+            or self.find_modal_popup() > 0
+            or self.find_lower_green_ok_btn()[0] > 0
+        ):
+            return (0, 0)
+        # Vyloucime pergamenova okna (Provincie, Vyber si zkousku bitvy apod.)
+        parch_hits = sum(
+            self.is_parchment(sx, sy)
+            for sy in (470, 560, 650)
+            for sx in (820, 960, 1100)
+        )
+        if parch_hits >= 3:
+            return (0, 0)
+
+        # Overime pritomnost tmave fialoveho/modreho/vinoveho tela promo praporu ve stredu obrazovky
+        banner_body_hits = 0
+        for sy in range(435, 675, 30):
+            for sx in (760, 840, 1080, 1160):
+                r, g, b = self.get_rgb(sx, sy)
+                is_purple_body = 24 <= r <= 86 and 14 <= g <= 58 and 44 <= b <= 116 and (b - g) >= 16 and b >= (r + 4)
+                is_crimson_body = 60 <= r <= 158 and 14 <= g <= 58 and 24 <= b <= 76 and (r - g) >= 34
+                if is_purple_body or is_crimson_body:
+                    banner_body_hits += 1
+        if banner_body_hits < 12:
+            return (0, 0)
+
+        # Hledame kompaktni modrosedy ctverec krizku [X] (sirka/vyska ~12..28 px) v pravem hornim rohu praporu
+        cyan_cols: dict[int, list[int]] = {}
+        for sx in range(1140, 1380, 2):
+            ys = [sy for sy in range(245, 395, 2) if self.is_cyan_close_btn(sx, sy)]
+            if len(ys) >= 3:
+                cyan_cols[sx] = ys
+        if not cyan_cols:
+            return (0, 0)
+
+        clusters: list[list[int]] = []
+        for sx in sorted(cyan_cols.keys()):
+            if not clusters or (sx - clusters[-1][-1]) > 4:
+                clusters.append([sx])
+            else:
+                clusters[-1].append(sx)
+
+        for cl in reversed(clusters):
+            all_x: list[int] = []
+            all_y: list[int] = []
+            for sx in cl:
+                ys = cyan_cols[sx]
+                y_runs: list[list[int]] = []
+                for yv in ys:
+                    if not y_runs or (yv - y_runs[-1][-1]) > 4:
+                        y_runs.append([yv])
+                    else:
+                        y_runs[-1].append(yv)
+                best_run = max(y_runs, key=len)
+                if len(best_run) >= 3:
+                    for yv in best_run:
+                        all_x.append(sx)
+                        all_y.append(yv)
+            if len(all_x) < 12:
+                continue
+            w_box = max(all_x) - min(all_x)
+            h_box = max(all_y) - min(all_y)
+            if not (8 <= w_box <= 32 and 8 <= h_box <= 32):
+                continue
+            cx = int(round(sum(all_x) / len(all_x)))
+            cy = int(round(sum(all_y) / len(all_y)))
+            glyph_hits = 0
+            for gy in range(cy - 6, cy + 7):
+                for gx in range(cx - 6, cx + 7):
+                    gr, gg, gb = self.get_rgb(gx, gy)
+                    if gr >= 148 and gg >= 158 and gb >= 178 and (gb - gr) >= 10:
+                        glyph_hits += 1
+            if glyph_hits >= 4:
+                return (cx, cy)
+        return (0, 0)
+
     def is_center_dialog_open(self) -> bool:
-        """Detekuje Provincie, Spravu armady, Provincni budovy, napovedu, Vysledek bitvy i modalni hlasky."""
+        """Detekuje Provincie, Spravu armady, Provincni budovy, napovedu, Vysledek bitvy, Specialni nabidky i modalni hlasky."""
         if (
             self.is_provincni_budovy_open()
             or self.is_army_management_open()
@@ -664,6 +750,7 @@ class ScreenScanner:
             or self.is_battle_result_ok_open()
             or self.is_battle_wave2_open()
             or self.find_lower_green_ok_btn()[0] > 0
+            or self.find_promo_offer_close_btn()[0] > 0
         ):
             return True
         hits = 0
