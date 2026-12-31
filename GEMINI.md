@@ -28,15 +28,19 @@ které posílá prohlížečový skript **PmCbStit** (titulek okna `[CB:...]` + 
 | `src/worlds_meta.py` | Metadata světů A–H |
 | `icon_gen.py` | Generátor 3D ikony bez textu |
 
-### Stavba Polních táborů (BUILD)
-- Povel ze Štítu: `BUILD:<id>:<doraz>:<x>:<y>:<needClicks>`.
-- Python staví nejvýš `min(2, needClicks)` táborů. Před každým klikem `_camp_click_allowed` ověří, že nikdo nehlásí plno
-  (telemetrie `campPid/campUsed/campWant` ze Štítu, pixely `count_occupied_camp_slots` = červené křížky ✖ nad budovami, vlastní počítadlo).
-- `_ensure_budovy_list_at_top` + `budovy_list_scroll_state` zajistí, že seznam budov je nahoře (2. tlačítko Postavit = Polní tábor).
-- Pauza na načítací štít FoE (0,34 s + 1,05 s + 1,40 s) a přerušení stavby při `PREP:/OPEN:/FIGHT:` jsou záměrné, neměnit.
+### Stavba oblehů / Polních táborů (BUILD — 3 režimy + pojistka `< 80 000`)
+- Povel ze Štítu: `BUILD:<id>:<doraz>:<x>:<y>:<needClicks>` + živý plán `campPlan` v telemetrii (`rows`, `rowNames`, `blockedTreasury`, `totalRows`).
+- Každý svět `A–H` má v `world_cb_profiles` volitelný `campBuildMode`:
+  1. **`classic` (`🏰 2× Polní tábor`, výchozí):** staví nejvýš `min(2, needClicks)` *Polních táborů* (2. řádek nahoře bez scrollu).
+  2. **`vp` (`🏆 Max. body/h`, až 3 pole):** staví až **3 oblehy** (`min(3, totalBuildingSlots)`) maximalizující hodinový bodový zisk provincie $(\text{Base VP} + \sum \text{Flat VP}) \times (1 + \text{HQ \%} + \sum \text{Sector \%})$ (kombinace *Polních táborů* na horním dorazu `1..3` a *Polních základen* na dolním dorazu `10..12`).
+  3. **`goods` (`📦 Šetřit surky`, max 2 pole):** vybírá nejúspornější kombinaci do `-80 %` z *Polních táborů* (`1..3`), *Cechovních kasáren* (`4..6` — přesné přetažení jezdce posuvníku podle `get_budovy_scrollbar_metrics`) a *Polních základen* (`10..12`).
+- **Tvrdá ochrana pokladny `< 80 000` a 12h konec CB:** žádný z režimů nepostaví obleh, pokud má některá potřebná surovina v cechovní pokladně `< 80 000` ks, a u všech 3 režimů končí stavba 12 hodin před koncem kola CB.
+- Pauza na načítací štít FoE (0,34 s + 1,85 s potvrzení + 0,45 s mezi tábory) a přerušení stavby při `PREP:/OPEN:/FIGHT:` jsou záměrné, neměnit.
 
 ## Poslední hotové změny
 - 2026-12-31:
+  - **Přepínač hlídání užšího středu `1–2` (`🛡️ Střed 1–2: HLÍDAT / NEHLÍDAT`, `guardCenterRings`):** do trvalého bojového profilu každého světa `A–H` (`autopilot_engine.py`, `cb_trial_starter.py`, `gui_window.py`, `mobile_web_html.py`) přidán přepínač `guardCenterRings`, který v oblastech `1` a `2` na Sopce i Vodopádu nezavírá sektor, dokud je celé jeho okolí naše, a automaticky ho doklepne, jakmile soupeř zabere sousední sektor.
+  - **Tři volitelné režimy stavby oblehů (`classic` / `vp` / `goods`), pojistka cechovní pokladny `< 80 000` surek a scrollování na všech 12 budov:** v `win32_pixels.py` přidány `list_budovy_postavit_buttons()` a `get_budovy_scrollbar_metrics()` (přesná poloha jezdce posuvníku `ratio 0.00..1.00` ověřená na všech 5 snímcích `Provinčních budov`), v `autopilot_actions.py` rozšířen `build_camp_in_sector` o čtení `campPlan` ze Štítu (stop bez kliku při pokladně `< 80 000` surek u jakéhokoliv režimu, strop `3` sloty pro režim `vp` a `2` sloty pro `classic`/`goods`, nalistování řádků `1..3` horním dorazem, `10..12` dolním dorazem a `4..6` přetažením posuvníku) a v `autopilot_engine.py`, `cb_trial_starter.py`, `gui_window.py` i `mobile_web_html.py` doplněno trvalé ukládání a přepínání `campBuildMode` pro každý svět `A–H`.
   - **Oprava stínu pergamenu `Provinční budovy`, zavírání vyskakovací `Speciální nabídky`, obnova `F9` po reloadu záložky a rozklikávací statistika bojů a oblehů za celé CB:**
     1. V `win32_pixels.py` opravena detekce levého okraje pergamenu v `is_provincni_budovy_open()` (`X = 585 / 612`, ověřeno na 5 nových snímcích všech 12 budov) a přidán detektor `find_promo_offer_close_btn()` pro automatické zavírání vyskakovacích nabídek FoE (*Speciální nabídka mincí* aj.) jejich křížkem `[X]` (`(1225, 317)`) v CB i ve městě (`autopilot_actions.py`, `cb_trial_pixels.py`, `cb_trial_starter.py` — nikdy nekliká na `DO OBCHODU`).
     2. V `multiworld_scheduler.py` (`on_telemetry`) doplněno sledování `tabId` a opětovné odeslání `armed: true` při obnovení záložky hlídaného světa (i při `userArmSeq == 0`), aby prohlížeč po reloadu nezůstal viset v *„Hlídač pozastaven“*.

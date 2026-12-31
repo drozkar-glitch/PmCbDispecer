@@ -446,10 +446,10 @@ class ScreenScanner:
                     last_hit_x = sx
         return count
 
-    def find_polni_tabor_postavit(self) -> int:
-        """Najde 2. tlacitko 'Postavit' shora (Polni tabor -40 %, X~1268, Y~691)."""
+    def list_budovy_postavit_buttons(self) -> list[tuple[int, int]]:
+        """Vrati serazeny seznam [(cy, stav), ...] vsech viditelnych tlacitek 'Postavit' (1 = oranzove, -1 = sede)."""
         if not self.is_provincni_budovy_open():
-            return 0
+            return []
         hdr_y = self.budovy_hdr_y or 335
         y_start = max(515, hdr_y + 180)
         y_end = min(CAP_Y + CAP_H - 6, hdr_y + 515)
@@ -476,33 +476,42 @@ class ScreenScanner:
             else:
                 clusters[-1].append((sy, kind))
 
-        valid_btns: list[tuple[int, int, int]] = []
+        out: list[tuple[int, int]] = []
         for cl in clusters:
             if len(cl) >= 4:
                 cy = int(round(sum(item[0] for item in cl) / len(cl)))
                 o_cnt = sum(1 for item in cl if item[1] == 1)
                 g_cnt = sum(1 for item in cl if item[1] == -1)
-                valid_btns.append((cy, o_cnt, g_cnt))
+                out.append((cy, 1 if o_cnt >= max(2, g_cnt) else -1))
+        return out
+
+    def find_polni_tabor_postavit(self) -> int:
+        """Najde 2. tlacitko 'Postavit' shora (Polni tabor -40 %, X~1268, Y~691)."""
+        valid_btns = self.list_budovy_postavit_buttons()
+        if not valid_btns:
+            return 0
+        hdr_y = self.budovy_hdr_y or 335
 
         if len(valid_btns) >= 2 and 70 <= (valid_btns[1][0] - valid_btns[0][0]) <= 138:
-            cy, o_cnt, g_cnt = valid_btns[1]
+            cy, st = valid_btns[1]
             self.postavit_click_x, self.postavit_click_y = 1268, cy
-            return 1 if o_cnt >= max(2, g_cnt) else -1
+            return st
 
-        for cy, o_cnt, g_cnt in valid_btns:
+        for cy, st in valid_btns:
             rel_y = cy - hdr_y
             if 315 <= rel_y <= 418:
                 self.postavit_click_x, self.postavit_click_y = 1268, cy
-                return 1 if o_cnt >= max(2, g_cnt) else -1
+                return st
 
         return 0
 
-    def budovy_list_scroll_state(self) -> int:
-        """Poloha jezdce posuvniku seznamu Provincnich budov: 1 = nahore, -1 = posunuto dolu, 0 = posuvnik nenalezen."""
+    def get_budovy_scrollbar_metrics(self) -> dict[str, int | float] | None:
+        """Vrati presnou geometrii posuvniku okna Provincni budovy a pomer polohy jezdce ratio in [0.0, 1.0]."""
         hdr_y = self.budovy_hdr_y or 335
         y0 = hdr_y + 165
         y1 = min(CAP_Y + CAP_H - 5, hdr_y + 505)
-        best: tuple[int, int] | None = None
+        best: dict[str, int | float] | None = None
+        best_navy_len = -1
         for sx in range(1334, 1364):
             navy_ys: list[int] = []
             runs: list[list[int]] = []
@@ -520,12 +529,37 @@ class ScreenScanner:
             thumbs = [rn for rn in runs if 18 <= (rn[1] - rn[0]) <= 70]
             if len(thumbs) != 1:
                 continue
-            gap = thumbs[0][0] - navy_ys[0]
-            if best is None or len(navy_ys) > best[0]:
-                best = (len(navy_ys), gap)
-        if best is None:
+            if len(navy_ys) > best_navy_len:
+                best_navy_len = len(navy_ys)
+                track_top, track_bot = navy_ys[0], navy_ys[-1]
+                th_top, th_bot = thumbs[0][0], thumbs[0][1]
+                th_h = max(18, th_bot - th_top)
+                inner_top = track_top + 13
+                max_th_top = max(inner_top + 1, track_bot - 18 - th_h)
+                travel = max(1, max_th_top - inner_top)
+                ratio = max(0.0, min(1.0, (th_top - inner_top) / float(travel)))
+                best = {
+                    "sx": sx,
+                    "trackTop": track_top,
+                    "trackBot": track_bot,
+                    "thumbTop": th_top,
+                    "thumbBot": th_bot,
+                    "thumbMid": int(round((th_top + th_bot) / 2.0)),
+                    "thumbH": th_h,
+                    "innerTop": inner_top,
+                    "maxThumbTop": max_th_top,
+                    "travel": travel,
+                    "gap": th_top - track_top,
+                    "ratio": ratio,
+                }
+        return best
+
+    def budovy_list_scroll_state(self) -> int:
+        """Poloha jezdce posuvniku seznamu Provincnich budov: 1 = nahore, -1 = posunuto dolu, 0 = posuvnik nenalezen."""
+        sb = self.get_budovy_scrollbar_metrics()
+        if sb is None:
             return 0
-        return 1 if best[1] <= 26 else -1
+        return 1 if int(sb["gap"]) <= 26 else -1
 
     def has_wide_modal_parchment(self, sy: int) -> bool:
         if self.is_parchment(600, sy - 35):

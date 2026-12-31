@@ -21,6 +21,7 @@ DEFAULT_CB_ENTRY_X, DEFAULT_CB_ENTRY_Y = 1353, 342
 TEST_RE = re.compile(r"^TEST:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 MID_STOP_RE = re.compile(r"^(LM|RM)_(\d+)$")
 CAMP_MAX_SLOTS = 2
+CAMP_MAX_SLOTS_VP = 3
 
 
 class AutopilotActionsMixin:
@@ -549,6 +550,56 @@ class AutopilotActionsMixin:
             "NEXT:CHYBA_STAVBY",
         ))
 
+    def _get_exec_camp_build_mode(self) -> str:
+        """Vrati zvoleny rezim stavby oblehu ('classic' | 'vp' | 'goods') pro prave vykonavany svet."""
+        exec_w = self.scheduler.exec_world or getattr(self, "active_world", "H")
+        tel, tel_at = self._get_world_tel_pair(exec_w)
+        raw_mode = ""
+        if (time.time() - tel_at) < 4.8 and tel.get("campBuildMode"):
+            raw_mode = str(tel.get("campBuildMode") or "")
+        elif hasattr(self, "get_world_profile"):
+            raw_mode = str(self.get_world_profile(exec_w).get("campBuildMode") or "")
+        clean = raw_mode.strip().lower()
+        if clean in ("vp", "points", "body"):
+            return "vp"
+        if clean in ("goods", "surky", "treasury"):
+            return "goods"
+        return "classic"
+
+    def _get_exec_camp_slot_cap(self, mode: str | None = None) -> int:
+        m = (mode or self._get_exec_camp_build_mode()).strip().lower()
+        return CAMP_MAX_SLOTS_VP if m == "vp" else CAMP_MAX_SLOTS
+
+    def _latest_camp_plan(self, target_id: int) -> dict | None:
+        """Precte aktualni vypocitany plan oblehu (campPlan) z telemetrie Stitu pro dany sektor."""
+        tel, tel_at = self._get_world_tel_pair(self.scheduler.exec_world or None)
+        if (time.time() - tel_at) > 3.5:
+            return None
+        cp = tel.get("campPlan")
+        if not isinstance(cp, dict):
+            return None
+        try:
+            if int(cp.get("pid", -1)) != int(target_id):
+                return None
+        except (TypeError, ValueError):
+            return None
+        return cp
+
+    def _wait_live_camp_plan(self, target_id: int, timeout_s: float = 1.25) -> dict | None:
+        """Pocka po otevreni Provincnich budov na cerstvy campPlan (vcetne kontroly pokladny >= 80 000)."""
+        deadline = time.monotonic() + max(0.15, timeout_s)
+        last_cp: dict | None = None
+        while time.monotonic() < deadline:
+            if self._should_abort_open_camp_build():
+                return last_cp
+            cp = self._latest_camp_plan(target_id)
+            if cp is not None:
+                last_cp = cp
+                if bool(cp.get("ready")):
+                    return cp
+            time.sleep(0.055)
+        return last_cp
+
     def _live_camp_slots(self, target_id: int) -> tuple[int, int, str] | None:
         """(used, want, zdroj) z cerstve telemetrie Stitu pro dany sektor, jinak None. Zdroj: 'server' nebo 'odhad'."""
         tel, tel_at = self._get_world_tel_pair(self.scheduler.exec_world or None)
@@ -565,28 +616,44 @@ class AutopilotActionsMixin:
         return (used, want, src) if want > 0 else None
 
     def _camp_click_block_reason(
-        self, target_id: int, built_now: int, max_clicks: int, occ_start: int, occ_now: int, js_used_start: int | None
+        self,
+        target_id: int,
+        built_now: int,
+        max_clicks: int,
+        occ_start: int,
+        occ_now: int,
+        js_used_start: int | None,
+        slot_cap: int = CAMP_MAX_SLOTS,
     ) -> str:
         """Vrati duvod, proc dalsi klik na Postavit NEPOVOLIT ('' = klik povolen)."""
         if built_now >= max_clicks:
             return f"splnen pocet kliku ({built_now}/{max_clicks})"
-        if occ_now >= CAMP_MAX_SLOTS:
-            return f"obrazovka hlasi plno (occ={occ_now})"
-        if (occ_start + built_now) >= CAMP_MAX_SLOTS:
-            return f"obrazovka na zacatku {occ_start} + postaveno {built_now}"
+        if occ_now >= slot_cap:
+            return f"obrazovka hlasi plno (occ={occ_now}/{slot_cap})"
+        if (occ_start + built_now) >= slot_cap:
+            return f"obrazovka na zacatku {occ_start} + postaveno {built_now} >= {slot_cap}"
         live = self._live_camp_slots(target_id)
         if live is not None and live[2] == "server":
             used_now, want, _ = live
             base = max(occ_start, js_used_start or 0)
-            if max(used_now, base + built_now) >= min(CAMP_MAX_SLOTS, want):
+            if max(used_now, base + built_now) >= min(slot_cap, want):
                 return f"server hlasi {used_now}/{want}"
         return ""
 
     def _camp_click_allowed(
-        self, target_id: int, built_now: int, max_clicks: int, occ_start: int, occ_now: int, js_used_start: int | None
+        self,
+        target_id: int,
+        built_now: int,
+        max_clicks: int,
+        occ_start: int,
+        occ_now: int,
+        js_used_start: int | None,
+        slot_cap: int = CAMP_MAX_SLOTS,
     ) -> bool:
         """Povoli dalsi klik na Postavit jen pokud ZADNY zdroj (server, pixely, vlastni pocitadlo) nehlasi plno."""
-        return not self._camp_click_block_reason(target_id, built_now, max_clicks, occ_start, occ_now, js_used_start)
+        return not self._camp_click_block_reason(
+            target_id, built_now, max_clicks, occ_start, occ_now, js_used_start, slot_cap=slot_cap
+        )
 
     def _ensure_budovy_list_at_top(self) -> bool:
         """Overi, ze seznam Provincnich budov je nahore (2. Postavit = Polni tabor); jinak ho kolecek posune nahoru."""
@@ -604,17 +671,124 @@ class AutopilotActionsMixin:
             hdr_y = int(self.scanner.budovy_hdr_y or 335)
             self._move_local(900 + random.randint(-20, 20), hdr_y + 320 + random.randint(-10, 10))
             time.sleep(0.04)
-            self.ctrl.wheel_up(15)
+            self.ctrl.wheel_up(16)
             time.sleep(0.05)
             self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
-            time.sleep(0.28)
+            time.sleep(0.24)
         return False
+
+    def _ensure_budovy_list_at_bottom(self) -> bool:
+        """Posune seznam Provincnich budov na dolni doraz (posledni 3 budovy 10..12 = Polni zakladny)."""
+        for attempt in range(3):
+            if self._should_abort_open_camp_build():
+                return False
+            self.scanner.refresh_snapshot()
+            if not self.scanner.is_provincni_budovy_open():
+                time.sleep(0.08)
+                continue
+            sb = self.scanner.get_budovy_scrollbar_metrics()
+            if sb is not None and float(sb["ratio"]) >= 0.94:
+                return True
+            if attempt >= 2:
+                return False
+            if attempt == 1 and sb is not None:
+                sx = int(sb["sx"])
+                want_y = min(int(sb["trackBot"]) - 8, int(sb["maxThumbTop"]) + int(sb["thumbH"]) // 2 + 10)
+                self._drag_canvas(sx, int(sb["thumbMid"]), sx, want_y, steps=8, hold_end_s=0.06)
+            else:
+                hdr_y = int(self.scanner.budovy_hdr_y or 335)
+                self._move_local(900 + random.randint(-20, 20), hdr_y + 320 + random.randint(-10, 10))
+                time.sleep(0.04)
+                self.ctrl.wheel_down(20)
+            time.sleep(0.05)
+            self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+            time.sleep(0.24)
+        return False
+
+    def _scroll_and_find_budova_row_btn(self, target_row: int, total_rows: int = 12) -> tuple[int, int, int]:
+        """Nalistuje v Provincnich budovach radek target_row (1..total_rows) a vrati (stav, click_x, click_y)."""
+        tot = max(3, int(total_rows or 12))
+        row = max(1, min(tot, int(target_row or 2)))
+
+        # 1) Horni 3 radky (1..3: Zakladni / Polni / Rozvinuty polni tabor) — horni doraz
+        if row <= 3:
+            if not self._ensure_budovy_list_at_top():
+                return (0, 0, 0)
+            self.scanner.refresh_snapshot()
+            if not self.scanner.is_provincni_budovy_open():
+                return (0, 0, 0)
+            if row == 2:
+                st2 = self.scanner.find_polni_tabor_postavit()
+                return (st2, self.scanner.postavit_click_x, self.scanner.postavit_click_y) if st2 != 0 else (0, 0, 0)
+            btns = self.scanner.list_budovy_postavit_buttons()
+            if len(btns) >= row and (len(btns) < 2 or 70 <= (btns[1][0] - btns[0][0]) <= 138):
+                cy, st = btns[row - 1]
+                self.scanner.postavit_click_x, self.scanner.postavit_click_y = 1268, cy
+                return (st, 1268, cy)
+            return (0, 0, 0)
+
+        # 2) Spodni 3 radky (10..12: Zakladni / Polni / Pokrocila polni zakladna) — dolni doraz
+        if row >= tot - 2:
+            if not self._ensure_budovy_list_at_bottom():
+                return (0, 0, 0)
+            self.scanner.refresh_snapshot()
+            if not self.scanner.is_provincni_budovy_open():
+                return (0, 0, 0)
+            btns = self.scanner.list_budovy_postavit_buttons()
+            if len(btns) >= 3:
+                bot3 = btns[-3:]
+                if 70 <= (bot3[1][0] - bot3[0][0]) <= 138 and 70 <= (bot3[2][0] - bot3[1][0]) <= 138:
+                    idx = row - (tot - 2)
+                    cy, st = bot3[idx]
+                    self.scanner.postavit_click_x, self.scanner.postavit_click_y = 1268, cy
+                    return (st, 1268, cy)
+            return (0, 0, 0)
+
+        # 3) Stredni radky (4..6: Cechovni kasarna v rezimu 'goods') — presne pretazeni jezdce posuvniku
+        max_steps = max(1, tot - 3)
+        want_top = max(1, min(tot - 2, row - 1))
+        for attempt in range(3):
+            if self._should_abort_open_camp_build():
+                return (0, 0, 0)
+            self.scanner.refresh_snapshot()
+            if not self.scanner.is_provincni_budovy_open():
+                time.sleep(0.06)
+                continue
+            sb = self.scanner.get_budovy_scrollbar_metrics()
+            if sb is None:
+                return (0, 0, 0)
+            pos_f = float(sb["ratio"]) * max_steps
+            cur_top = 1 + int(round(pos_f))
+            frac_err = abs(pos_f - round(pos_f))
+            btns = self.scanner.list_budovy_postavit_buttons()
+            if (
+                frac_err <= 0.24
+                and cur_top <= row <= (cur_top + 2)
+                and len(btns) == 3
+                and 70 <= (btns[1][0] - btns[0][0]) <= 138
+                and 70 <= (btns[2][0] - btns[1][0]) <= 138
+            ):
+                cy, st = btns[row - cur_top]
+                self.scanner.postavit_click_x, self.scanner.postavit_click_y = 1268, cy
+                return (st, 1268, cy)
+            if attempt >= 2:
+                break
+            sx = int(sb["sx"])
+            want_ratio = (want_top - 1) / float(max_steps)
+            want_thumb_top = float(sb["innerTop"]) + want_ratio * float(sb["travel"])
+            want_y = int(round(want_thumb_top + float(sb["thumbH"]) / 2.0))
+            self._drag_canvas(sx, int(sb["thumbMid"]), sx, want_y, steps=8, hold_end_s=0.06)
+            self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+            time.sleep(0.20)
+        return (0, 0, 0)
 
     def build_camp_in_sector(
         self, hwnd: int, target_id: int, stop_code: str, tx: int, ty: int, need_clicks: int = 1
     ) -> bool:
-        """Otevre Provincni budovy a podle osvedceneho postupu z klik.ahk dostavi az 2 Polni tabory (-40 % bez diamantu)."""
-        max_clicks = max(0, min(CAMP_MAX_SLOTS, int(need_clicks or 0)))
+        """Otevre Provincni budovy, zkontroluje pokladnu >= 80 000 a postavi oblehy podle zvoleneho rezimu (classic / vp / goods)."""
+        camp_mode = self._get_exec_camp_build_mode()
+        slot_cap = self._get_exec_camp_slot_cap(camp_mode)
+        max_clicks = max(0, min(slot_cap, int(need_clicks or 0)))
         if max_clicks <= 0:
             return False
         live0 = self._live_camp_slots(target_id)
@@ -692,12 +866,43 @@ class AutopilotActionsMixin:
             )
             return False
 
-        if not self._ensure_budovy_list_at_top():
-            if not self._should_abort_open_camp_build():
-                self.log("Seznam Provincnich budov se nepodarilo posunout nahoru — stavbu tabora preskakuji")
-                self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 90.0
+        # Po otevreni Provincnich budov pockame na plan ze Stitu (kontrola pokladny >= 80 000 + vyber budov)
+        camp_plan = self._wait_live_camp_plan(target_id, timeout_s=1.25)
+        if (camp_plan is None or not bool(camp_plan.get("ready"))) and not self._should_abort_open_camp_build():
+            camp_plan = self._wait_live_camp_plan(target_id, timeout_s=0.45)
+
+        if self._should_abort_open_camp_build():
             self.close_any_center_dialogs(6)
             return False
+
+        if camp_plan is None or not bool(camp_plan.get("ready")):
+            self.log(
+                f"Tabor {self._sector_label(target_id)} [{camp_mode}]: stav cechovni pokladny zatim nedorazil ze Stitu "
+                "— bez overeni >= 80 000 surek nestavim (zkusim za 15 s)"
+            )
+            self.last_build_sig = ""
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 15.0
+            self.close_any_center_dialogs(6)
+            return False
+
+        camp_mode = str(camp_plan.get("mode") or camp_mode).strip().lower() or camp_mode
+        slot_cap = self._get_exec_camp_slot_cap(camp_mode)
+        total_rows = max(3, int(camp_plan.get("totalRows") or 12))
+        planned_rows = [int(r) for r in (camp_plan.get("rows") or []) if int(r) >= 1]
+        planned_names = [str(n) for n in (camp_plan.get("rowNames") or []) if n]
+        plan_reason = str(camp_plan.get("reason") or "").strip()
+
+        if bool(camp_plan.get("blockedTreasury")) or not planned_rows:
+            self.log(
+                f"Tabor {self._sector_label(target_id)} [{camp_mode}]: "
+                f"{plan_reason or 'Pokladna < 80 000 surek / zadny vhodny obleh'} — zaviram bez stavby"
+            )
+            self.blocked_build_id, self.blocked_build_until = target_id, time.monotonic() + 240.0
+            self.close_any_center_dialogs(8)
+            self.last_auto_action_at = time.monotonic()
+            return False
+
+        max_clicks = max(1, min(slot_cap, len(planned_rows)))
 
         built_now = 0
         clicks_sent = 0
@@ -717,12 +922,28 @@ class AutopilotActionsMixin:
                 end_reason = f"preruseno povelem {self._get_current_command()[1][:24]}"
                 break
 
+            if built_now > 0:
+                fresh_plan = self._latest_camp_plan(target_id)
+                if (
+                    fresh_plan is not None
+                    and bool(fresh_plan.get("ready"))
+                    and bool(fresh_plan.get("blockedTreasury"))
+                    and not (fresh_plan.get("rows") or [])
+                ):
+                    done_or_blocked = True
+                    end_reason = str(fresh_plan.get("reason") or "pokladna po stavbe klesla pod 80 000")
+                    break
+
+            cur_idx = min(built_now, len(planned_rows) - 1)
+            target_row = planned_rows[cur_idx]
+            target_bname = planned_names[cur_idx] if cur_idx < len(planned_names) else f"radek {target_row}"
+
             time.sleep(0.08)
             btn_state = 0
             occ_slots = 0
             saw_open = False
             grey_streak = 0
-            ready_deadline = time.monotonic() + (0.85 if attempt == 0 else 1.40)
+            ready_deadline = time.monotonic() + (1.15 if attempt == 0 else 1.55)
 
             while time.monotonic() < ready_deadline:
                 if self._should_abort_open_camp_build():
@@ -744,19 +965,19 @@ class AutopilotActionsMixin:
                 if occ_first_seen is None:
                     occ_first_seen = occ_slots
                     occ_start = occ_slots
-                if occ_slots >= CAMP_MAX_SLOTS:
+                if occ_slots >= slot_cap:
                     done_or_blocked = True
                     btn_state = -2
-                    end_reason = f"obrazovka hlasi plno (occ={occ_slots})"
+                    end_reason = f"obrazovka hlasi plno (occ={occ_slots}/{slot_cap})"
                     break
-                btn_state = self.scanner.find_polni_tabor_postavit()
+                btn_state, _, _ = self._scroll_and_find_budova_row_btn(target_row, total_rows)
                 if btn_state == 1:
                     break
                 if btn_state == -1:
                     grey_streak += 1
-                    if (attempt == 0 and grey_streak >= 2) or grey_streak >= 8:
+                    if (attempt == 0 and grey_streak >= 2) or grey_streak >= 6:
                         done_or_blocked = True
-                        end_reason = "tlacitko Postavit je sede"
+                        end_reason = f"tlacitko Postavit ({target_bname}) je sede"
                         break
                 else:
                     grey_streak = 0
@@ -764,7 +985,11 @@ class AutopilotActionsMixin:
 
             if interrupted_by_fight or done_or_blocked or not saw_open or btn_state != 1:
                 if not end_reason:
-                    end_reason = "okno Provincni budovy nevideno" if not saw_open else f"tlacitko Postavit nenalezeno (stav {btn_state})"
+                    end_reason = (
+                        "okno Provincni budovy nevideno"
+                        if not saw_open
+                        else f"tlacitko Postavit ({target_bname}, radek {target_row}) nenalezeno (stav {btn_state})"
+                    )
                 break
 
             if attempt == 0:
@@ -776,8 +1001,10 @@ class AutopilotActionsMixin:
                 js_note = f"{live_now[0]}/{live_now[1]} ({live_now[2]})"
                 if attempt == 0 or js_used_start is None:
                     js_used_start = max(0, live_now[0] - built_now)
-                    max_clicks = min(max_clicks, max(0, min(CAMP_MAX_SLOTS, live_now[1]) - js_used_start))
-            block_reason = self._camp_click_block_reason(target_id, built_now, max_clicks, occ_start, occ_slots, js_used_start)
+                    max_clicks = min(max_clicks, max(0, min(slot_cap, live_now[1]) - js_used_start))
+            block_reason = self._camp_click_block_reason(
+                target_id, built_now, max_clicks, occ_start, occ_slots, js_used_start, slot_cap=slot_cap
+            )
             if block_reason:
                 done_or_blocked = True
                 end_reason = block_reason
@@ -824,13 +1051,13 @@ class AutopilotActionsMixin:
                     built_now += max(1, new_occ - occ_slots)
                     confirmed_this_click = True
                     self.last_auto_action_at = time.monotonic()
-                    if new_occ >= CAMP_MAX_SLOTS:
+                    if new_occ >= slot_cap:
                         done_or_blocked = True
-                        end_reason = f"po kliku obrazovka hlasi plno (occ={new_occ})"
+                        end_reason = f"po kliku obrazovka hlasi plno (occ={new_occ}/{slot_cap})"
                     break
                 live_after = self._live_camp_slots(target_id)
                 if live_after is not None and live_after[2] == "server":
-                    if live_after[0] >= min(CAMP_MAX_SLOTS, live_after[1]):
+                    if live_after[0] >= min(slot_cap, live_after[1]):
                         base_u = js_used_start if js_used_start is not None else occ_start
                         built_now = max(built_now + 1, live_after[0] - base_u)
                         confirmed_this_click = True
@@ -871,9 +1098,10 @@ class AutopilotActionsMixin:
                 end_reason = f"nepotvrzeno po {clicks_sent} klicich (occ={occ_last})" + (
                     f" • snimek: {os.path.basename(shot_incomplete)}" if shot_incomplete else ""
                 )
+        plan_lbl = " + ".join(planned_names) if planned_names else ",".join(str(r) for r in planned_rows)
         self.log(
-            f"Tabor {self._sector_label(target_id)}: need={need_clicks}, obrazovka na zacatku={occ_start}, "
-            f"Stit={js_note}, kliku={clicks_sent}, postaveno={built_now} — {end_reason}"
+            f"Tabor {self._sector_label(target_id)} [{camp_mode}: {plan_lbl}]: need={need_clicks}, "
+            f"occ_start={occ_start}, Stit={js_note}, kliku={clicks_sent}, postaveno={built_now} — {end_reason}"
         )
 
         if not interrupted_by_fight and (done_or_blocked or built_now >= max_clicks):

@@ -858,11 +858,34 @@ class AutopilotEngine(AutopilotActionsMixin):
                 patch[sk] = sv
             return {"ok": True, "world": w_ltr, "patch": patch}
 
+    WORLD_PROFILE_KEYS: tuple[str, ...] = (
+        "autoBuildCamps",
+        "campBuildMode",
+        "fightUnmarked",
+        "guardCenterRings",
+        "ignoreLimits",
+        "maxPenalty",
+        "maxAttrition",
+        "stopMargin",
+        "panelHidden",
+    )
+
+    @staticmethod
+    def normalize_camp_build_mode(raw: Any) -> str:
+        s = str(raw or "").strip().lower()
+        if s in ("vp", "points", "body"):
+            return "vp"
+        if s in ("goods", "surky", "treasury"):
+            return "goods"
+        return "classic"
+
     @staticmethod
     def _default_world_profile(ltr: str) -> dict[str, Any]:
         return {
             "autoBuildCamps": False,
+            "campBuildMode": "classic",
             "fightUnmarked": True,
+            "guardCenterRings": False,
             "ignoreLimits": False,
             "maxPenalty": 20,
             "maxAttrition": 110 if ltr == "H" else 40,
@@ -889,7 +912,9 @@ class AutopilotEngine(AutopilotActionsMixin):
             mar = defs["stopMargin"]
         return {
             "autoBuildCamps": bool(src.get("autoBuildCamps", defs["autoBuildCamps"])),
+            "campBuildMode": cls.normalize_camp_build_mode(src.get("campBuildMode", defs["campBuildMode"])),
             "fightUnmarked": bool(src.get("fightUnmarked", defs["fightUnmarked"])),
+            "guardCenterRings": bool(src.get("guardCenterRings", defs["guardCenterRings"])),
             "ignoreLimits": bool(src.get("ignoreLimits", defs["ignoreLimits"])),
             "maxPenalty": pen,
             "maxAttrition": att,
@@ -912,7 +937,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             return {spec["letter"]: self._sanitize_world_profile_dict(spec["letter"], src.get(spec["letter"])) for spec in FOE_WORLDS}
 
     def _apply_patch_to_stored_profile_locked(self, ltr: str, patch: dict[str, Any]) -> bool:
-        profile_keys = ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden")
+        profile_keys = self.WORLD_PROFILE_KEYS
         if not any(k in patch for k in profile_keys):
             return False
         all_p = dict(self.config.get("world_cb_profiles") or {})
@@ -938,7 +963,7 @@ class AutopilotEngine(AutopilotActionsMixin):
     ) -> dict[str, Any]:
         """Ulozi trvaly bojovy profil sveta A-H (i kdyz je Chrome zavreny) a odesle ho do hry, pokud bezi."""
         ltr = normalize_world_letter(world, self.active_world) if world else self.active_world
-        profile_keys = ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden")
+        profile_keys = self.WORLD_PROFILE_KEYS
         filtered = {k: patch[k] for k in profile_keys if isinstance(patch, dict) and k in patch and patch[k] is not None}
         with self._lock:
             self._apply_patch_to_stored_profile_locked(ltr, filtered)
@@ -962,7 +987,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         self, w_ltr: str, in_tab_id: str, enriched: dict[str, Any]
     ) -> dict[str, Any]:
         """Pri pripojeni nove zalozky sveta nahraje ulozeny profil do Stitu; u jiz synchronni zalozky prebira zmeny ze hry."""
-        profile_keys = ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden")
+        profile_keys = self.WORLD_PROFILE_KEYS
         all_p = dict(self.config.get("world_cb_profiles") or {})
         prof = self._sanitize_world_profile_dict(w_ltr, all_p.get(w_ltr))
         tab_token = in_tab_id or "legacy"
@@ -1018,9 +1043,9 @@ class AutopilotEngine(AutopilotActionsMixin):
                 self._apply_patch_to_stored_profile_locked(ltr, patch)
                 if ltr in self._worlds_telemetry:
                     wt = dict(self._worlds_telemetry[ltr])
-                    for k in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden"):
+                    for k in self.WORLD_PROFILE_KEYS:
                         if k in patch and patch[k] is not None:
-                            wt[k] = patch[k]
+                            wt[k] = self.normalize_camp_build_mode(patch[k]) if k == "campBuildMode" else patch[k]
                     self._worlds_telemetry[ltr] = wt
                     if ltr == self.active_world:
                         self.telemetry = wt
@@ -1064,7 +1089,15 @@ class AutopilotEngine(AutopilotActionsMixin):
                 eff_stop_mar = int(wtel.get("stopMargin") if (w_online and wtel.get("stopMargin") is not None) else wprof["stopMargin"])
                 eff_ignore = bool(wtel.get("ignoreLimits")) if (w_online and "ignoreLimits" in wtel) else bool(wprof["ignoreLimits"])
                 eff_unmarked = bool(wtel.get("fightUnmarked")) if (w_online and "fightUnmarked" in wtel) else bool(wprof["fightUnmarked"])
+                eff_guard_center = (
+                    bool(wtel.get("guardCenterRings"))
+                    if (w_online and "guardCenterRings" in wtel)
+                    else bool(wprof.get("guardCenterRings", False))
+                )
                 eff_camps = bool(wtel.get("autoBuildCamps")) if (w_online and "autoBuildCamps" in wtel) else bool(wprof["autoBuildCamps"])
+                eff_camp_mode = self.normalize_camp_build_mode(
+                    wtel.get("campBuildMode") if (w_online and wtel.get("campBuildMode")) else wprof.get("campBuildMode", "classic")
+                )
                 eff_panel_hid = bool(wtel.get("panelHidden")) if (w_online and "panelHidden" in wtel) else bool(wprof["panelHidden"])
                 w_st_txt = str(wtel.get("statusText") or "") if w_online else ""
                 if (ltr in watched_set) and w_st_txt.startswith("Hlídač pozastaven"):
@@ -1092,7 +1125,9 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "stopMargin": eff_stop_mar,
                     "ignoreLimits": eff_ignore,
                     "fightUnmarked": eff_unmarked,
+                    "guardCenterRings": eff_guard_center,
                     "autoBuildCamps": eff_camps,
+                    "campBuildMode": eff_camp_mode,
                     "panelHidden": eff_panel_hid,
                     "statusText": w_st_txt,
                     "cmd": w_cmd,
@@ -1138,12 +1173,13 @@ class AutopilotEngine(AutopilotActionsMixin):
         if (view_w in watched_set) and str(tel.get("statusText") or "").startswith("Hlídač pozastaven"):
             tel["statusText"] = "⏳ Synchronizuji F9 hlídač s prohlížečem..."
         if not bridge_online:
-            for pk in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden"):
+            for pk in self.WORLD_PROFILE_KEYS:
                 tel[pk] = view_prof[pk]
         else:
-            for pk in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden"):
+            for pk in self.WORLD_PROFILE_KEYS:
                 if pk not in tel or tel[pk] is None:
                     tel[pk] = view_prof[pk]
+            tel["campBuildMode"] = self.normalize_camp_build_mode(tel.get("campBuildMode"))
 
         return {
             "appVersion": str(get_current_version_info().get("full_version") or "1.0"),

@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v9';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v11';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -234,10 +234,12 @@ body {
   </div>
   <div class="sub" id="prio-order-note" style="margin-bottom:8px;">Pořadí: H → A → B → C → D → E → F → G</div>
   <button class="btn" id="btn-mode" style="margin-bottom:7px;">🎯 Cíl: JEN TERČE</button>
+  <button class="btn" id="btn-guard-center" style="margin-bottom:7px;">🛡️ Střed 1–2: NEHLÍDAT</button>
   <div class="grid2" style="margin-bottom:7px;">
     <button class="btn" id="btn-unl">♾️ Bez limitů: VYP</button>
     <button class="btn" id="btn-camps">🏰 Oblehy: VYP</button>
   </div>
+  <button class="btn" id="btn-camp-mode" style="margin-bottom:7px;">🏰 Režim oblehů: 2× Polní tábor</button>
   <button class="btn" id="btn-panel-vis">👁️ Panel Štítu ve hře: SKRYTÝ</button>
 </div>
 
@@ -412,9 +414,23 @@ document.getElementById('btn-ki-toggle').onclick = () => postAction({action: 'to
 document.getElementById('btn-enter-ki').onclick = () => postAction({action: 'enter_ki', world: selectedWorld});
 document.getElementById('btn-prio-up').onclick = () => postAction({action: 'move_world_priority', world: selectedWorld, direction: 'up'});
 document.getElementById('btn-prio-down').onclick = () => postAction({action: 'move_world_priority', world: selectedWorld, direction: 'down'});
+function fmtCampModeLabel(mode, worldLtr) {
+  const m = String(mode || 'classic').toLowerCase();
+  if (m === 'vp') return `🏆 Režim oblehů (${worldLtr}): Max. body/h (až 3 pole • <80k stop)`;
+  if (m === 'goods') return `📦 Režim oblehů (${worldLtr}): Šetřit surky (max 2 • <80k stop)`;
+  return `🏰 Režim oblehů (${worldLtr}): 2× Polní tábor (<80k stop)`;
+}
 document.getElementById('btn-mode').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
+document.getElementById('btn-guard-center').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {guardCenterRings: !Boolean(lastState?.telemetry?.guardCenterRings)}});
 document.getElementById('btn-unl').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {ignoreLimits: !Boolean(lastState?.telemetry?.ignoreLimits)}});
 document.getElementById('btn-camps').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {autoBuildCamps: !Boolean(lastState?.telemetry?.autoBuildCamps)}});
+document.getElementById('btn-camp-mode').onclick = () => {
+  const order = ['classic', 'vp', 'goods'];
+  const cur = String(lastState?.telemetry?.campBuildMode || 'classic').toLowerCase();
+  const idx = order.indexOf(cur);
+  const next = order[(idx >= 0 ? idx + 1 : 1) % order.length];
+  postAction({action: 'update_world_profile', world: selectedWorld, patch: {campBuildMode: next}});
+};
 document.getElementById('btn-panel-vis').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {panelHidden: !Boolean(lastState?.telemetry?.panelHidden ?? true)}});
 document.getElementById('btn-save-lim').onclick = () => {
   editingInputs = false;
@@ -681,8 +697,13 @@ async function refreshStatus() {
     document.getElementById('btn-prio-down').disabled = (selectedWorld === 'H' || selRank >= prioOrder.length);
 
     document.getElementById('btn-mode').textContent = t.fightUnmarked ? `🗺️ Cíl (${selectedWorld}): VŠECHNY OTEVŘENÉ` : `🎯 Cíl (${selectedWorld}): JEN TERČE`;
+    const gcOn = Boolean(t.guardCenterRings);
+    const btnGc = document.getElementById('btn-guard-center');
+    btnGc.textContent = gcOn ? `🛡️ Střed 1–2 (${selectedWorld}): HLÍDAT` : `🛡️ Střed 1–2 (${selectedWorld}): NEHLÍDAT`;
+    btnGc.classList.toggle('active', gcOn);
     document.getElementById('btn-unl').textContent = t.ignoreLimits ? `♾️ Bez limitů (${selectedWorld}): ZAP` : `♾️ Bez limitů (${selectedWorld}): VYP`;
     document.getElementById('btn-camps').textContent = t.autoBuildCamps ? `🏰 Oblehy (${selectedWorld}): ZAP` : `🏰 Oblehy (${selectedWorld}): VYP`;
+    document.getElementById('btn-camp-mode').textContent = fmtCampModeLabel(t.campBuildMode, selectedWorld);
     const pHid = (t.panelHidden !== undefined) ? Boolean(t.panelHidden) : true;
     document.getElementById('btn-panel-vis').textContent = pHid ? `👁️ Panel Štítu ve hře (${selectedWorld}): SKRYTÝ` : `👁️ Panel Štítu ve hře (${selectedWorld}): VIDITELNÝ`;
     document.getElementById('btn-save-lim').textContent = `💾 Uložit limity (Svět ${selectedWorld})`;

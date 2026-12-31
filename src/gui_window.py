@@ -343,11 +343,32 @@ class DispecerMainWindow(QMainWindow):
         self.btn_mode.clicked.connect(self._toggle_browser_mode)
         self.btn_unl = QPushButton("♾️ Bez limitů: VYP")
         self.btn_unl.clicked.connect(self._toggle_browser_unl)
-        self.btn_camps = QPushButton("🏰 Oblehy: VYP")
-        self.btn_camps.clicked.connect(self._toggle_browser_camps)
-        for b in (self.btn_mode, self.btn_unl, self.btn_camps):
+        self.btn_guard_center = QPushButton("🛡️ Střed 1–2: NEHLÍDAT")
+        self.btn_guard_center.setToolTip(
+            "Hlídání užšího středu (oblasti 1 a 2 na Sopce i Vodopádu):\n"
+            "• HLÍDAT: pokud je celé okolí sektoru v oblasti 1–2 už naše, nezavře ho (zastaví 5 bojů před koncem)\n"
+            "  a doklepne ho v okamžiku, kdy soupeř zabere sousední sektor.\n"
+            "• NEHLÍDAT: zavírá všechny sektory normálně do konce."
+        )
+        self.btn_guard_center.clicked.connect(self._toggle_browser_guard_center)
+        for b in (self.btn_mode, self.btn_unl, self.btn_guard_center):
             r3.addWidget(b, 1)
         act_lay.addLayout(r3)
+
+        r3b = QHBoxLayout()
+        self.btn_camps = QPushButton("🏰 Oblehy: VYP")
+        self.btn_camps.clicked.connect(self._toggle_browser_camps)
+        self.btn_camp_mode = QPushButton("🏰 Režim: 2× Polní tábor")
+        self.btn_camp_mode.setToolTip(
+            "Režim stavby oblehů (u všech režimů stop při pokladně < 80 000 surek a konec 12 h před koncem CB):\n"
+            "• 🏰 Klasika: až 2× Polní tábor (-40 %, +30 % bodů)\n"
+            "• 🏆 Max. body/h: až 3 oblehy s nejvyšším hodinovým ziskem VB (včetně základu provincie a HQ cechu)\n"
+            "• 📦 Šetřit surky: max 2 oblehy z nejbohatších surovin v pokladně"
+        )
+        self.btn_camp_mode.clicked.connect(self._cycle_browser_camp_mode)
+        r3b.addWidget(self.btn_camps, 1)
+        r3b.addWidget(self.btn_camp_mode, 1)
+        act_lay.addLayout(r3b)
 
         r4 = QHBoxLayout()
         self.lbl_prio_info = QLabel("🥇 Priorita: #1 Svět H")
@@ -771,6 +792,17 @@ class DispecerMainWindow(QMainWindow):
         )
         self.refresh_ui()
 
+    def _toggle_browser_guard_center(self) -> None:
+        cur = self.engine.get_world_profile(self.engine.active_world).get("guardCenterRings", False)
+        if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
+            cur = bool(self.engine.telemetry.get("guardCenterRings", cur))
+        saved = self.engine.update_world_profile(self.engine.active_world, {"guardCenterRings": not bool(cur)})
+        self.engine.log(
+            f"🛡️ Profil {get_world_spec(self.engine.active_world)['title']}: Střed 1–2 = "
+            + ("HLÍDAT (nezavře při našem okolí, doklepne po útoku soupeře vedle)" if saved["guardCenterRings"] else "NEHLÍDAT")
+        )
+        self.refresh_ui()
+
     def _toggle_browser_unl(self) -> None:
         cur = self.engine.get_world_profile(self.engine.active_world).get("ignoreLimits", False)
         if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
@@ -779,6 +811,29 @@ class DispecerMainWindow(QMainWindow):
         self.engine.log(
             f"♾️ Profil {get_world_spec(self.engine.active_world)['title']}: Bez limitů = "
             + ("ZAP" if saved["ignoreLimits"] else "VYP")
+        )
+        self.refresh_ui()
+
+    @staticmethod
+    def _camp_mode_short_label(mode: str) -> str:
+        m = str(mode or "classic").strip().lower()
+        if m == "vp":
+            return "🏆 Max. body (až 3)"
+        if m == "goods":
+            return "📦 Šetřit surky"
+        return "🏰 2× Polní tábor"
+
+    def _cycle_browser_camp_mode(self) -> None:
+        order = ("classic", "vp", "goods")
+        cur = str(self.engine.get_world_profile(self.engine.active_world).get("campBuildMode") or "classic")
+        if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
+            cur = str(self.engine.telemetry.get("campBuildMode") or cur)
+        cur_norm = self.engine.normalize_camp_build_mode(cur)
+        nxt = order[(order.index(cur_norm) + 1) % len(order)]
+        saved = self.engine.update_world_profile(self.engine.active_world, {"campBuildMode": nxt})
+        self.engine.log(
+            f"🏰 Profil {get_world_spec(self.engine.active_world)['title']}: Režim oblehů = "
+            f"{self._camp_mode_short_label(saved['campBuildMode'])} (< 80 000 stop, vyp 12h před koncem)"
         )
         self.refresh_ui()
 
@@ -1105,9 +1160,19 @@ class DispecerMainWindow(QMainWindow):
         self.btn_unl.setText(
             f"♾️ Bez limitů ({act_w}): ZAP" if t.get("ignoreLimits") else f"♾️ Bez limitů ({act_w}): VYP"
         )
+        gc_on = bool(t.get("guardCenterRings"))
+        self.btn_guard_center.setText(
+            f"🛡️ Střed 1–2 ({act_w}): HLÍDAT" if gc_on else f"🛡️ Střed 1–2 ({act_w}): NEHLÍDAT"
+        )
+        if (self.btn_guard_center.property("activeMode") == "true") != gc_on:
+            self.btn_guard_center.setProperty("activeMode", "true" if gc_on else "false")
+            self.btn_guard_center.style().unpolish(self.btn_guard_center)
+            self.btn_guard_center.style().polish(self.btn_guard_center)
         self.btn_camps.setText(
             f"🏰 Oblehy ({act_w}): ZAP" if t.get("autoBuildCamps") else f"🏰 Oblehy ({act_w}): VYP"
         )
+        cur_cm = self.engine.normalize_camp_build_mode(t.get("campBuildMode"))
+        self.btn_camp_mode.setText(self._camp_mode_short_label(cur_cm))
 
         prio_order = [str(x) for x in (s.get("worldPriorityOrder") or ["H", "A", "B", "C", "D", "E", "F", "G"]) if x]
         act_rank = (prio_order.index(act_w) + 1) if act_w in prio_order else 8

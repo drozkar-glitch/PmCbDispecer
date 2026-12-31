@@ -815,12 +815,22 @@ class CbTrialStarter:
         return hwnd
 
     def _push_stored_profile_to_world(self, world: str) -> None:
-        """Nahraje ulozeny bojovy profil sveta (tabory, cil, limity, skryti panelu) do PmCbStit pred zapnutim F9."""
+        """Nahraje ulozeny bojovy profil sveta (tabory, rezim oblehu, cil, limity, skryti panelu) do PmCbStit pred zapnutim F9."""
         if hasattr(self.engine, "get_world_profile") and hasattr(self.engine, "queue_browser_patch"):
             prof = self.engine.get_world_profile(world)
             patch = {
                 k: prof[k]
-                for k in ("autoBuildCamps", "fightUnmarked", "ignoreLimits", "maxPenalty", "maxAttrition", "stopMargin", "panelHidden")
+                for k in (
+                    "autoBuildCamps",
+                    "campBuildMode",
+                    "fightUnmarked",
+                    "guardCenterRings",
+                    "ignoreLimits",
+                    "maxPenalty",
+                    "maxAttrition",
+                    "stopMargin",
+                    "panelHidden",
+                )
                 if k in prof
             }
             if patch:
