@@ -418,6 +418,19 @@ class LocalDispatchServer:
                         prof = engine_ref.update_world_profile(w_arg, patch, push_to_browser=True)
                         self._reply_json({"ok": True, "world": engine_ref.resolve_world(w_arg), "profile": prof})
                         return
+                    if act == "toggle_world_ally":
+                        try:
+                            gid = int(data.get("guildId") or 0)
+                        except Exception:
+                            gid = 0
+                        en_arg = data.get("enabled") if isinstance(data.get("enabled"), bool) else None
+                        res_al = engine_ref.toggle_world_ally_guild(w_arg, gid, enabled=en_arg)
+                        self._reply_json(res_al, code=200 if res_al.get("ok", True) else 400)
+                        return
+                    if act == "clear_world_allies":
+                        res_cl = engine_ref.toggle_world_ally_guild(w_arg, 0, enabled=False)
+                        self._reply_json(res_cl)
+                        return
                     if act == "move_world_priority":
                         order_arg = data.get("order")
                         if isinstance(order_arg, list) and order_arg:

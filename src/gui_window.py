@@ -146,6 +146,8 @@ class DispecerMainWindow(QMainWindow):
         self._update_busy = False
         self._last_upd_check_mono = 0.0
         self._last_profile_world_sig = ""
+        self._last_ally_ui_sig = ""
+        self._ally_btns: list[QPushButton] = []
         self._show_cb_round_stats = False
 
         self._sig_update_checked.connect(self._on_update_checked)
@@ -387,6 +389,22 @@ class DispecerMainWindow(QMainWindow):
         self.btn_panel_vis.clicked.connect(self._toggle_browser_panel_hidden)
         r4.addWidget(self.btn_panel_vis)
         act_lay.addLayout(r4)
+
+        ally_hdr_row = QHBoxLayout()
+        lbl_ally_t = QLabel("🤝 Spojenci v tomto CB (nezavírat okolí domečku):")
+        lbl_ally_t.setProperty("class", "sub")
+        ally_hdr_row.addWidget(lbl_ally_t, 1)
+        self.lbl_ally_hint = QLabel("načte se po otevření mapy CB • skončí s kolem CB")
+        self.lbl_ally_hint.setProperty("class", "sub")
+        ally_hdr_row.addWidget(self.lbl_ally_hint)
+        act_lay.addLayout(ally_hdr_row)
+
+        self.ally_btns_wrap = QWidget()
+        self.ally_btns_lay = QHBoxLayout(self.ally_btns_wrap)
+        self.ally_btns_lay.setContentsMargins(0, 0, 0, 0)
+        self.ally_btns_lay.setSpacing(5)
+        self.ally_btns_wrap.setVisible(False)
+        act_lay.addWidget(self.ally_btns_wrap)
         main.addWidget(act_card)
 
         cbt_card, cbt_lay = self._make_card()
@@ -792,6 +810,10 @@ class DispecerMainWindow(QMainWindow):
         )
         self.refresh_ui()
 
+    def _toggle_world_ally_from_ui(self, world: str, guild_id: int) -> None:
+        self.engine.toggle_world_ally_guild(world, guild_id)
+        self.refresh_ui()
+
     def _toggle_browser_guard_center(self) -> None:
         cur = self.engine.get_world_profile(self.engine.active_world).get("guardCenterRings", False)
         if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
@@ -1173,6 +1195,56 @@ class DispecerMainWindow(QMainWindow):
         )
         cur_cm = self.engine.normalize_camp_build_mode(t.get("campBuildMode"))
         self.btn_camp_mode.setText(self._camp_mode_short_label(cur_cm))
+
+        cb_guilds = t.get("cbGuilds") if isinstance(t.get("cbGuilds"), list) else []
+        ally_ids = [int(x) for x in (t.get("allyGuildIds") or []) if isinstance(x, (int, float))]
+        ally_set = set(ally_ids)
+        ally_sig = json_ally_sig = f"{act_w}:" + "|".join(
+            f"{g.get('guildId')}:{g.get('name')}:{','.join(g.get('neighborShorts') or [])}:{1 if int(g.get('guildId') or 0) in ally_set else 0}"
+            for g in cb_guilds
+            if isinstance(g, dict)
+        )
+        if not cb_guilds:
+            self.ally_btns_wrap.setVisible(False)
+            self.lbl_ally_hint.setText("načte se po otevření mapy CB • skončí s kolem CB")
+            self._last_ally_ui_sig = json_ally_sig
+        else:
+            self.ally_btns_wrap.setVisible(True)
+            sel_cnt = sum(1 for g in cb_guilds if isinstance(g, dict) and int(g.get("guildId") or 0) in ally_set)
+            self.lbl_ally_hint.setText(
+                f"aktivní: {sel_cnt} (jen toto kolo CB)" if sel_cnt > 0 else "klikni na cech spojence (jen toto kolo CB)"
+            )
+            if ally_sig != self._last_ally_ui_sig:
+                self._last_ally_ui_sig = ally_sig
+                while self.ally_btns_lay.count():
+                    it = self.ally_btns_lay.takeAt(0)
+                    w_old = it.widget() if it is not None else None
+                    if w_old is not None:
+                        w_old.deleteLater()
+                self._ally_btns.clear()
+                for g in cb_guilds:
+                    if not isinstance(g, dict):
+                        continue
+                    gid = int(g.get("guildId") or 0)
+                    if gid <= 0:
+                        continue
+                    g_name = str(g.get("name") or f"Cech {gid}")
+                    short_name = (g_name[:13] + "…") if len(g_name) > 14 else g_name
+                    nb_list = [str(x) for x in (g.get("neighborShorts") or []) if x]
+                    is_al = gid in ally_set
+                    ab = QPushButton(f"{'🤝 ' if is_al else ''}{short_name}")
+                    ab.setProperty("class", "wdChip")
+                    ab.setProperty("f9Armed", "true" if is_al else "false")
+                    ab.setProperty("activeMode", "true" if is_al else "false")
+                    nb_txt = f" ({', '.join(nb_list)})" if nb_list else ""
+                    sp_txt = f" • domeček {g.get('spawnShort')}" if g.get("spawnShort") else ""
+                    ab.setToolTip(
+                        f"{g_name}{sp_txt}\nOkolí domečku k nezavírání: {', '.join(nb_list) if nb_list else '—'}\n"
+                        "Kliknutím zapneš/vypneš pro aktuální 11denní kolo CB."
+                    )
+                    ab.clicked.connect(lambda _chk=False, w_l=act_w, g_i=gid: self._toggle_world_ally_from_ui(w_l, g_i))
+                    self.ally_btns_lay.addWidget(ab, 1)
+                    self._ally_btns.append(ab)
 
         prio_order = [str(x) for x in (s.get("worldPriorityOrder") or ["H", "A", "B", "C", "D", "E", "F", "G"]) if x]
         act_rank = (prio_order.index(act_w) + 1) if act_w in prio_order else 8

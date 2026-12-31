@@ -124,6 +124,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         self._pending_browser_patch: dict[str, Any] = {}
         self._pending_patches_by_world: dict[str, dict[str, Any]] = {}
         self._profile_synced_tabs: dict[str, str] = {}
+        self._ally_synced_tabs: dict[str, str] = {}
         self._wol_info: dict[str, Any] = {
             "mac": str(self.config.get("wol_mac") or ""),
             "ip": "",
@@ -177,6 +178,8 @@ class AutopilotEngine(AutopilotActionsMixin):
             defaults["manual_fights_stamp_by_world"] = {}
         if not isinstance(defaults.get("world_cb_profiles"), dict):
             defaults["world_cb_profiles"] = {}
+        if not isinstance(defaults.get("cb_allies_by_world"), dict):
+            defaults["cb_allies_by_world"] = {}
         if not isinstance(defaults.get("world_priority_order"), list):
             defaults["world_priority_order"] = ["H", "A", "B", "C", "D", "E", "F", "G"]
         return defaults
@@ -846,6 +849,13 @@ class AutopilotEngine(AutopilotActionsMixin):
             if prof_sync_patch:
                 patch.update(prof_sync_patch)
 
+            ally_sync_patch = self._reconcile_world_allies_on_telemetry_locked(w_ltr, in_tab_id, enriched)
+            if ally_sync_patch:
+                patch.update(ally_sync_patch)
+            self._worlds_telemetry[w_ltr] = enriched
+            if is_active:
+                self.telemetry = enriched
+
             if is_active and self._pending_browser_patch:
                 patch.update(self._pending_browser_patch)
                 self._pending_browser_patch.clear()
@@ -1024,6 +1034,261 @@ class AutopilotEngine(AutopilotActionsMixin):
             self.save_config()
         return {}
 
+    @staticmethod
+    def _sanitize_cb_guilds_list(raw_list: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_list, list):
+            return []
+        seen: set[int] = set()
+        out: list[dict[str, Any]] = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            try:
+                gid = int(item.get("guildId") or 0)
+            except Exception:
+                gid = 0
+            if gid <= 0 or gid in seen:
+                continue
+            seen.add(gid)
+            name = str(item.get("name") or "").strip() or f"Cech #{gid}"
+            spawn_sh = str(item.get("spawnShort") or "").strip()
+            raw_nb = item.get("neighborShorts")
+            nb_shorts = (
+                [str(x).strip() for x in raw_nb if str(x).strip()]
+                if isinstance(raw_nb, list)
+                else []
+            )
+            out.append(
+                {
+                    "guildId": gid,
+                    "name": name,
+                    "spawnShort": spawn_sh,
+                    "neighborShorts": nb_shorts,
+                }
+            )
+        return out
+
+    @staticmethod
+    def _sanitize_ally_ids(raw_ids: Any, valid_gids: set[int] | None = None) -> list[int]:
+        if not isinstance(raw_ids, list):
+            return []
+        seen: set[int] = set()
+        out: list[int] = []
+        for item in raw_ids:
+            try:
+                gid = int(item)
+            except Exception:
+                continue
+            if gid <= 0 or gid in seen:
+                continue
+            if valid_gids is not None and gid not in valid_gids:
+                continue
+            seen.add(gid)
+            out.append(gid)
+        return out
+
+    def _get_world_allies_state_locked(
+        self, w_ltr: str, round_info: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Vrati ulozeny seznam cechu a vybranych spojencu pro aktualni kolo CB (po skončení kola automaticky vycisti)."""
+        r_info = round_info or get_current_cb_round_info()
+        cur_rk = str(r_info["roundKey"])
+        in_break = bool(r_info.get("isBreak"))
+        all_al = dict(self.config.get("cb_allies_by_world") or {})
+
+        if in_break:
+            if w_ltr in all_al:
+                all_al.pop(w_ltr, None)
+                self.config["cb_allies_by_world"] = all_al
+                self.save_config()
+            return {"roundKey": "", "allyGuildIds": [], "allyEditStamp": 0, "cbGuilds": []}
+
+        rec = all_al.get(w_ltr)
+        if not isinstance(rec, dict) or str(rec.get("roundKey") or "") != cur_rk:
+            if w_ltr in all_al:
+                all_al.pop(w_ltr, None)
+                self.config["cb_allies_by_world"] = all_al
+                self.save_config()
+            return {"roundKey": cur_rk, "allyGuildIds": [], "allyEditStamp": 0, "cbGuilds": []}
+
+        cb_guilds = self._sanitize_cb_guilds_list(rec.get("cbGuilds"))
+        valid_gids = {g["guildId"] for g in cb_guilds} if cb_guilds else None
+        ally_ids = self._sanitize_ally_ids(rec.get("allyGuildIds"), valid_gids)
+        try:
+            stamp = max(0, int(rec.get("allyEditStamp") or 0))
+        except Exception:
+            stamp = 0
+        return {
+            "roundKey": cur_rk,
+            "allyGuildIds": ally_ids,
+            "allyEditStamp": stamp,
+            "cbGuilds": cb_guilds,
+        }
+
+    def _reconcile_world_allies_on_telemetry_locked(
+        self, w_ltr: str, in_tab_id: str, enriched: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Synchronizuje cechy a spojence aktualniho kola CB mezi Stitem a Dispecerem (s automatickym koncem po kole CB)."""
+        r_info = get_current_cb_round_info()
+        cur_rk = str(r_info["roundKey"])
+        st = self._get_world_allies_state_locked(w_ltr, r_info)
+        if bool(r_info.get("isBreak")):
+            had_browser_allies = bool(enriched.get("allyGuildIds"))
+            enriched["allyRoundKey"] = ""
+            enriched["allyGuildIds"] = []
+            enriched["cbGuilds"] = []
+            return {"allyGuildIds": [], "allyRoundKey": ""} if had_browser_allies else {}
+
+        in_guilds = self._sanitize_cb_guilds_list(enriched.get("cbGuilds"))
+        cb_guilds = in_guilds if in_guilds else st["cbGuilds"]
+        valid_gids = {g["guildId"] for g in cb_guilds} if cb_guilds else None
+
+        in_rk = str(enriched.get("allyRoundKey") or "").strip()
+        in_ids = (
+            self._sanitize_ally_ids(enriched.get("allyGuildIds"), valid_gids)
+            if (not in_rk or in_rk == cur_rk)
+            else []
+        )
+        try:
+            in_stamp = max(0, int(enriched.get("allyEditStamp") or 0)) if (not in_rk or in_rk == cur_rk) else 0
+        except Exception:
+            in_stamp = 0
+
+        stored_ids = self._sanitize_ally_ids(st["allyGuildIds"], valid_gids)
+        stored_stamp = int(st["allyEditStamp"] or 0)
+        tab_token = in_tab_id or "legacy"
+        prev_tab = self._ally_synced_tabs.get(w_ltr)
+        pending_w = self._pending_patches_by_world.get(w_ltr) or {}
+        out_patch: dict[str, Any] = {}
+
+        if in_rk and in_rk != cur_rk:
+            final_ids, final_stamp = stored_ids, stored_stamp
+            out_patch = {"allyGuildIds": final_ids, "allyRoundKey": cur_rk}
+        elif "allyGuildIds" in pending_w:
+            final_ids, final_stamp = stored_ids, stored_stamp
+        elif prev_tab != tab_token and (stored_stamp > 0 or stored_ids):
+            final_ids, final_stamp = stored_ids, stored_stamp
+            if in_ids != final_ids:
+                out_patch = {"allyGuildIds": final_ids, "allyRoundKey": cur_rk}
+        elif in_stamp > stored_stamp:
+            final_ids, final_stamp = in_ids, in_stamp
+        elif stored_stamp > in_stamp:
+            final_ids, final_stamp = stored_ids, stored_stamp
+            if in_ids != final_ids:
+                out_patch = {"allyGuildIds": final_ids, "allyRoundKey": cur_rk}
+        else:
+            final_ids = in_ids if in_ids else stored_ids
+            final_stamp = stored_stamp
+
+        self._ally_synced_tabs[w_ltr] = tab_token
+        new_rec = {
+            "roundKey": cur_rk,
+            "allyGuildIds": final_ids,
+            "allyEditStamp": final_stamp,
+            "cbGuilds": cb_guilds,
+        }
+        all_al = dict(self.config.get("cb_allies_by_world") or {})
+        if all_al.get(w_ltr) != new_rec and (cb_guilds or final_ids or w_ltr in all_al):
+            all_al[w_ltr] = new_rec
+            self.config["cb_allies_by_world"] = all_al
+            self.save_config()
+
+        enriched["allyRoundKey"] = cur_rk
+        enriched["allyGuildIds"] = final_ids
+        enriched["cbGuilds"] = cb_guilds
+        return out_patch
+
+    def toggle_world_ally_guild(
+        self,
+        world: str | None,
+        guild_id: int,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Zapne nebo vypne ochranu okoli domecku spojeneckeho cechu pro aktualni kolo CB."""
+        ltr = normalize_world_letter(world, self.active_world) if world else self.active_world
+        r_info = get_current_cb_round_info()
+        if bool(r_info.get("isBreak")):
+            return {
+                "ok": False,
+                "world": ltr,
+                "error": "Mimo běžící 11denní kolo CB nelze zapnout spojence.",
+                "allyGuildIds": [],
+                "cbGuilds": [],
+            }
+        cur_rk = str(r_info["roundKey"])
+        gid = int(guild_id or 0)
+        with self._lock:
+            st = self._get_world_allies_state_locked(ltr, r_info)
+            cb_guilds = list(st["cbGuilds"])
+            valid_gids = {g["guildId"] for g in cb_guilds} if cb_guilds else None
+            cur_ids = list(st["allyGuildIds"])
+            guild_name = f"ID {gid}"
+            nb_note = ""
+            for g in cb_guilds:
+                if g["guildId"] == gid:
+                    guild_name = str(g["name"])
+                    if g.get("neighborShorts"):
+                        nb_note = f" ({', '.join(g['neighborShorts'])})"
+                    break
+
+            if gid <= 0 and enabled is False:
+                next_ids: list[int] = []
+                action_log = f"🤝 Spojenci ({get_world_spec(ltr)['title']}): všichni spojenci pro toto CB vypnuti"
+            else:
+                if gid <= 0 or (valid_gids is not None and gid not in valid_gids):
+                    return {
+                        "ok": False,
+                        "world": ltr,
+                        "error": "Vybraný cech není v seznamu aktuálního kola CB.",
+                        "allyGuildIds": cur_ids,
+                        "cbGuilds": cb_guilds,
+                    }
+                turn_on = (gid not in cur_ids) if enabled is None else bool(enabled)
+                if turn_on:
+                    next_ids = cur_ids if gid in cur_ids else (cur_ids + [gid])
+                else:
+                    next_ids = [x for x in cur_ids if x != gid]
+                action_log = (
+                    f"🤝 Spojenec ({get_world_spec(ltr)['title']}): {guild_name}{nb_note} = "
+                    + ("NEZAVÍRAT okolí domečku (jen toto kolo CB)" if turn_on else "VYPNUTO (zavírat normálně)")
+                )
+
+            stamp = int(time.time() * 1000)
+            new_rec = {
+                "roundKey": cur_rk,
+                "allyGuildIds": next_ids,
+                "allyEditStamp": stamp,
+                "cbGuilds": cb_guilds,
+            }
+            all_al = dict(self.config.get("cb_allies_by_world") or {})
+            all_al[ltr] = new_rec
+            self.config["cb_allies_by_world"] = all_al
+            self.save_config()
+
+            if ltr in self._worlds_telemetry:
+                wt = dict(self._worlds_telemetry[ltr])
+                wt["allyRoundKey"] = cur_rk
+                wt["allyGuildIds"] = next_ids
+                wt["allyEditStamp"] = stamp
+                wt["cbGuilds"] = cb_guilds
+                self._worlds_telemetry[ltr] = wt
+                if ltr == self.active_world:
+                    self.telemetry = wt
+
+            bucket = dict(self._pending_patches_by_world.get(ltr) or {})
+            bucket["allyGuildIds"] = next_ids
+            bucket["allyRoundKey"] = cur_rk
+            self._pending_patches_by_world[ltr] = bucket
+
+        self.log(action_log)
+        return {
+            "ok": True,
+            "world": ltr,
+            "roundKey": cur_rk,
+            "allyGuildIds": next_ids,
+            "cbGuilds": cb_guilds,
+        }
+
     def get_world_priority_order(self) -> list[str]:
         return self.scheduler.get_priority_order()
 
@@ -1075,6 +1340,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                 wtel = self._worlds_telemetry.get(ltr) or {}
                 wprof = all_profiles.get(ltr) or self._default_world_profile(ltr)
                 w_cb_stats = self._get_world_cb_round_stats_snapshot_locked(ltr, round_info)
+                w_allies = self._get_world_allies_state_locked(ltr, round_info)
                 wat = float(self._worlds_telemetry_at.get(ltr) or 0.0)
                 w_online = (now - wat) < 4.8 if wat > 0 else False
                 if w_online:
@@ -1129,6 +1395,8 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "autoBuildCamps": eff_camps,
                     "campBuildMode": eff_camp_mode,
                     "panelHidden": eff_panel_hid,
+                    "allyGuildIds": w_allies["allyGuildIds"],
+                    "cbGuilds": w_allies["cbGuilds"],
                     "statusText": w_st_txt,
                     "cmd": w_cmd,
                     "cbEntryX": cx,
@@ -1137,6 +1405,7 @@ class AutopilotEngine(AutopilotActionsMixin):
 
             tel = dict(self._worlds_telemetry.get(view_w) or {})
             view_cb_stats = self._get_world_cb_round_stats_snapshot_locked(view_w, round_info)
+            view_allies = self._get_world_allies_state_locked(view_w, round_info)
             view_prof = dict(all_profiles.get(view_w) or self._default_world_profile(view_w))
             tel_at = float(self._worlds_telemetry_at.get(view_w) or 0.0)
             tel_age = (now - tel_at) if tel_at > 0 else 9999.0
@@ -1168,6 +1437,9 @@ class AutopilotEngine(AutopilotActionsMixin):
         tel["sessionCampsBuilt"] = int(view_cb_stats["todayCamps"])
         tel["seasonCamps"] = int(view_cb_stats["totalCamps"])
         tel["cbRoundStats"] = view_cb_stats
+        tel["allyRoundKey"] = view_allies["roundKey"]
+        tel["allyGuildIds"] = view_allies["allyGuildIds"]
+        tel["cbGuilds"] = view_allies["cbGuilds"]
         if view_cb_stats.get("playerRank") is not None and tel.get("playerRank") is None:
             tel["playerRank"] = view_cb_stats["playerRank"]
         if (view_w in watched_set) and str(tel.get("statusText") or "").startswith("Hlídač pozastaven"):

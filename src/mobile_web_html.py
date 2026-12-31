@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v11';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v12';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -240,7 +240,13 @@ body {
     <button class="btn" id="btn-camps">🏰 Oblehy: VYP</button>
   </div>
   <button class="btn" id="btn-camp-mode" style="margin-bottom:7px;">🏰 Režim oblehů: 2× Polní tábor</button>
-  <button class="btn" id="btn-panel-vis">👁️ Panel Štítu ve hře: SKRYTÝ</button>
+  <button class="btn" id="btn-panel-vis" style="margin-bottom:9px;">👁️ Panel Štítu ve hře: SKRYTÝ</button>
+  <hr class="sep">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px;">
+    <b style="font-size:12.5px;">🤝 Spojenci v tomto CB (okolí domečku)</b>
+    <span class="sub" id="ally-round-hint">jen toto CB</span>
+  </div>
+  <div class="badges" id="ally-guilds-chips" style="margin-bottom:2px;"></div>
 </div>
 
 <div class="card">
@@ -356,6 +362,9 @@ function toggleCbtQueueWorld(ltr) {
   const byW = lastState?.cbTrial?.trialsByWorld || {};
   if (byW[ltr] !== undefined) document.getElementById('in-cbt-trial').value = byW[ltr];
   postAction({action: 'toggle_cb_trial_world', world: ltr});
+}
+function toggleWorldAlly(gid) {
+  postAction({action: 'toggle_world_ally', world: selectedWorld, guildId: Number(gid) || 0});
 }
 
 document.getElementById('btn-extra-w').onclick = () => {
@@ -706,6 +715,23 @@ async function refreshStatus() {
     document.getElementById('btn-camp-mode').textContent = fmtCampModeLabel(t.campBuildMode, selectedWorld);
     const pHid = (t.panelHidden !== undefined) ? Boolean(t.panelHidden) : true;
     document.getElementById('btn-panel-vis').textContent = pHid ? `👁️ Panel Štítu ve hře (${selectedWorld}): SKRYTÝ` : `👁️ Panel Štítu ve hře (${selectedWorld}): VIDITELNÝ`;
+    const cbGuilds = Array.isArray(t.cbGuilds) ? t.cbGuilds : [];
+    const allySet = new Set(Array.isArray(t.allyGuildIds) ? t.allyGuildIds.map(Number) : []);
+    const allyChipsEl = document.getElementById('ally-guilds-chips');
+    const allyHintEl = document.getElementById('ally-round-hint');
+    if (!cbGuilds.length) {
+      allyHintEl.textContent = 'jen toto CB';
+      allyChipsEl.innerHTML = '<span class="sub">Seznam cechů se načte po otevření mapy CB (platí jen pro toto kolo CB).</span>';
+    } else {
+      const actAllies = cbGuilds.filter(g => allySet.has(Number(g.guildId))).length;
+      allyHintEl.textContent = actAllies > 0 ? `aktivní: ${actAllies} (jen toto CB)` : 'ťukni na spojence';
+      allyChipsEl.innerHTML = cbGuilds.map(g => {
+        const gid = Number(g.guildId) || 0;
+        const onA = allySet.has(gid);
+        const nb = Array.isArray(g.neighborShorts) && g.neighborShorts.length ? ` (${g.neighborShorts.join(', ')})` : '';
+        return `<button class="tbtn ${onA ? 'armed-w' : ''}" style="padding:7px 10px;" onclick="toggleWorldAlly(${gid})">${onA ? '🤝 ' : '⚪ '}${g.name}${nb}</button>`;
+      }).join('');
+    }
     document.getElementById('btn-save-lim').textContent = `💾 Uložit limity (Svět ${selectedWorld})`;
 
     if (!editingInputs || lastLimWorld !== selectedWorld) {
