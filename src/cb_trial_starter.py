@@ -823,21 +823,23 @@ class CbTrialStarter:
         """Nahraje ulozeny bojovy profil sveta (tabory, rezim oblehu, cil, limity, skryti panelu) do PmCbStit pred zapnutim F9."""
         if hasattr(self.engine, "get_world_profile") and hasattr(self.engine, "queue_browser_patch"):
             prof = self.engine.get_world_profile(world)
-            patch = {
-                k: prof[k]
-                for k in (
+            prof_keys = getattr(
+                self.engine,
+                "WORLD_PROFILE_KEYS",
+                (
                     "autoBuildCamps",
                     "campBuildMode",
                     "fightUnmarked",
                     "guardCenterRings",
+                    "autoMarkTarget20",
                     "ignoreLimits",
                     "maxPenalty",
                     "maxAttrition",
                     "stopMargin",
                     "panelHidden",
-                )
-                if k in prof
-            }
+                ),
+            )
+            patch = {k: prof[k] for k in prof_keys if k in prof}
             if patch:
                 self.engine.queue_browser_patch(patch, world=world)
 

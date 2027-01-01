@@ -664,6 +664,135 @@ class ScreenScanner:
                 lower_hits += 1
         return upper_hits >= 3 and lower_hits >= 3
 
+    def find_province_signal_checkboxes(self) -> dict[str, tuple[int, int] | bool | int] | None:
+        """Najde dvojici zaskrtavacich ctverecku [terc 🎯] a [stopka 🖐️] v horni liste okna Provincie a jejich stav."""
+        if (
+            self.is_provincni_budovy_open()
+            or self.is_army_management_open()
+            or self.find_modal_popup() > 0
+            or self.is_battle_result_ok_open()
+            or self.is_battle_wave2_open()
+            or self.find_lower_green_ok_btn()[0] > 0
+        ):
+            return None
+
+        hdr_ys: list[int] = []
+        for sy in range(226, 480, 2):
+            r1, g1, b1 = self.get_rgb(835, sy)
+            r2, g2, b2 = self.get_rgb(1085, sy)
+            r_out, g_out, _ = self.get_rgb(680, sy)
+            c1 = 48 <= r1 <= 168 and 10 <= g1 <= 70 and (r1 - g1) >= 28 and (r1 - b1) >= 32
+            c2 = 48 <= r2 <= 168 and 10 <= g2 <= 70 and (r2 - g2) >= 28 and (r2 - b2) >= 32
+            c_out = 58 <= r_out <= 168 and (r_out - g_out) >= 30
+            if c1 and c2 and not c_out:
+                hdr_ys.append(sy)
+            elif len(hdr_ys) >= 3 and (sy - hdr_ys[-1]) >= 8:
+                break
+
+        if hdr_ys:
+            hdr_y = int(round(sum(hdr_ys) / len(hdr_ys)))
+            y_min = max(228, hdr_y + 88)
+            y_max = min(595, hdr_y + 150)
+        elif self.is_province_parchment_open():
+            hdr_y = 0
+            y_min, y_max = 228, 470
+        else:
+            return None
+
+        def _is_cb_bg(r: int, g: int, b: int) -> bool:
+            return (
+                88 <= r <= 248
+                and 90 <= g <= 252
+                and 94 <= b <= 255
+                and b >= (r - 5)
+                and abs(r - g) <= 20
+                and (b - r) <= 36
+            )
+
+        cands: list[tuple[int, int, float, int]] = []
+        for y0 in range(y_min, y_max):
+            for x0 in range(930, 1135):
+                if not (
+                    _is_cb_bg(*self.get_rgb(x0 + 2, y0 + 1))
+                    and _is_cb_bg(*self.get_rgb(x0 + 12, y0 + 1))
+                    and _is_cb_bg(*self.get_rgb(x0 + 2, y0 + 15))
+                    and _is_cb_bg(*self.get_rgb(x0 + 12, y0 + 15))
+                ):
+                    continue
+                bg_rs: list[int] = []
+                ok_rows = True
+                for ry in (y0, y0 + 1, y0 + 15, y0 + 16):
+                    hits = 0
+                    for rx in range(x0 + 2, x0 + 13, 2):
+                        pr, pg, pb = self.get_rgb(rx, ry)
+                        if _is_cb_bg(pr, pg, pb):
+                            hits += 1
+                            bg_rs.append(pr)
+                    if hits < 5:
+                        ok_rows = False
+                        break
+                if not ok_rows or not bg_rs:
+                    continue
+                bg_r = sum(bg_rs) / float(len(bg_rs))
+                border_thr = min(92.0, bg_r - 55.0)
+                bot_dark = sum(
+                    1
+                    for rx in range(x0 + 2, x0 + 13)
+                    if min(self.get_rgb(rx, y0 + 17)[0], self.get_rgb(rx, y0 + 18)[0]) <= border_thr
+                )
+                if bot_dark < 8:
+                    continue
+                rgt_dark = sum(
+                    1
+                    for ry in range(y0 + 2, y0 + 15)
+                    if min(self.get_rgb(x0 + 15, ry)[0], self.get_rgb(x0 + 16, ry)[0]) <= border_thr
+                )
+                if rgt_dark < 8:
+                    continue
+                mark_thr = min(102.0, bg_r - 52.0)
+                dark_in = 0
+                for ry in range(y0 + 3, y0 + 14):
+                    for rx in range(x0 + 2, x0 + 13):
+                        if self.get_rgb(rx, ry)[0] <= mark_thr:
+                            dark_in += 1
+                cands.append((x0, y0, bg_r, dark_in))
+
+        if not cands:
+            return None
+
+        clusters: list[tuple[int, int, list[tuple[int, int, float, int]]]] = []
+        for x0, y0, bg_r, dark_in in cands:
+            merged = False
+            for cx0, cy0, pts in clusters:
+                if abs(x0 - cx0) <= 6 and abs(y0 - cy0) <= 6:
+                    pts.append((x0, y0, bg_r, dark_in))
+                    merged = True
+                    break
+            if not merged:
+                clusters.append((x0, y0, [(x0, y0, bg_r, dark_in)]))
+
+        norm_boxes: list[tuple[int, int, int]] = []
+        for _, _, pts in clusters:
+            ax = int(round(sum(p[0] for p in pts) / len(pts)))
+            ay = int(round(sum(p[1] for p in pts) / len(pts)))
+            ad = int(round(sum(p[3] for p in pts) / len(pts)))
+            norm_boxes.append((ax, ay, ad))
+        norm_boxes.sort(key=lambda t: t[0])
+
+        for i in range(len(norm_boxes)):
+            for j in range(i + 1, len(norm_boxes)):
+                lx, ly, ld = norm_boxes[i]
+                rx, ry, rd = norm_boxes[j]
+                if abs(ry - ly) <= 3 and 56 <= (rx - lx) <= 74 and 930 <= lx <= 1068:
+                    return {
+                        "hdrY": hdr_y,
+                        "targetXY": (lx + 7, ly + 8),
+                        "targetChecked": ld >= 10,
+                        "ignoreXY": (rx + 7, ry + 8),
+                        "ignoreChecked": rd >= 10,
+                    }
+        return None
+
     def find_own_budova_btn_y(self) -> int:
         """Plati pro cerveny (Utok) i modry (Branit) vlastni sektor: stred je sedy a Budova vpravo oranzova."""
         if not self.is_province_parchment_open():

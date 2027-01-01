@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import random
 import re
 import threading
 import time
@@ -12,8 +13,8 @@ from typing import Any
 
 from src.cb_season_calendar import is_cb_off_season_break
 from src.forge_hammer_sync import sync_forge_hammer_modules
-from src.win32_input import CB_TITLE_RE, IS_WIN, WORLD_TAG_RE
-from src.worlds_meta import get_world_spec
+from src.win32_input import CB_TITLE_RE, IS_WIN
+from src.worlds_meta import extract_world_from_title, get_world_spec
 
 VK_CONTROL, VK_W = 0x11, 0x57
 WM_CLOSE, SW_MAXIMIZE, SW_RESTORE = 0x0010, 3, 9
@@ -55,6 +56,16 @@ class BrowserWatchdog:
     MIN_USER_IDLE_SEC = 60
     MIN_UNLOCK_BUFFER_SEC = 180
     FROZEN_TELEMETRY_SEC = 95.0
+    JITTER_FACTOR_MIN = 0.88
+    JITTER_FACTOR_MAX = 1.15
+
+    @classmethod
+    def _roll_target_cycle_sec(cls, iv_min: int) -> float:
+        if iv_min <= 0:
+            return 0.0
+        base_s = float(iv_min * 60)
+        factor = random.uniform(cls.JITTER_FACTOR_MIN, cls.JITTER_FACTOR_MAX)
+        return float(max(60, int(round(base_s * factor))))
 
     def __init__(self, engine: Any) -> None:
         self.engine = engine
@@ -68,6 +79,7 @@ class BrowserWatchdog:
         except Exception:
             init_min = 60
         self._interval_min = init_min
+        self._target_cycle_sec = self._roll_target_cycle_sec(self._interval_min)
         if self.engine.config.get("watchdog_interval_min") != self._interval_min:
             self.engine.config["watchdog_interval_min"] = self._interval_min
             self.engine.save_config()
@@ -131,6 +143,7 @@ class BrowserWatchdog:
         clean = max(0, min(720, int(minutes)))
         with self._lock:
             self._interval_min = clean
+            self._target_cycle_sec = self._roll_target_cycle_sec(clean)
             self._active_elapsed_s = 0.0
             self._note = ""
             self.engine.config["watchdog_interval_min"] = clean
@@ -138,14 +151,15 @@ class BrowserWatchdog:
         if clean <= 0:
             self.engine.log("Auto-restart prohlizece Chrome vypnut")
         else:
-            self.engine.log(f"Auto-restart Chrome nastaven na kazdych {clean} min (pri F9 a necinnosti)")
+            self.engine.log(f"Auto-restart Chrome nastaven na ~{clean} min s lidskym rozptylem (pri F9 a necinnosti)")
         return clean
 
     def get_status_dict(self) -> dict[str, Any]:
         idle_s = get_system_idle_seconds()
         with self._lock:
             iv = self._interval_min
-            rem = max(0, int(round(iv * 60 - self._active_elapsed_s))) if iv > 0 else 0
+            target_s = self._target_cycle_sec if self._target_cycle_sec > 0 else float(iv * 60)
+            rem = max(0, int(round(target_s - self._active_elapsed_s))) if iv > 0 else 0
             return {
                 "supported": True,
                 "intervalMin": iv,
@@ -190,9 +204,9 @@ class BrowserWatchdog:
         title = self.engine.ctrl._get_window_title(hwnd)
         if not title:
             return False
-        m_w = WORLD_TAG_RE.search(title)
-        if m_w:
-            return m_w.group(1) == world
+        w_in_title = extract_world_from_title(title)
+        if w_in_title:
+            return w_in_title == world
         return bool(CB_TITLE_RE.search(title) or ("forge of empires" in title.lower()))
 
     def _close_foe_tab_or_window(self, hwnd: int, world: str) -> None:
@@ -350,6 +364,7 @@ class BrowserWatchdog:
             if not bridge_ready:
                 with self._lock:
                     self._active_elapsed_s = 0.0
+                    self._target_cycle_sec = self._roll_target_cycle_sec(self._interval_min)
                     self._note = "⚠️ Chrome otevřen, ale most FoE se nepřihlásil (zkontroluj přihlášení)."
                 self.engine.log(f"Restart Chrome ({spec['title']}): hra neposlala telemetrii — F9 ponechano vypnute")
                 return
@@ -366,6 +381,7 @@ class BrowserWatchdog:
                     self._restart_count += 1
                     self._last_restart_txt = stamp
                     self._active_elapsed_s = 0.0
+                    self._target_cycle_sec = self._roll_target_cycle_sec(self._interval_min)
                     self._note = f"✅ Poslední restart Chrome v {stamp} ({spec['title']} — přestávka CB, město načteno)"
                 self.engine.log(f"✅ Restart Chrome ({spec['title']}) hotov — přestávka mezi koly CB, zůstávám ve městě")
                 if restore_disp_off and self._running:
@@ -405,6 +421,7 @@ class BrowserWatchdog:
                     self._restart_count += 1
                     self._last_restart_txt = stamp
                     self._active_elapsed_s = 0.0
+                    self._target_cycle_sec = self._roll_target_cycle_sec(self._interval_min)
                     self._had_live_tel_since_auto = True
                     self._auto_enabled_at_mono = time.monotonic()
                     self._note = f"✅ Poslední restart Chrome v {stamp} ({spec['title']} zpět v CB)"
@@ -412,6 +429,7 @@ class BrowserWatchdog:
             else:
                 with self._lock:
                     self._active_elapsed_s = 0.0
+                    self._target_cycle_sec = self._roll_target_cycle_sec(self._interval_min)
                     self._note = "⚠️ Město načteno, ale vstup do CB se nepotvrdil (zkontroluj F7 bod CB)."
                 self.engine.log(f"Restart Chrome ({spec['title']}): nepodarilo se potvrdit mapu CB — F9 pozastaveno")
 
@@ -455,6 +473,7 @@ class BrowserWatchdog:
             if auto_on and not self._prev_auto_toggle:
                 with self._lock:
                     self._active_elapsed_s = 0.0
+                    self._target_cycle_sec = self._roll_target_cycle_sec(self._interval_min)
                     self._had_live_tel_since_auto = False
                     self._auto_enabled_at_mono = now_mono
                     if not self._note.startswith("✅"):
@@ -472,7 +491,8 @@ class BrowserWatchdog:
 
             with self._lock:
                 self._active_elapsed_s += dt
-                due_periodic = self._active_elapsed_s >= (iv_min * 60)
+                target_s = self._target_cycle_sec if self._target_cycle_sec > 0 else float(iv_min * 60)
+                due_periodic = self._active_elapsed_s >= target_s
 
             due_frozen = (
                 self._had_live_tel_since_auto
@@ -485,7 +505,7 @@ class BrowserWatchdog:
                 continue
 
             _, cmd = self.engine._get_current_command()
-            busy_cmd = cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:", "NEXT:", "CALIB:", "TEST:"))
+            busy_cmd = cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:", "SIGNAL:", "NEXT:", "CALIB:", "TEST:"))
             if busy_cmd or self.engine.was_in_fight or (now_mono - self.engine.last_auto_action_at) < 12.0:
                 with self._lock:
                     self._note = "⏳ Restart Chrome odložen — probíhá boj nebo akce na mapě"
@@ -506,7 +526,7 @@ class BrowserWatchdog:
             reason = (
                 "Výpadek odezvy FoE (>95 s)"
                 if (due_frozen and not due_periodic)
-                else f"Pravidelná údržba ({iv_min} min)"
+                else f"Pravidelná údržba (~{iv_min} min)"
             )
             with self._lock:
                 if self._restarting:

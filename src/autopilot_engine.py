@@ -50,6 +50,7 @@ HK_ID_F9, HK_ID_SHIFT_F9, HK_ID_F8, HK_ID_CTRL_ESC, HK_ID_F7 = 101, 102, 103, 10
 OPEN_RE = re.compile(r"^OPEN:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 PREP_RE = re.compile(r"^PREP:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 BUILD_RE = re.compile(r"^BUILD:(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+):(\d+)$")
+SIGNAL_RE = re.compile(r"^SIGNAL:(MARK|UNMARK|HOLD_STOP|UNSTOP):(\d+):([A-Z0-9_]+):(-?\d+):(-?\d+)$")
 
 CITY_IDLE_PEEK_INTERVAL_SEC = 20 * 60.0
 CITY_IDLE_USER_MIN_SEC = 20.0
@@ -92,6 +93,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.last_helper_cmd = ""
         self.last_open_sig, self.last_open_attempt_at = "", 0.0
         self.last_build_sig, self.last_build_attempt_at = "", 0.0
+        self.last_signal_sig, self.last_signal_attempt_at = "", 0.0
         self.last_handled_next = ""
         self.last_manual_click_at, self.last_auto_action_at = 0.0, 0.0
 
@@ -327,7 +329,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                 self.ctrl.release_r()
                 self.was_in_fight = False
                 self.manual_dialog_latched = False
-                self.last_open_sig, self.last_build_sig = "", ""
+                self.last_open_sig, self.last_build_sig, self.last_signal_sig = "", "", ""
                 self.invalidate_camera_state()
             watched = self.get_watched_worlds()
             w_note = f" (F9 hlídá: {', '.join(watched)})" if watched else ""
@@ -875,6 +877,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         "campBuildMode",
         "fightUnmarked",
         "guardCenterRings",
+        "autoMarkTarget20",
         "ignoreLimits",
         "maxPenalty",
         "maxAttrition",
@@ -898,6 +901,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             "campBuildMode": "classic",
             "fightUnmarked": True,
             "guardCenterRings": False,
+            "autoMarkTarget20": False,
             "ignoreLimits": False,
             "maxPenalty": 20,
             "maxAttrition": 110 if ltr == "H" else 40,
@@ -927,6 +931,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             "campBuildMode": cls.normalize_camp_build_mode(src.get("campBuildMode", defs["campBuildMode"])),
             "fightUnmarked": bool(src.get("fightUnmarked", defs["fightUnmarked"])),
             "guardCenterRings": bool(src.get("guardCenterRings", defs["guardCenterRings"])),
+            "autoMarkTarget20": bool(src.get("autoMarkTarget20", defs["autoMarkTarget20"])),
             "ignoreLimits": bool(src.get("ignoreLimits", defs["ignoreLimits"])),
             "maxPenalty": pen,
             "maxAttrition": att,
@@ -1365,6 +1370,11 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if (w_online and "guardCenterRings" in wtel)
                     else bool(wprof.get("guardCenterRings", False))
                 )
+                eff_auto_mark20 = (
+                    bool(wtel.get("autoMarkTarget20"))
+                    if (w_online and "autoMarkTarget20" in wtel)
+                    else bool(wprof.get("autoMarkTarget20", False))
+                )
                 eff_camps = bool(wtel.get("autoBuildCamps")) if (w_online and "autoBuildCamps" in wtel) else bool(wprof["autoBuildCamps"])
                 eff_camp_mode = self.normalize_camp_build_mode(
                     wtel.get("campBuildMode") if (w_online and wtel.get("campBuildMode")) else wprof.get("campBuildMode", "classic")
@@ -1397,6 +1407,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "ignoreLimits": eff_ignore,
                     "fightUnmarked": eff_unmarked,
                     "guardCenterRings": eff_guard_center,
+                    "autoMarkTarget20": eff_auto_mark20,
                     "autoBuildCamps": eff_camps,
                     "campBuildMode": eff_camp_mode,
                     "panelHidden": eff_panel_hid,
@@ -2004,7 +2015,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                         time.sleep(0.08)
                         continue
                     self.was_in_fight = True
-                    self.last_open_sig, self.last_build_sig, self.manual_dialog_latched = "", "", False
+                    self.last_open_sig, self.last_build_sig, self.last_signal_sig, self.manual_dialog_latched = "", "", "", False
                     self.reset_prep_state()
                     self.last_auto_action_at = time.monotonic()
                     self.fight_tick_counter += 1
@@ -2024,7 +2035,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if not self._ensure_foe_active(hwnd, "Priprava kamery na sektor"):
                         time.sleep(0.08)
                         continue
-                    self.manual_dialog_latched, self.last_open_sig, self.last_build_sig = False, "", ""
+                    self.manual_dialog_latched, self.last_open_sig, self.last_build_sig, self.last_signal_sig = False, "", "", ""
                     if self.was_in_fight:
                         self.close_after_fight()
                     pm = PREP_RE.match(cmd)
@@ -2061,7 +2072,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if not self._ensure_foe_active(hwnd, "Oteviram sektor k utoku"):
                         time.sleep(0.08)
                         continue
-                    self.manual_dialog_latched, self.last_build_sig = False, ""
+                    self.manual_dialog_latched, self.last_build_sig, self.last_signal_sig = False, "", ""
                     if self.was_in_fight:
                         self.close_after_fight()
                     sig = f"{tid}:{stop_c}:{tx}:{ty}"
@@ -2076,7 +2087,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if not self._ensure_foe_active(hwnd, "Stavba Polniho tabora po bojich"):
                         time.sleep(0.08)
                         continue
-                    self.manual_dialog_latched, self.last_open_sig = False, ""
+                    self.manual_dialog_latched, self.last_open_sig, self.last_signal_sig = False, "", ""
                     if self.was_in_fight:
                         self.close_after_fight()
                     bm = BUILD_RE.match(cmd)
@@ -2096,8 +2107,38 @@ class AutopilotEngine(AutopilotActionsMixin):
                         time.sleep(0.08)
                     continue
 
-                if cmd.startswith("NEXT:"):
+                if cmd.startswith("SIGNAL:"):
+                    sm = SIGNAL_RE.match(cmd)
+                    if not sm:
+                        time.sleep(0.08)
+                        continue
+                    s_mode, sid, s_stop = sm.group(1), int(sm.group(2)), sm.group(3)
+                    sx, sy = int(sm.group(4)), int(sm.group(5))
+                    reason_map = {
+                        "MARK": "Značení 20% sektoru terčem",
+                        "UNMARK": "Odznačení neplatného terče",
+                        "HOLD_STOP": "Stopka před zavřením (Střed 1–2)",
+                        "UNSTOP": "Uvolnění stopky pro zavření (Střed 1–2)",
+                    }
+                    reason_txt = reason_map.get(s_mode, "Úprava značky sektoru")
+                    if not self._ensure_foe_active(hwnd, reason_txt):
+                        time.sleep(0.08)
+                        continue
                     self.manual_dialog_latched, self.last_open_sig, self.last_build_sig = False, "", ""
+                    if self.was_in_fight:
+                        self.close_after_fight()
+                    s_sig = f"{s_mode}:{sid}:{s_stop}:{sx}:{sy}"
+                    if s_sig != self.last_signal_sig or (time.monotonic() - self.last_signal_attempt_at) >= 2.2:
+                        self.last_signal_sig, self.last_signal_attempt_at = s_sig, time.monotonic()
+                        self.set_province_target_signal(
+                            hwnd, sid, s_stop, sx, sy, want_mark=(s_mode == "MARK"), mode=s_mode
+                        )
+                    else:
+                        time.sleep(0.065)
+                    continue
+
+                if cmd.startswith("NEXT:"):
+                    self.manual_dialog_latched, self.last_open_sig, self.last_build_sig, self.last_signal_sig = False, "", "", ""
                     if hwnd and self.ctrl.is_foe_foreground(hwnd):
                         self._sync_monitor_for_hwnd(hwnd)
                         if self.was_in_fight or cmd != self.last_handled_next:

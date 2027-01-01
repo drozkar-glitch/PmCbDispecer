@@ -366,6 +366,12 @@ class DispecerMainWindow(QMainWindow):
         self.btn_mode = QPushButton("🎯 Cíl: JEN TERČE")
         self.btn_mode.clicked.connect(self._toggle_browser_mode)
         self.btn_unl = QPushButton("♾️ Bez limitů: VYP")
+        self.btn_unl.setToolTip(
+            "Režim ♾️ Bez limitů (pro nízkou zkoušku):\n"
+            "• Ignoruje % postih sektoru i limit oslabení.\n"
+            "• Pokud jsou otevřené 2+ sektory a na jednom z nich aktivně jede cizí soupeř, sám na něj skočí\n"
+            "  (prioritu mají vždy Stopky / Nezavírat a Terče 🎯)."
+        )
         self.btn_unl.clicked.connect(self._toggle_browser_unl)
         self.btn_guard_center = QPushButton("🛡️ Střed 1–2: NEHLÍDAT")
         self.btn_guard_center.setToolTip(
@@ -375,7 +381,16 @@ class DispecerMainWindow(QMainWindow):
             "• NEHLÍDAT: zavírá všechny sektory normálně do konce."
         )
         self.btn_guard_center.clicked.connect(self._toggle_browser_guard_center)
-        for b in (self.btn_mode, self.btn_unl, self.btn_guard_center):
+        self.btn_mark20 = QPushButton("🎯 Značit 20%: VYP")
+        self.btn_mark20.setToolTip(
+            "Automatické značení a odznačování 20% sektorů (volitelné pro každý svět zvlášť):\n"
+            "• ZAP: jakmile aplikace zjistí sousední cizí sektor s postihem pouze 20 % (ne 60 %, ne 100 %),\n"
+            "  otevře Provincie, zkontroluje živý stav a zaklikne terč 🎯.\n"
+            "• Nikdy nepřepíše stopku 🖐️ ani současný klik jiného velitele.\n"
+            "• Pokud nás soupeř odřízne (ztratíme přístup) nebo se postih zvedne nad 20 %, terč sám odznačí."
+        )
+        self.btn_mark20.clicked.connect(self._toggle_browser_mark20)
+        for b in (self.btn_mode, self.btn_unl, self.btn_guard_center, self.btn_mark20):
             r3.addWidget(b, 1)
         act_lay.addLayout(r3)
 
@@ -870,6 +885,17 @@ class DispecerMainWindow(QMainWindow):
         )
         self.refresh_ui()
 
+    def _toggle_browser_mark20(self) -> None:
+        cur = self.engine.get_world_profile(self.engine.active_world).get("autoMarkTarget20", False)
+        if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
+            cur = bool(self.engine.telemetry.get("autoMarkTarget20", cur))
+        saved = self.engine.update_world_profile(self.engine.active_world, {"autoMarkTarget20": not bool(cur)})
+        self.engine.log(
+            f"🎯 Profil {get_world_spec(self.engine.active_world)['title']}: Značit 20% sektory = "
+            + ("ZAP (jen 20 %, respektuje stopky + samo odznačí při odříznutí / zvýšení postihu)" if saved["autoMarkTarget20"] else "VYP")
+        )
+        self.refresh_ui()
+
     def _toggle_browser_unl(self) -> None:
         cur = self.engine.get_world_profile(self.engine.active_world).get("ignoreLimits", False)
         if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
@@ -1235,6 +1261,14 @@ class DispecerMainWindow(QMainWindow):
             self.btn_guard_center.setProperty("activeMode", "true" if gc_on else "false")
             self.btn_guard_center.style().unpolish(self.btn_guard_center)
             self.btn_guard_center.style().polish(self.btn_guard_center)
+        m20_on = bool(t.get("autoMarkTarget20"))
+        self.btn_mark20.setText(
+            f"🎯 Značit 20% ({act_w}): ZAP" if m20_on else f"🎯 Značit 20% ({act_w}): VYP"
+        )
+        if (self.btn_mark20.property("activeMode") == "true") != m20_on:
+            self.btn_mark20.setProperty("activeMode", "true" if m20_on else "false")
+            self.btn_mark20.style().unpolish(self.btn_mark20)
+            self.btn_mark20.style().polish(self.btn_mark20)
         self.btn_camps.setText(
             f"🏰 Oblehy ({act_w}): ZAP" if t.get("autoBuildCamps") else f"🏰 Oblehy ({act_w}): VYP"
         )

@@ -242,6 +242,7 @@ class MultiWorldScheduler:
             self.engine.invalidate_camera_state()
             self.engine.last_open_sig, self.engine.last_open_attempt_at = "", 0.0
             self.engine.last_build_sig, self.engine.last_build_attempt_at = "", 0.0
+            self.engine.last_signal_sig, self.engine.last_signal_attempt_at = "", 0.0
             self.engine.last_handled_next = ""
             self.engine.blocked_ignore_id, self.engine.blocked_ignore_until = -1, 0.0
             self.engine.blocked_build_id, self.engine.blocked_build_until = -1, 0.0
@@ -339,7 +340,7 @@ class MultiWorldScheduler:
         return 0.0 < h_unlock_in <= H_PREEMPT_UNLOCK_LEAD_SEC
 
     def _has_active_work(self, world: str, cmd: str) -> bool:
-        if cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:", "BUILD:")):
+        if cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:", "BUILD:", "SIGNAL:")):
             return True
         if cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(world):
             return True
@@ -356,7 +357,7 @@ class MultiWorldScheduler:
             tier = 2
         elif world == self.exec_world and (cmd.startswith("NEXT:") or self.engine.was_in_fight):
             tier = 3
-        elif cmd.startswith("BUILD:"):
+        elif cmd.startswith(("BUILD:", "SIGNAL:")):
             tier = 4
         elif cmd.startswith("ENTER_CB:") or (0.0 < unlock_in <= SECONDARY_WAKE_LEAD_SEC):
             tier = 5
@@ -394,6 +395,7 @@ class MultiWorldScheduler:
             self.engine.manual_dialog_latched = False
             self.engine.last_open_sig, self.engine.last_open_attempt_at = "", 0.0
             self.engine.last_build_sig, self.engine.last_build_attempt_at = "", 0.0
+            self.engine.last_signal_sig, self.engine.last_signal_attempt_at = "", 0.0
             self.engine.last_handled_next = ""
             self.engine.fight_tick_counter = 0
             self.engine.invalidate_camera_state()

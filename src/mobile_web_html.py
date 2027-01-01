@@ -16,7 +16,7 @@ FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <circle cx="32" cy="31" r="7" fill="#10b981"/>
 </svg>"""
 
-PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v12';
+PWA_SW_JS = r"""const CACHE_NAME = 'pmcb-dispecer-v13';
 const SHELL_ASSETS = ['/', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -235,6 +235,7 @@ body {
   <div class="sub" id="prio-order-note" style="margin-bottom:8px;">Pořadí: H → A → B → C → D → E → F → G</div>
   <button class="btn" id="btn-mode" style="margin-bottom:7px;">🎯 Cíl: JEN TERČE</button>
   <button class="btn" id="btn-guard-center" style="margin-bottom:7px;">🛡️ Střed 1–2: NEHLÍDAT</button>
+  <button class="btn" id="btn-mark20" style="margin-bottom:7px;">🎯 Značit 20% sektory: VYP</button>
   <div class="grid2" style="margin-bottom:7px;">
     <button class="btn" id="btn-unl">♾️ Bez limitů: VYP</button>
     <button class="btn" id="btn-camps">🏰 Oblehy: VYP</button>
@@ -431,6 +432,7 @@ function fmtCampModeLabel(mode, worldLtr) {
 }
 document.getElementById('btn-mode').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
 document.getElementById('btn-guard-center').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {guardCenterRings: !Boolean(lastState?.telemetry?.guardCenterRings)}});
+document.getElementById('btn-mark20').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {autoMarkTarget20: !Boolean(lastState?.telemetry?.autoMarkTarget20)}});
 document.getElementById('btn-unl').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {ignoreLimits: !Boolean(lastState?.telemetry?.ignoreLimits)}});
 document.getElementById('btn-camps').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {autoBuildCamps: !Boolean(lastState?.telemetry?.autoBuildCamps)}});
 document.getElementById('btn-camp-mode').onclick = () => {
@@ -710,6 +712,10 @@ async function refreshStatus() {
     const btnGc = document.getElementById('btn-guard-center');
     btnGc.textContent = gcOn ? `🛡️ Střed 1–2 (${selectedWorld}): HLÍDAT` : `🛡️ Střed 1–2 (${selectedWorld}): NEHLÍDAT`;
     btnGc.classList.toggle('active', gcOn);
+    const m20On = Boolean(t.autoMarkTarget20);
+    const btnM20 = document.getElementById('btn-mark20');
+    btnM20.textContent = m20On ? `🎯 Značit 20% (${selectedWorld}): ZAP (+ auto-odznačení)` : `🎯 Značit 20% (${selectedWorld}): VYP`;
+    btnM20.classList.toggle('active', m20On);
     document.getElementById('btn-unl').textContent = t.ignoreLimits ? `♾️ Bez limitů (${selectedWorld}): ZAP` : `♾️ Bez limitů (${selectedWorld}): VYP`;
     document.getElementById('btn-camps').textContent = t.autoBuildCamps ? `🏰 Oblehy (${selectedWorld}): ZAP` : `🏰 Oblehy (${selectedWorld}): VYP`;
     document.getElementById('btn-camp-mode').textContent = fmtCampModeLabel(t.campBuildMode, selectedWorld);
@@ -771,7 +777,7 @@ async function refreshStatus() {
 
     const list = Array.isArray(t.targets) ? t.targets : [];
     document.getElementById('targets-box').innerHTML = list.length
-      ? list.map(x => `<div class="trow"><span><b>${x.isFocus ? '🎯' : '⚔️'} ${x.short}</b> (${x.penalty}%)</span><b>${x.label}</b></div>`).join('')
+      ? list.map(x => `<div class="trow"><span><b>${x.isFocus ? '🎯' : '⚔️'} ${x.short}${x.enemyRacing ? ' 🔥' : ''}</b> (${x.penalty}%)</span><b>${x.label}</b></div>`).join('')
       : '<div class="sub">Žádný sledovaný terč v limitu.</div>';
   } catch (_) {
     document.getElementById('st-main').textContent = 'Nelze se spojit s PC serverem (zkontroluj Wi-Fi / VPN).';

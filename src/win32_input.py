@@ -13,6 +13,8 @@ import time
 from typing import Any
 import webbrowser
 
+from src.worlds_meta import extract_world_from_title
+
 IS_WIN = sys.platform == "win32"
 
 INPUT_MOUSE = 0
@@ -340,11 +342,10 @@ class Win32Controller:
             if not t:
                 return True
             m_cb = CB_TITLE_RE.search(t)
-            m_w = WORLD_TAG_RE.search(t)
-            is_foe = bool(m_cb or m_w or ("forge of empires" in t.lower()))
+            w_ltr = extract_world_from_title(t)
+            is_foe = bool(m_cb or w_ltr or ("forge of empires" in t.lower()))
             if not is_foe:
                 return True
-            w_ltr = m_w.group(1) if m_w else ""
             h_int = int(hwnd)
             if w_ltr:
                 for stale_k in [k for k, v in self.world_hwnds.items() if v == h_int and k != w_ltr]:
@@ -446,8 +447,7 @@ class Win32Controller:
                 continue
             time.sleep(0.10)
             start_title = self._get_window_title(hwnd)
-            m_start = WORLD_TAG_RE.search(start_title)
-            if m_start and m_start.group(1) == want:
+            if extract_world_from_title(start_title) == want:
                 m_cb = CB_TITLE_RE.search(start_title)
                 self.world_hwnds[want] = hwnd
                 self.last_foe_hwnd = hwnd
@@ -466,8 +466,7 @@ class Win32Controller:
                 time.sleep(0.17)
 
                 cur_title = self._get_window_title(hwnd)
-                m_w = WORLD_TAG_RE.search(cur_title)
-                if m_w and m_w.group(1) == want:
+                if extract_world_from_title(cur_title) == want:
                     for stale_k in [k for k, v in self.world_hwnds.items() if v == hwnd and k != want]:
                         self.world_hwnds.pop(stale_k, None)
                     self.world_hwnds[want] = hwnd

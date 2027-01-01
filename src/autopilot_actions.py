@@ -9,7 +9,8 @@ import random
 import re
 import time
 
-from src.win32_input import CB_TITLE_RE, IS_WIN, WORLD_TAG_RE
+from src.win32_input import CB_TITLE_RE, IS_WIN
+from src.worlds_meta import extract_world_from_title
 
 FIGHT_X1, FIGHT_X2 = 941, 946
 FIGHT_Y1, FIGHT_Y2 = 823, 826
@@ -59,10 +60,10 @@ class AutopilotActionsMixin:
         if not check_h:
             return False
         title = self.ctrl._get_window_title(check_h)
-        m_w = WORLD_TAG_RE.search(title)
-        if m_w and m_w.group(1) != target_w:
+        w_in_title = extract_world_from_title(title)
+        if w_in_title and w_in_title != target_w:
             return False
-        if not m_w:
+        if not w_in_title:
             now = time.time()
             other_live = any((w != target_w and (now - ts) < 15.0) for w, ts in self.ctrl.telemetry_seen_at.items())
             if other_live:
@@ -549,6 +550,7 @@ class AutopilotActionsMixin:
             "FIGHT:",
             "OPEN:",
             "PREP:",
+            "SIGNAL:",
             "CALIB:",
             "TEST:",
             "STOP:",
@@ -1149,6 +1151,294 @@ class AutopilotActionsMixin:
         self.close_any_center_dialogs(8)
         self.last_auto_action_at = time.monotonic()
         return built_now > 0
+
+    def _close_province_signal_dialog(self) -> None:
+        """Bezpecne zavre otevrene okno Provincie klikem do volne mapy (bez Esc)."""
+        for _ in range(4):
+            self.scanner.refresh_snapshot()
+            if self.dismiss_modal_popup_if_open(False) > 0:
+                continue
+            has_cb = self.scanner.find_province_signal_checkboxes() is not None
+            if not has_cb and not self.scanner.is_center_dialog_open():
+                return
+            self._click_local(
+                SAFE_MAP_X + random.randint(-8, 8),
+                SAFE_MAP_Y + random.randint(-12, 12),
+                hold_ms=16,
+            )
+            time.sleep(0.14)
+        self.close_any_center_dialogs(4)
+
+    def _ack_signal_task(self, world: str | None, target_id: int, mode_str: str, status: str) -> None:
+        if hasattr(self, "queue_browser_patch"):
+            self.queue_browser_patch(
+                {"ackSignalTask": {"pid": int(target_id), "mode": mode_str, "status": status}},
+                world=world,
+            )
+
+    def set_province_target_signal(
+        self,
+        hwnd: int,
+        target_id: int,
+        stop_code: str,
+        tx: int,
+        ty: int,
+        want_mark: bool = True,
+        mode: str = "",
+    ) -> bool:
+        """Otevre okno Provincie a s zivou pixelovou kontrolou nastavi/zrusi terc 🎯 (MARK/UNMARK) nebo ochrannou stopku 🖐️ (HOLD_STOP/UNSTOP)."""
+        self.ctrl.release_r()
+        self.last_auto_action_at = time.monotonic()
+        exec_w = self.scheduler.exec_world or getattr(self, "active_world", "H")
+        mode_str = (mode or ("MARK" if want_mark else "UNMARK")).strip().upper()
+        is_stop_box_op = mode_str in ("HOLD_STOP", "UNSTOP")
+        want_checked = mode_str in ("MARK", "HOLD_STOP")
+        expected_prefix = f"SIGNAL:{mode_str}:{target_id}:"
+        gx, gy = self._resolve_target_xy(tx, ty, hwnd)
+        label = self._sector_label(target_id)
+
+        self.scanner.refresh_snapshot()
+        if self.scanner.find_modal_popup() == 2:
+            if mode_str == "UNSTOP":
+                self.dismiss_modal_popup_if_open(False)
+                self._close_province_signal_dialog()
+            else:
+                self._handle_stopka(hwnd, target_id, "pred znacenim")
+                self._ack_signal_task(exec_w, target_id, mode_str, "blocked_ignore")
+                return False
+        if self.dismiss_modal_popup_if_open(False) > 0 or self.scanner.is_center_dialog_open():
+            self._close_province_signal_dialog()
+
+        now = time.monotonic()
+        can_reuse = (
+            self.known_camera_stop == stop_code
+            and self.map_zoomed_out
+            and (now - self.known_camera_at) < 40.0
+        )
+        self.reset_prep_state()
+        if not can_reuse:
+            self.ensure_zoomed_out()
+            self.move_camera_to_stop(stop_code)
+
+        cur_before = self._get_current_command()[1]
+        if cur_before and not cur_before.startswith(expected_prefix):
+            return False
+
+        def _open_for_signal(wait_s: float) -> tuple[bool, str]:
+            self.ctrl.click_at(
+                gx + random.randint(-2, 2),
+                gy + random.randint(-2, 2),
+                hold_ms=random.randint(15, 22),
+            )
+            deadline_open = time.monotonic() + wait_s
+            time.sleep(0.075)
+            while time.monotonic() < deadline_open:
+                self.scanner.refresh_snapshot()
+                pop_kind = self.scanner.find_modal_popup()
+                if pop_kind == 2:
+                    self._handle_stopka(hwnd, target_id, "pri otevreni pro znaceni")
+                    return False, "blocked_ignore"
+                if pop_kind > 0:
+                    self.dismiss_modal_popup_if_open(False)
+                    self._close_province_signal_dialog()
+                    return False, "dialog_failed"
+                if (
+                    self.scanner.find_province_signal_checkboxes() is not None
+                    or self.scanner.is_province_parchment_open()
+                ):
+                    return True, "ok"
+                time.sleep(0.025)
+            return False, "timeout"
+
+        opened, open_err = _open_for_signal(0.55 if can_reuse else 0.72)
+        if not opened and open_err == "blocked_ignore":
+            self._ack_signal_task(exec_w, target_id, mode_str, "blocked_ignore")
+            return False
+        if not opened and can_reuse and self.auto_toggle:
+            cur_retry = self._get_current_command()[1]
+            if cur_retry and not cur_retry.startswith(expected_prefix):
+                return False
+            self.invalidate_camera_state()
+            self._close_province_signal_dialog()
+            self.ensure_zoomed_out(True)
+            self.move_camera_to_stop(stop_code)
+            opened, open_err = _open_for_signal(0.75)
+            if not opened and open_err == "blocked_ignore":
+                self._ack_signal_task(exec_w, target_id, mode_str, "blocked_ignore")
+                return False
+
+        if not opened:
+            self.invalidate_camera_state()
+            self._close_province_signal_dialog()
+            self._ack_signal_task(exec_w, target_id, mode_str, "dialog_failed")
+            return False
+
+        self.known_camera_stop, self.known_camera_at = stop_code, time.monotonic()
+
+        cb_info = None
+        probe_deadline = time.monotonic() + 0.36
+        while time.monotonic() < probe_deadline:
+            self.scanner.refresh_snapshot()
+            if self.scanner.find_modal_popup() == 2:
+                self._handle_stopka(hwnd, target_id, "v okne Provincie")
+                self._ack_signal_task(exec_w, target_id, mode_str, "blocked_ignore")
+                return False
+            cb_info = self.scanner.find_province_signal_checkboxes()
+            if cb_info is not None:
+                break
+            time.sleep(0.035)
+
+        strikes_map = getattr(self, "_no_signal_perm_strikes", None)
+        if not isinstance(strikes_map, dict):
+            strikes_map = {}
+            self._no_signal_perm_strikes = strikes_map
+
+        if cb_info is None:
+            is_foreign_prov = (
+                self.scanner.is_province_parchment_open()
+                and self.scanner.find_own_budova_btn_y() == 0
+            )
+            self._close_province_signal_dialog()
+            if is_foreign_prov:
+                strikes = int(strikes_map.get(exec_w, 0)) + 1
+                strikes_map[exec_w] = strikes
+                if strikes >= 2:
+                    strikes_map[exec_w] = 0
+                    if hasattr(self, "update_world_profile") and hasattr(self, "get_world_profile"):
+                        if self.get_world_profile(exec_w).get("autoMarkTarget20"):
+                            self.update_world_profile(exec_w, {"autoMarkTarget20": False})
+                    self._ack_signal_task(exec_w, target_id, mode_str, "no_permission")
+                    self.log(
+                        f"⚠️ Značení CB ({exec_w}): V okně Provincie nejsou políčka velitele CB — automatické značky přeskočeny"
+                    )
+                    return False
+            self._ack_signal_task(exec_w, target_id, mode_str, "dialog_failed")
+            return False
+
+        strikes_map[exec_w] = 0
+
+        cur_target_checked = bool(cb_info["targetChecked"])
+        cur_ignore_checked = bool(cb_info["ignoreChecked"])
+
+        if is_stop_box_op:
+            if want_checked and cur_ignore_checked:
+                self._close_province_signal_dialog()
+                self._ack_signal_task(exec_w, target_id, mode_str, "already_set")
+                return True
+            if (not want_checked) and (not cur_ignore_checked):
+                if self.blocked_ignore_id == target_id:
+                    self.blocked_ignore_id, self.blocked_ignore_until = -1, 0.0
+                self._close_province_signal_dialog()
+                self._ack_signal_task(exec_w, target_id, mode_str, "already_cleared")
+                return True
+
+            cur_just_before_stop = self._get_current_command()[1]
+            if cur_just_before_stop and not cur_just_before_stop.startswith(expected_prefix):
+                self._close_province_signal_dialog()
+                return False
+
+            ix_box, iy_box = cb_info["ignoreXY"]  # type: ignore[misc]
+            self._click_local(
+                int(ix_box) + random.randint(-1, 1),
+                int(iy_box) + random.randint(-1, 1),
+                hold_ms=random.randint(15, 23),
+            )
+            self.last_auto_action_at = time.monotonic()
+            time.sleep(0.03)
+            self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+
+            stop_confirmed = False
+            verify_stop_deadline = time.monotonic() + 0.52
+            time.sleep(0.09)
+            while time.monotonic() < verify_stop_deadline:
+                self.scanner.refresh_snapshot()
+                after_stop_cb = self.scanner.find_province_signal_checkboxes()
+                if after_stop_cb is not None and bool(after_stop_cb["ignoreChecked"]) == want_checked:
+                    stop_confirmed = True
+                    break
+                time.sleep(0.035)
+
+            self._close_province_signal_dialog()
+            self.last_auto_action_at = time.monotonic()
+            if stop_confirmed:
+                if not want_checked and self.blocked_ignore_id == target_id:
+                    self.blocked_ignore_id, self.blocked_ignore_until = -1, 0.0
+                self._ack_signal_task(exec_w, target_id, mode_str, "clicked")
+                if want_checked:
+                    self.log(f"🛡️🖐️ Sektor {label} držen před zavřením (Střed 1–2) — nastavena ochranná stopka")
+                else:
+                    self.log(f"⚔️ Uvolněna stopka ze sektoru {label} (Střed 1–2) — připraveno k zavření")
+                return True
+
+            self._ack_signal_task(exec_w, target_id, mode_str, "dialog_failed")
+            return False
+
+        if cur_ignore_checked:
+            self._close_province_signal_dialog()
+            self._ack_signal_task(exec_w, target_id, mode_str, "blocked_ignore")
+            self.log(f"🖐️ Sektor {label} má stopku jiného velitele — na značku nesahám")
+            return False
+
+        if want_checked and cur_target_checked:
+            self._close_province_signal_dialog()
+            self._ack_signal_task(exec_w, target_id, mode_str, "already_set")
+            self.log(f"🎯 Sektor {label} už terč má (označil jiný velitel) — ponechávám beze změny")
+            return True
+
+        if (not want_checked) and (not cur_target_checked):
+            self._close_province_signal_dialog()
+            self._ack_signal_task(exec_w, target_id, mode_str, "already_cleared")
+            return True
+
+        cur_just_before_click = self._get_current_command()[1]
+        if cur_just_before_click and not cur_just_before_click.startswith(expected_prefix):
+            self._close_province_signal_dialog()
+            return False
+
+        tx_box, ty_box = cb_info["targetXY"]  # type: ignore[misc]
+        self._click_local(
+            int(tx_box) + random.randint(-1, 1),
+            int(ty_box) + random.randint(-1, 1),
+            hold_ms=random.randint(15, 23),
+        )
+        self.last_auto_action_at = time.monotonic()
+        time.sleep(0.03)
+        self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+
+        confirmed = False
+        aborted_ignore = False
+        verify_deadline = time.monotonic() + 0.52
+        time.sleep(0.09)
+        while time.monotonic() < verify_deadline:
+            self.scanner.refresh_snapshot()
+            after_cb = self.scanner.find_province_signal_checkboxes()
+            if after_cb is not None:
+                if bool(after_cb["ignoreChecked"]):
+                    aborted_ignore = True
+                    break
+                if bool(after_cb["targetChecked"]) == want_checked:
+                    confirmed = True
+                    break
+            time.sleep(0.035)
+
+        self._close_province_signal_dialog()
+        self.last_auto_action_at = time.monotonic()
+
+        if aborted_ignore:
+            self._ack_signal_task(exec_w, target_id, mode_str, "blocked_ignore")
+            self.log(f"🖐️ Sektor {label}: během značení naskočila stopka — respektuji stopku")
+            return False
+
+        if confirmed:
+            self._ack_signal_task(exec_w, target_id, mode_str, "clicked")
+            if want_checked:
+                self.log(f"🎯 Označen 20% sektor {label} terčem")
+            else:
+                self.log(f"🧹 Odznačen terč ze sektoru {label} (ztracen přístup nebo postih > 20 %)")
+            return True
+
+        self._ack_signal_task(exec_w, target_id, mode_str, "dialog_failed")
+        return False
 
     def _try_click_manual_province_attack(self, hwnd: int) -> bool:
         if not self.ctrl.is_foe_foreground(hwnd):

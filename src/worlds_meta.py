@@ -26,8 +26,28 @@ FOE_WORLDS: list[dict[str, Any]] = [
 
 WORLD_BY_LETTER: dict[str, dict[str, Any]] = {w["letter"]: w for w in FOE_WORLDS}
 WORLD_BY_CZ: dict[str, dict[str, Any]] = {w["czCode"].upper(): w for w in FOE_WORLDS}
+WORLD_TAG_TITLE_RE = re.compile(r"\[W:([A-H])\]")
+WORLD_NAME_TITLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"(?:^|[\s\-–—(]){re.escape(w['worldName'])}(?:$|[\s\-–—)])", re.IGNORECASE), w["letter"])
+    for w in FOE_WORLDS
+)
 CZ_HOST_RE = re.compile(r"\b(cz[1-8])\.forgeofempires\.com\b", re.IGNORECASE)
 MAC_CLEAN_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+
+
+def extract_world_from_title(title: str | None) -> str:
+    """Rozpozna svet A-H z titulku okna Chrome (prirozeny nazev sveta 'Forge of Empires - Houndsmoor' i zpetne '[W:H]')."""
+    if not title:
+        return ""
+    s = str(title)
+    m_tag = WORLD_TAG_TITLE_RE.search(s)
+    if m_tag:
+        return m_tag.group(1)
+    if "forge of empires" in s.lower() or "[cb:" in s.lower():
+        for pat, ltr in WORLD_NAME_TITLE_PATTERNS:
+            if pat.search(s):
+                return ltr
+    return ""
 
 
 def detect_world_from_url(url: str | None) -> str:
@@ -94,18 +114,21 @@ def format_mac_address(raw_mac: str | None) -> str:
 
 
 def build_jsonp_world_tagger_js(letter: str) -> str:
-    """Vlozi do stranky FoE lehke oznaceni titulku okna [W:X], aby Win32 odlisilo vice oken Chrome."""
+    """Vlozi do stranky FoE prirozeny nazev sveta v titulku ('Forge of Empires - Houndsmoor') bez hranatych zavorek."""
     ltr = normalize_world_letter(letter, "")
     if ltr not in WORLD_BY_LETTER:
         return ""
+    w_name = WORLD_BY_LETTER[ltr]["worldName"]
     return (
-        f"(function(){{var tag='[W:{ltr}]';"
-        "var apply=function(){var t=document.title||'';"
-        "if(t.indexOf(tag)===-1){document.title=t.replace(/\\s*\\[W:[A-H]\\]/g,'')+' '+tag;}};"
+        f"(function(){{var sfx=' - {w_name}';"
+        "var apply=function(){var t=String(document.title||'Forge of Empires');"
+        "var clean=t.replace(/^\\[CB:[^\\]]*\\]\\s*/i,'').replace(/\\s*\\[W:[A-H]\\]/gi,'')"
+        ".replace(/\\s*[-\\u2013\\u2014]\\s*(?:Arvahall|Brisgard|Cirgard|Dinegu|East-Nagach|Fel Dranghyr|Greifental|Houndsmoor)\\s*$/i,'').trim()||'Forge of Empires';"
+        "var want=clean+sfx;if(document.title!==want){document.title=want;}};"
         "apply();"
-        "if(window.__pmCbWorldTag!==tag){window.__pmCbWorldTag=tag;"
+        "if(window.__pmCbWorldTag!==sfx){window.__pmCbWorldTag=sfx;"
         "if(window.__pmCbWorldTimer)clearInterval(window.__pmCbWorldTimer);"
-        "window.__pmCbWorldTimer=setInterval(apply,450);}})();"
+        "window.__pmCbWorldTimer=setInterval(apply,900);}})();"
     )
 
 
