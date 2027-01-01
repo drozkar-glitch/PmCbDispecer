@@ -510,9 +510,8 @@ class ScreenScanner:
         hdr_y = self.budovy_hdr_y or 335
         y0 = hdr_y + 165
         y1 = min(CAP_Y + CAP_H - 5, hdr_y + 505)
-        best: dict[str, int | float] | None = None
-        best_navy_len = -1
-        for sx in range(1334, 1364):
+        valid_cols: list[dict[str, int | float]] = []
+        for sx in range(1334, 1372):
             navy_ys: list[int] = []
             runs: list[list[int]] = []
             for sy in range(y0, y1):
@@ -529,16 +528,15 @@ class ScreenScanner:
             thumbs = [rn for rn in runs if 18 <= (rn[1] - rn[0]) <= 70]
             if len(thumbs) != 1:
                 continue
-            if len(navy_ys) > best_navy_len:
-                best_navy_len = len(navy_ys)
-                track_top, track_bot = navy_ys[0], navy_ys[-1]
-                th_top, th_bot = thumbs[0][0], thumbs[0][1]
-                th_h = max(18, th_bot - th_top)
-                inner_top = track_top + 13
-                max_th_top = max(inner_top + 1, track_bot - 18 - th_h)
-                travel = max(1, max_th_top - inner_top)
-                ratio = max(0.0, min(1.0, (th_top - inner_top) / float(travel)))
-                best = {
+            track_top, track_bot = navy_ys[0], navy_ys[-1]
+            th_top, th_bot = thumbs[0][0], thumbs[0][1]
+            th_h = max(18, th_bot - th_top)
+            inner_top = track_top + 13
+            max_th_top = max(inner_top + 1, track_bot - 18 - th_h)
+            travel = max(1, max_th_top - inner_top)
+            ratio = max(0.0, min(1.0, (th_top - inner_top) / float(travel)))
+            valid_cols.append(
+                {
                     "sx": sx,
                     "trackTop": track_top,
                     "trackBot": track_bot,
@@ -552,7 +550,12 @@ class ScreenScanner:
                     "gap": th_top - track_top,
                     "ratio": ratio,
                 }
-        return best
+            )
+        if not valid_cols:
+            return None
+        mid = dict(valid_cols[len(valid_cols) // 2])
+        mid["sx"] = int(round((int(valid_cols[0]["sx"]) + int(valid_cols[-1]["sx"])) / 2.0))
+        return mid
 
     def budovy_list_scroll_state(self) -> int:
         """Poloha jezdce posuvniku seznamu Provincnich budov: 1 = nahore, -1 = posunuto dolu, 0 = posuvnik nenalezen."""

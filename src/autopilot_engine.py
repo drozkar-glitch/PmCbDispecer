@@ -826,10 +826,6 @@ class AutopilotEngine(AutopilotActionsMixin):
             self._worlds_telemetry[w_ltr] = enriched
             self._worlds_telemetry_at[w_ltr] = now
 
-            cbt = getattr(self, "cb_trial", None)
-            if cbt is not None and hasattr(cbt, "sync_from_world_telemetry"):
-                cbt.sync_from_world_telemetry(w_ltr, enriched)
-
             sched_patch = self.scheduler.on_telemetry(w_ltr, enriched)
 
             is_active = w_ltr == self.active_world
@@ -866,7 +862,13 @@ class AutopilotEngine(AutopilotActionsMixin):
                 if sk == "armed" and "armed" in patch:
                     continue
                 patch[sk] = sv
-            return {"ok": True, "world": w_ltr, "patch": patch}
+            cbt_snap = dict(enriched)
+
+        cbt = getattr(self, "cb_trial", None)
+        if cbt is not None and hasattr(cbt, "sync_from_world_telemetry"):
+            cbt.sync_from_world_telemetry(w_ltr, cbt_snap)
+
+        return {"ok": True, "world": w_ltr, "patch": patch}
 
     WORLD_PROFILE_KEYS: tuple[str, ...] = (
         "autoBuildCamps",

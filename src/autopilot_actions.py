@@ -677,6 +677,21 @@ class AutopilotActionsMixin:
             time.sleep(0.24)
         return False
 
+    KNOWN_BUDOVA_ROW_BY_NAME: dict[str, int] = {
+        "základní polní tábor": 1,
+        "polní tábor": 2,
+        "rozvinutý polní tábor": 3,
+        "základní cechovní kasárna": 4,
+        "cechovní kasárna": 5,
+        "pokročilá cechovní kasárna": 6,
+        "strážní věž": 7,
+        "návnady": 8,
+        "pasti": 9,
+        "základní polní základna": 10,
+        "polní základna": 11,
+        "pokročilá polní základna": 12,
+    }
+
     def _ensure_budovy_list_at_bottom(self) -> bool:
         """Posune seznam Provincnich budov na dolni doraz (posledni 3 budovy 10..12 = Polni zakladny)."""
         for attempt in range(3):
@@ -691,15 +706,15 @@ class AutopilotActionsMixin:
                 return True
             if attempt >= 2:
                 return False
-            if attempt == 1 and sb is not None:
+            if attempt == 0 and sb is not None:
                 sx = int(sb["sx"])
                 want_y = min(int(sb["trackBot"]) - 8, int(sb["maxThumbTop"]) + int(sb["thumbH"]) // 2 + 10)
                 self._drag_canvas(sx, int(sb["thumbMid"]), sx, want_y, steps=8, hold_end_s=0.06)
             else:
                 hdr_y = int(self.scanner.budovy_hdr_y or 335)
                 self._move_local(900 + random.randint(-20, 20), hdr_y + 320 + random.randint(-10, 10))
-                time.sleep(0.04)
-                self.ctrl.wheel_down(20)
+                time.sleep(0.09)
+                self.ctrl.wheel_down(24)
             time.sleep(0.05)
             self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
             time.sleep(0.24)
@@ -890,6 +905,18 @@ class AutopilotActionsMixin:
         total_rows = max(3, int(camp_plan.get("totalRows") or 12))
         planned_rows = [int(r) for r in (camp_plan.get("rows") or []) if int(r) >= 1]
         planned_names = [str(n) for n in (camp_plan.get("rowNames") or []) if n]
+        if total_rows == 12 and planned_rows:
+            fixed_rows: list[int] = []
+            for idx_r, orig_r in enumerate(planned_rows):
+                bname_lc = planned_names[idx_r].strip().lower() if idx_r < len(planned_names) else ""
+                mapped_r = self.KNOWN_BUDOVA_ROW_BY_NAME.get(bname_lc)
+                if mapped_r is not None:
+                    fixed_rows.append(mapped_r)
+                elif camp_mode == "classic":
+                    fixed_rows.append(2)
+                else:
+                    fixed_rows.append(orig_r)
+            planned_rows = fixed_rows
         plan_reason = str(camp_plan.get("reason") or "").strip()
 
         if bool(camp_plan.get("blockedTreasury")) or not planned_rows:
@@ -943,7 +970,8 @@ class AutopilotActionsMixin:
             occ_slots = 0
             saw_open = False
             grey_streak = 0
-            ready_deadline = time.monotonic() + (1.15 if attempt == 0 else 1.55)
+            base_wait_s = 2.45 if target_row > 3 else (1.15 if attempt == 0 else 1.55)
+            ready_deadline = time.monotonic() + base_wait_s
 
             while time.monotonic() < ready_deadline:
                 if self._should_abort_open_camp_build():

@@ -153,7 +153,13 @@ class LocalDispatchServer:
         if lan_ips and lan_ips[0] != "127.0.0.1":
             engine_ref.refresh_wol_info_async(lan_ips[0])
 
+        class _DispatchHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
         class Handler(BaseHTTPRequestHandler):
+            timeout = 10
+
             def log_message(self, _format: str, *_args: Any) -> None:
                 return
 
@@ -499,7 +505,7 @@ class LocalDispatchServer:
 
                 self._reply_json({"ok": False, "error": "Not found"}, code=404)
 
-        self._httpd = ThreadingHTTPServer((self.host, self.port), Handler)
+        self._httpd = _DispatchHTTPServer((self.host, self.port), Handler)
         self.port = int(self._httpd.server_address[1])
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()

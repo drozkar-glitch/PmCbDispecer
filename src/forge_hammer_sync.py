@@ -236,19 +236,19 @@ def sync_forge_hammer_modules(
 
         inject_patched = _ensure_inject_js_hooks(os.path.join(js_dir, "inject.js"), available_files)
 
-        if log_fn is not None:
-            if updated:
-                log_fn(
-                    f"📜 Forge Hammer aktualizován z GitHubu: {', '.join(updated)} (načte se při F5 / Restartu FoE)"
-                )
-            elif inject_patched:
-                log_fn("📜 Forge Hammer: opraveno napojení modulů v inject.js (?v=Date.now)")
-            elif log_if_up_to_date:
-                log_fn("📜 Moduly Forge Hammeru (pm-podhozy.js, pm-cb-stit.js, pm-diamanty.js) jsou aktuální")
+    if log_fn is not None:
+        if updated:
+            log_fn(
+                f"📜 Forge Hammer aktualizován z GitHubu: {', '.join(updated)} (načte se při F5 / Restartu FoE)"
+            )
+        elif inject_patched:
+            log_fn("📜 Forge Hammer: opraveno napojení modulů v inject.js (?v=Date.now)")
+        elif log_if_up_to_date:
+            log_fn("📜 Moduly Forge Hammeru (pm-podhozy.js, pm-cb-stit.js, pm-diamanty.js) jsou aktuální")
 
-        return {
-            "ok": True,
-            "present": True,
-            "updated": updated,
-            "inject_patched": inject_patched,
-        }
+    return {
+        "ok": True,
+        "present": True,
+        "updated": updated,
+        "inject_patched": inject_patched,
+    }

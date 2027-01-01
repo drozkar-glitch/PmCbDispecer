@@ -58,7 +58,7 @@ class BrowserWatchdog:
 
     def __init__(self, engine: Any) -> None:
         self.engine = engine
-        self._lock = threading.RLock()
+        self._lock = getattr(engine, "_lock", None) or threading.RLock()
         self._running = True
         self._restarting = False
 
