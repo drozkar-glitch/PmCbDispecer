@@ -1317,6 +1317,9 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if ltr == self.active_world:
                         self.telemetry = wt
             bucket = dict(self._pending_patches_by_world.get(ltr) or {})
+            if isinstance(patch, dict) and isinstance(patch.get("suppressFhBoxesSec"), (int, float)) and patch["suppressFhBoxesSec"] <= 0:
+                if "closeFhStamp" not in patch:
+                    bucket.pop("closeFhStamp", None)
             bucket.update(patch)
             self._pending_patches_by_world[ltr] = bucket
 

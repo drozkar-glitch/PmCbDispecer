@@ -101,7 +101,7 @@ class AutopilotActionsMixin:
         target_w = self.resolve_world(world) if hasattr(self, "resolve_world") else (world or getattr(self, "active_world", "H"))
         if hasattr(self, "queue_browser_patch"):
             self.queue_browser_patch(
-                {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 45},
+                {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 7},
                 world=target_w,
             )
         if hwnd:
@@ -172,7 +172,7 @@ class AutopilotActionsMixin:
             try:
                 from src.cb_trial_pixels import close_forge_hammer_html_boxes
 
-                close_forge_hammer_html_boxes(self, world=target_world, suppress_sec=60, wait_bridge_s=0.40)
+                close_forge_hammer_html_boxes(self, world=target_world, suppress_sec=7, wait_bridge_s=0.40)
             except Exception:
                 pass
             self._align_city_to_rt_for_cb(hwnd, world=target_world)
@@ -189,6 +189,11 @@ class AutopilotActionsMixin:
             self.log(f"Kliknuto na budovu CB ({cb_x}, {cb_y}) na Svete {target_world} — pripadne zkalibruj pres F7")
             return "clicked_cb"
         finally:
+            if hasattr(self, "queue_browser_patch"):
+                try:
+                    self.queue_browser_patch({"suppressFhBoxesSec": 0}, world=self.resolve_world(world))
+                except Exception:
+                    pass
             self._cb_nav_busy = False
 
     def dismiss_modal_popup_if_open(self, take_snapshot: bool = False) -> int:

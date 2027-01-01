@@ -670,7 +670,7 @@ class CbTrialStarter:
                         "NEXT_DAY_ENTERING_CB",
                         f"⚔️ {spec['title']}: Vstupuji z města do mapy CB ({cb_x}, {cb_y}) pro změnu zkoušky...",
                     )
-                    close_forge_hammer_html_boxes(self.engine, world=world, suppress_sec=45, wait_bridge_s=0.38)
+                    close_forge_hammer_html_boxes(self.engine, world=world, suppress_sec=8, wait_bridge_s=0.38)
                     self.engine._align_city_to_rt_for_cb(hwnd, world=world)
                     self.engine._click_local(cb_x, cb_y, hold_ms=24)
                     time.sleep(0.04)
@@ -753,6 +753,11 @@ class CbTrialStarter:
             self._set_phase_note("IDLE", err_msg)
             self.engine.log(err_msg)
         finally:
+            if hasattr(self.engine, "queue_browser_patch"):
+                try:
+                    self.engine.queue_browser_patch({"suppressFhBoxesSec": 0}, world=world)
+                except Exception:
+                    pass
             if nav_locked:
                 self.engine._cb_nav_busy = False
             with self._lock:
@@ -913,6 +918,8 @@ class CbTrialStarter:
 
         if all_done:
             self._persist_armed_state(False, 0)
+        if hasattr(self.engine, "queue_browser_patch"):
+            self.engine.queue_browser_patch({"suppressFhBoxesSec": 0}, world=world)
 
         self.engine.invalidate_camera_state()
         self.engine.ctrl.beep(880, 85)
@@ -963,7 +970,7 @@ class CbTrialStarter:
 
         cb_x, cb_y = self.engine.get_world_cb_entry(world)
         self._set_phase_note("OPENING_CB", f"⚔️ {spec['title']}: Srovnávám město na RT a zkouším otevřít CB ({cb_x}, {cb_y})...")
-        close_forge_hammer_html_boxes(self.engine, world=world, suppress_sec=120, wait_bridge_s=0.45)
+        close_forge_hammer_html_boxes(self.engine, world=world, suppress_sec=9, wait_bridge_s=0.45)
         self.engine._align_city_to_rt_for_cb(hwnd, world=world)
         self.engine._click_local(cb_x, cb_y, hold_ms=24)
         time.sleep(0.04)
@@ -1055,7 +1062,7 @@ class CbTrialStarter:
                                 self._push_stored_profile_to_world(qw)
                                 if hasattr(self.engine, "queue_browser_patch"):
                                     self.engine.queue_browser_patch(
-                                        {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 420},
+                                        {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 8},
                                         world=qw,
                                     )
                             with self._lock:

@@ -476,15 +476,15 @@ def _close_fh_box_covering_cb_pixel_fallback(engine: Any, cb_x: int, cb_y: int) 
 def close_forge_hammer_html_boxes(
     engine: Any,
     world: str | None = None,
-    suppress_sec: int = 90,
+    suppress_sec: int = 8,
     wait_bridge_s: float = 0.46,
 ) -> None:
-    """Pozada PmCbStit o okamzite zavreni a docasne zablokovani HTML oken Forge Hammeru (#GuildPlayers aj.) + pixel fallback."""
+    """Pozada PmCbStit o okamzite zavreni a kratke (jen po dobu kliku na CB) zablokovani HTML oken Forge Hammeru + pixel fallback."""
     target_w = engine.resolve_world(world) if hasattr(engine, "resolve_world") else (world or getattr(engine, "active_world", "H"))
     stamp_ms = int(time.time() * 1000)
     if hasattr(engine, "queue_browser_patch"):
         engine.queue_browser_patch(
-            {"closeFhStamp": stamp_ms, "suppressFhBoxesSec": max(10, int(suppress_sec))},
+            {"closeFhStamp": stamp_ms, "suppressFhBoxesSec": max(2, int(suppress_sec))},
             world=target_w,
         )
 
@@ -509,7 +509,7 @@ def close_offseason_cb_popup(engine: Any, world: str | None = None) -> None:
     target_w = engine.resolve_world(world) if hasattr(engine, "resolve_world") else (world or getattr(engine, "active_world", "H"))
     if hasattr(engine, "queue_browser_patch"):
         engine.queue_browser_patch(
-            {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 120},
+            {"closeFhStamp": int(time.time() * 1000), "suppressFhBoxesSec": 10},
             world=target_w,
         )
     sc = engine.scanner
@@ -540,7 +540,7 @@ def close_offseason_cb_popup(engine: Any, world: str | None = None) -> None:
                     time.sleep(0.28)
                     break
     # Pokryje i 500ms zpozdeny GlobalRankingTimeout z Forge Hammeru (guildfights.js -> ShowPlayerBox)
-    close_forge_hammer_html_boxes(engine, world=target_w, suppress_sec=120, wait_bridge_s=0.58)
+    close_forge_hammer_html_boxes(engine, world=target_w, suppress_sec=10, wait_bridge_s=0.58)
 
 
 def _navigate_trial_pages(
