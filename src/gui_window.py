@@ -13,9 +13,9 @@ from typing import Any
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QClipboard, QFont, QGuiApplication, QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QScrollArea, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from src.app_updater import (
@@ -92,33 +92,40 @@ def build_stylesheet(dark: bool) -> str:
             "#f1f5f9", "#ffffff", "#cbd5e1", "#0f172a", "#475569", "#f8fafc", "#0284c7", "#e2e8f0"
         )
     return f"""
-    QMainWindow, QWidget#rootWidget {{ background-color: {bg}; color: {txt}; font-family: "Segoe UI"; font-size: 13px; }}
+    QMainWindow, QWidget#rootWidget, QWidget#scrollContent {{ background-color: {bg}; color: {txt}; font-family: "Segoe UI"; font-size: 13px; }}
+    QScrollArea#mainScroll {{ background-color: {bg}; border: none; }}
+    QScrollBar:vertical {{ background: {bg}; width: 10px; margin: 2px; border-radius: 5px; }}
+    QScrollBar::handle:vertical {{ background: {brd}; min-height: 28px; border-radius: 4px; }}
+    QScrollBar::handle:vertical:hover {{ background: {acc}; }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
     QFrame.card {{ background-color: {card}; border: 1px solid {brd}; border-radius: 12px; }}
+    QFrame.subCard {{ background-color: {inp}; border: 1px solid {brd}; border-radius: 10px; }}
     QLabel {{ color: {txt}; background: transparent; }}
     QLabel.sub {{ color: {sub}; font-size: 12px; }}
     QLabel.title {{ font-size: 17px; font-weight: 700; }}
     QLabel.secTitle {{ font-size: 13px; font-weight: 700; }}
     QLabel.badge {{ background-color: {inp}; border: 1px solid {brd}; border-radius: 10px; padding: 4px 10px; font-weight: 700; font-size: 12px; }}
-    QPushButton.badgeBtn {{ background-color: {inp}; border: 1px solid {brd}; border-radius: 10px; padding: 4px 10px; font-weight: 700; font-size: 12px; }}
+    QPushButton.badgeBtn {{ background-color: {inp}; border: 1px solid {brd}; border-radius: 10px; min-height: 16px; padding: 4px 10px; font-weight: 700; font-size: 12px; }}
     QPushButton.badgeBtn:hover {{ background-color: {hov}; border-color: {acc}; }}
     QPushButton.badgeBtn[activeMode="true"] {{ border: 1.5px solid {acc}; color: {acc}; }}
-    QPushButton {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 9px; padding: 7px 11px; font-weight: 600; }}
+    QPushButton {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 9px; min-height: 20px; padding: 6px 11px; font-weight: 600; }}
     QPushButton:hover {{ background-color: {hov}; border-color: {acc}; }}
     QPushButton:disabled {{ color: {sub}; }}
-    QPushButton#btnPrimary {{ background-color: #059669; color: #ffffff; border-color: #059669; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
+    QPushButton#btnPrimary {{ background-color: #059669; color: #ffffff; border-color: #059669; font-size: 14px; font-weight: 700; min-height: 22px; padding: 8px 14px; }}
     QPushButton#btnPrimary[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
     QPushButton#btnKi {{ background-color: #0d9488; color: #ffffff; border-color: #0d9488; font-weight: 700; }}
     QPushButton#btnKi[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
-    QPushButton#btnCbTrial {{ background-color: #059669; color: #ffffff; border-color: #059669; font-weight: 700; padding: 7px 13px; }}
+    QPushButton#btnCbTrial {{ background-color: #059669; color: #ffffff; border-color: #059669; font-weight: 700; padding: 6px 13px; }}
     QPushButton#btnCbTrial[armed="true"] {{ background-color: #d97706; border-color: #d97706; }}
-    QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; padding: 9px 14px; }}
+    QPushButton#btnDanger {{ background-color: #dc2626; color: #ffffff; border-color: #dc2626; font-size: 14px; font-weight: 700; min-height: 22px; padding: 8px 14px; }}
     QPushButton#btnEnterCb {{ background-color: #0284c7; color: #ffffff; border-color: #0284c7; font-weight: 700; }}
-    QPushButton#btnUpdate[hasUpdate="true"] {{ background-color: #059669; color: #ffffff; border-color: #34d399; font-weight: 700; padding: 7px 13px; }}
+    QPushButton#btnUpdate[hasUpdate="true"] {{ background-color: #059669; color: #ffffff; border-color: #34d399; font-weight: 700; padding: 6px 13px; }}
     QPushButton#btnUpdate[hasUpdate="true"]:hover {{ background-color: #047857; border-color: #6ee7b7; }}
-    QPushButton.wdChip {{ padding: 6px 8px; font-size: 12px; font-weight: 700; }}
+    QPushButton.wdChip {{ min-height: 18px; padding: 5px 8px; font-size: 12px; font-weight: 700; }}
     QPushButton[f9Armed="true"] {{ border: 1.5px solid #10b981; }}
     QPushButton[activeMode="true"] {{ border: 2px solid {acc}; color: {acc}; }}
-    QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 8px; padding: 5px 8px; }}
+    QLineEdit, QSpinBox, QComboBox {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 8px; min-height: 20px; padding: 4px 8px; }}
+    QPlainTextEdit {{ background-color: {inp}; color: {txt}; border: 1px solid {brd}; border-radius: 8px; padding: 5px 8px; }}
     QCheckBox {{ color: {txt}; spacing: 8px; font-weight: 600; }}
     """
 
@@ -149,6 +156,7 @@ class DispecerMainWindow(QMainWindow):
         self._last_ally_ui_sig = ""
         self._ally_btns: list[QPushButton] = []
         self._show_cb_round_stats = False
+        self._show_allies_panel = False
 
         self._sig_update_checked.connect(self._on_update_checked)
         self._sig_update_progress.connect(self._on_update_progress)
@@ -156,8 +164,8 @@ class DispecerMainWindow(QMainWindow):
 
         self.setWindowTitle(f"PM CB Dispečer v{self._app_version} — FoE Autopilot (CB + KI) & VPN Server")
         self.setWindowIcon(app_icon)
-        self.setMinimumSize(665, 920)
-        self.resize(720, 975)
+        self.setMinimumSize(680, 720)
+        self.resize(760, 960)
 
         self._build_ui()
         self._setup_tray()
@@ -199,9 +207,23 @@ class DispecerMainWindow(QMainWindow):
         root = QWidget()
         root.setObjectName("rootWidget")
         self.setCentralWidget(root)
-        main = QVBoxLayout(root)
-        main.setContentsMargins(14, 10, 14, 10)
-        main.setSpacing(8)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(12, 8, 12, 8)
+        outer.setSpacing(6)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("mainScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        content = QWidget()
+        content.setObjectName("scrollContent")
+        main = QVBoxLayout(content)
+        main.setContentsMargins(2, 2, 4, 2)
+        main.setSpacing(7)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
 
         hdr_card, hdr_lay = self._make_card()
         hdr_row = QHBoxLayout()
@@ -264,7 +286,7 @@ class DispecerMainWindow(QMainWindow):
         hdr_lay.addLayout(badge_row)
 
         self.frm_cb_stats = QFrame()
-        self.frm_cb_stats.setProperty("class", "card")
+        self.frm_cb_stats.setProperty("class", "subCard")
         cb_st_lay = QVBoxLayout(self.frm_cb_stats)
         cb_st_lay.setContentsMargins(10, 8, 10, 8)
         cb_st_lay.setSpacing(4)
@@ -368,9 +390,42 @@ class DispecerMainWindow(QMainWindow):
             "• 📦 Šetřit surky: max 2 oblehy z nejbohatších surovin v pokladně"
         )
         self.btn_camp_mode.clicked.connect(self._cycle_browser_camp_mode)
+        self.btn_allies_toggle = QPushButton("🤝 Spojenci CB ▾")
+        self.btn_allies_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_allies_toggle.setToolTip(
+            "Kliknutím rozbalíš / schováš výběr přátelských cechů pro aktuální kolo CB\n"
+            "(okolní sektory kolem jejich domečku autopilot nezavře; skončí automaticky s kolem CB)."
+        )
+        self.btn_allies_toggle.clicked.connect(self._toggle_allies_panel)
         r3b.addWidget(self.btn_camps, 1)
         r3b.addWidget(self.btn_camp_mode, 1)
+        r3b.addWidget(self.btn_allies_toggle, 1)
         act_lay.addLayout(r3b)
+
+        self.frm_allies_panel = QFrame()
+        self.frm_allies_panel.setProperty("class", "subCard")
+        ally_panel_lay = QVBoxLayout(self.frm_allies_panel)
+        ally_panel_lay.setContentsMargins(10, 8, 10, 8)
+        ally_panel_lay.setSpacing(6)
+
+        ally_hdr_row = QHBoxLayout()
+        lbl_ally_t = QLabel("🤝 Přátelské cechy v tomto CB (nezavírat okolí domečku):")
+        lbl_ally_t.setProperty("class", "secTitle")
+        ally_hdr_row.addWidget(lbl_ally_t, 1)
+        self.lbl_ally_hint = QLabel("načte se po otevření mapy CB • skončí s kolem CB")
+        self.lbl_ally_hint.setProperty("class", "sub")
+        ally_hdr_row.addWidget(self.lbl_ally_hint)
+        ally_panel_lay.addLayout(ally_hdr_row)
+
+        self.ally_btns_wrap = QWidget()
+        self.ally_btns_grid = QGridLayout(self.ally_btns_wrap)
+        self.ally_btns_grid.setContentsMargins(0, 0, 0, 0)
+        self.ally_btns_grid.setSpacing(6)
+        self.ally_btns_wrap.setVisible(False)
+        ally_panel_lay.addWidget(self.ally_btns_wrap)
+
+        self.frm_allies_panel.setVisible(False)
+        act_lay.addWidget(self.frm_allies_panel)
 
         r4 = QHBoxLayout()
         self.lbl_prio_info = QLabel("🥇 Priorita: #1 Svět H")
@@ -389,22 +444,6 @@ class DispecerMainWindow(QMainWindow):
         self.btn_panel_vis.clicked.connect(self._toggle_browser_panel_hidden)
         r4.addWidget(self.btn_panel_vis)
         act_lay.addLayout(r4)
-
-        ally_hdr_row = QHBoxLayout()
-        lbl_ally_t = QLabel("🤝 Spojenci v tomto CB (nezavírat okolí domečku):")
-        lbl_ally_t.setProperty("class", "sub")
-        ally_hdr_row.addWidget(lbl_ally_t, 1)
-        self.lbl_ally_hint = QLabel("načte se po otevření mapy CB • skončí s kolem CB")
-        self.lbl_ally_hint.setProperty("class", "sub")
-        ally_hdr_row.addWidget(self.lbl_ally_hint)
-        act_lay.addLayout(ally_hdr_row)
-
-        self.ally_btns_wrap = QWidget()
-        self.ally_btns_lay = QHBoxLayout(self.ally_btns_wrap)
-        self.ally_btns_lay.setContentsMargins(0, 0, 0, 0)
-        self.ally_btns_lay.setSpacing(5)
-        self.ally_btns_wrap.setVisible(False)
-        act_lay.addWidget(self.ally_btns_wrap)
         main.addWidget(act_card)
 
         cbt_card, cbt_lay = self._make_card()
@@ -555,6 +594,7 @@ class DispecerMainWindow(QMainWindow):
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setMaximumBlockCount(100)
+        self.txt_log.setMinimumHeight(86)
         log_lay.addWidget(self.txt_log, 1)
         main.addWidget(log_card, 1)
 
@@ -576,7 +616,7 @@ class DispecerMainWindow(QMainWindow):
         btn_quit = QPushButton("✖ Ukončit program")
         btn_quit.clicked.connect(self.quit_completely)
         foot.addWidget(btn_quit)
-        main.addLayout(foot)
+        outer.addLayout(foot)
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.app_icon, self)
@@ -761,6 +801,11 @@ class DispecerMainWindow(QMainWindow):
             self.b_fights.setProperty("activeMode", "true" if self._show_cb_round_stats else "false")
             self.b_fights.style().unpolish(self.b_fights)
             self.b_fights.style().polish(self.b_fights)
+        self.refresh_ui()
+
+    def _toggle_allies_panel(self) -> None:
+        self._show_allies_panel = not self._show_allies_panel
+        self.frm_allies_panel.setVisible(self._show_allies_panel)
         self.refresh_ui()
 
     def _on_system_theme_changed(self) -> None:
@@ -1199,29 +1244,55 @@ class DispecerMainWindow(QMainWindow):
         cb_guilds = t.get("cbGuilds") if isinstance(t.get("cbGuilds"), list) else []
         ally_ids = [int(x) for x in (t.get("allyGuildIds") or []) if isinstance(x, (int, float))]
         ally_set = set(ally_ids)
-        ally_sig = json_ally_sig = f"{act_w}:" + "|".join(
+        sel_cnt = (
+            sum(1 for g in cb_guilds if isinstance(g, dict) and int(g.get("guildId") or 0) in ally_set)
+            if cb_guilds
+            else len(ally_set)
+        )
+        chev_al = "▴" if self._show_allies_panel else "▾"
+        if sel_cnt > 0:
+            self.btn_allies_toggle.setText(f"🤝 Spojenci ({act_w}): {sel_cnt} ZAP {chev_al}")
+        else:
+            self.btn_allies_toggle.setText(f"🤝 Spojenci ({act_w}) {chev_al}")
+
+        need_al_polish = False
+        want_al_armed = sel_cnt > 0
+        want_al_mode = self._show_allies_panel or sel_cnt > 0
+        if (self.btn_allies_toggle.property("f9Armed") == "true") != want_al_armed:
+            self.btn_allies_toggle.setProperty("f9Armed", "true" if want_al_armed else "false")
+            need_al_polish = True
+        if (self.btn_allies_toggle.property("activeMode") == "true") != want_al_mode:
+            self.btn_allies_toggle.setProperty("activeMode", "true" if want_al_mode else "false")
+            need_al_polish = True
+        if need_al_polish:
+            self.btn_allies_toggle.style().unpolish(self.btn_allies_toggle)
+            self.btn_allies_toggle.style().polish(self.btn_allies_toggle)
+
+        self.frm_allies_panel.setVisible(self._show_allies_panel)
+        ally_sig = f"{act_w}:" + "|".join(
             f"{g.get('guildId')}:{g.get('name')}:{','.join(g.get('neighborShorts') or [])}:{1 if int(g.get('guildId') or 0) in ally_set else 0}"
             for g in cb_guilds
             if isinstance(g, dict)
         )
         if not cb_guilds:
             self.ally_btns_wrap.setVisible(False)
-            self.lbl_ally_hint.setText("načte se po otevření mapy CB • skončí s kolem CB")
-            self._last_ally_ui_sig = json_ally_sig
+            self.lbl_ally_hint.setText("Otevři mapu CB ve hře pro načtení cechů (skončí s kolem CB)")
+            self._last_ally_ui_sig = ally_sig
         else:
             self.ally_btns_wrap.setVisible(True)
-            sel_cnt = sum(1 for g in cb_guilds if isinstance(g, dict) and int(g.get("guildId") or 0) in ally_set)
             self.lbl_ally_hint.setText(
-                f"aktivní: {sel_cnt} (jen toto kolo CB)" if sel_cnt > 0 else "klikni na cech spojence (jen toto kolo CB)"
+                f"aktivní: {sel_cnt} (jen toto kolo CB)" if sel_cnt > 0 else "klikni na přátelský cech (jen toto kolo CB)"
             )
             if ally_sig != self._last_ally_ui_sig:
                 self._last_ally_ui_sig = ally_sig
-                while self.ally_btns_lay.count():
-                    it = self.ally_btns_lay.takeAt(0)
+                while self.ally_btns_grid.count():
+                    it = self.ally_btns_grid.takeAt(0)
                     w_old = it.widget() if it is not None else None
                     if w_old is not None:
                         w_old.deleteLater()
                 self._ally_btns.clear()
+                col_count = 3
+                btn_idx = 0
                 for g in cb_guilds:
                     if not isinstance(g, dict):
                         continue
@@ -1229,22 +1300,25 @@ class DispecerMainWindow(QMainWindow):
                     if gid <= 0:
                         continue
                     g_name = str(g.get("name") or f"Cech {gid}")
-                    short_name = (g_name[:13] + "…") if len(g_name) > 14 else g_name
+                    short_name = (g_name[:16] + "…") if len(g_name) > 17 else g_name
                     nb_list = [str(x) for x in (g.get("neighborShorts") or []) if x]
+                    nb_txt = f" ({', '.join(nb_list)})" if nb_list else ""
                     is_al = gid in ally_set
-                    ab = QPushButton(f"{'🤝 ' if is_al else ''}{short_name}")
+                    ab = QPushButton(f"{'🤝 ' if is_al else ''}{short_name}{nb_txt}")
                     ab.setProperty("class", "wdChip")
                     ab.setProperty("f9Armed", "true" if is_al else "false")
                     ab.setProperty("activeMode", "true" if is_al else "false")
-                    nb_txt = f" ({', '.join(nb_list)})" if nb_list else ""
                     sp_txt = f" • domeček {g.get('spawnShort')}" if g.get("spawnShort") else ""
                     ab.setToolTip(
                         f"{g_name}{sp_txt}\nOkolí domečku k nezavírání: {', '.join(nb_list) if nb_list else '—'}\n"
                         "Kliknutím zapneš/vypneš pro aktuální 11denní kolo CB."
                     )
                     ab.clicked.connect(lambda _chk=False, w_l=act_w, g_i=gid: self._toggle_world_ally_from_ui(w_l, g_i))
-                    self.ally_btns_lay.addWidget(ab, 1)
+                    self.ally_btns_grid.addWidget(ab, btn_idx // col_count, btn_idx % col_count)
                     self._ally_btns.append(ab)
+                    btn_idx += 1
+                for c_i in range(col_count):
+                    self.ally_btns_grid.setColumnStretch(c_i, 1)
 
         prio_order = [str(x) for x in (s.get("worldPriorityOrder") or ["H", "A", "B", "C", "D", "E", "F", "G"]) if x]
         act_rank = (prio_order.index(act_w) + 1) if act_w in prio_order else 8
