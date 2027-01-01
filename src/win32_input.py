@@ -24,13 +24,22 @@ MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_WHEEL = 0x0800
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+VK_BACK = 0x08
+VK_RETURN = 0x0D
+VK_SHIFT = 0x10
 VK_R = 0x52
+VK_A = 0x41
+VK_C = 0x43
+VK_V = 0x56
 VK_LBUTTON = 0x01
 VK_TAB = 0x09
 VK_CONTROL = 0x11
 VK_MENU = 0x12
 VK_UNASSIGNED_WAKE = 0xE8
 VK_0 = 0x30
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
 SW_MAXIMIZE = 3
 SW_RESTORE = 9
 SW_MINIMIZE = 6
@@ -195,6 +204,24 @@ class Win32Controller:
             self._u32.SystemParametersInfoW.restype = wintypes.BOOL
             self._k32.GetCurrentThreadId.argtypes = []
             self._k32.GetCurrentThreadId.restype = wintypes.DWORD
+            self._u32.OpenClipboard.argtypes = [wintypes.HWND]
+            self._u32.OpenClipboard.restype = wintypes.BOOL
+            self._u32.CloseClipboard.argtypes = []
+            self._u32.CloseClipboard.restype = wintypes.BOOL
+            self._u32.EmptyClipboard.argtypes = []
+            self._u32.EmptyClipboard.restype = wintypes.BOOL
+            self._u32.GetClipboardData.argtypes = [ctypes.c_uint]
+            self._u32.GetClipboardData.restype = ctypes.c_void_p
+            self._u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+            self._u32.SetClipboardData.restype = ctypes.c_void_p
+            self._k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+            self._k32.GlobalAlloc.restype = ctypes.c_void_p
+            self._k32.GlobalLock.argtypes = [ctypes.c_void_p]
+            self._k32.GlobalLock.restype = ctypes.c_void_p
+            self._k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+            self._k32.GlobalUnlock.restype = wintypes.BOOL
+            self._k32.GlobalFree.argtypes = [ctypes.c_void_p]
+            self._k32.GlobalFree.restype = ctypes.c_void_p
 
     def beep(self, freq: int, dur_ms: int) -> None:
         if not IS_WIN:
@@ -287,6 +314,149 @@ class Win32Controller:
         if self.r_is_down or is_pressed:
             self._send_vk(VK_R, key_up=True)
         self.r_is_down = False
+
+    def tap_vk(self, vk: int, hold_ms: int = 24) -> None:
+        """Stiskne a uvolni zadanou klavesu (napr. C pro Centrum zprav)."""
+        if not IS_WIN:
+            return
+        self._send_vk(int(vk), key_up=False)
+        time.sleep(max(0.014, float(hold_ms) / 1000.0))
+        self._send_vk(int(vk), key_up=True)
+
+    def tap_c(self) -> None:
+        """Otevre Centrum zprav ve FoE (funguje v mape CB i ve meste)."""
+        self.tap_vk(VK_C, hold_ms=26)
+
+    def clear_and_paste_ctrl_v(self) -> None:
+        """Smaze pripadny rozpracovany text (Ctrl+A -> Backspace) a vlozi text ze schranky (Ctrl+V)."""
+        if not IS_WIN:
+            return
+        self._send_vk(VK_CONTROL, key_up=False)
+        time.sleep(0.018)
+        self._send_vk(VK_A, key_up=False)
+        time.sleep(0.018)
+        self._send_vk(VK_A, key_up=True)
+        time.sleep(0.015)
+        self._send_vk(VK_CONTROL, key_up=True)
+        time.sleep(0.025)
+        self.tap_vk(VK_BACK, hold_ms=20)
+        time.sleep(0.035)
+        self._send_vk(VK_CONTROL, key_up=False)
+        time.sleep(0.020)
+        self._send_vk(VK_V, key_up=False)
+        time.sleep(0.022)
+        self._send_vk(VK_V, key_up=True)
+        time.sleep(0.016)
+        self._send_vk(VK_CONTROL, key_up=True)
+
+    def clear_input_ctrl_a_back(self) -> None:
+        """Vycisti textove pole (Ctrl+A -> Backspace)."""
+        if not IS_WIN:
+            return
+        self._send_vk(VK_CONTROL, key_up=False)
+        time.sleep(0.018)
+        self._send_vk(VK_A, key_up=False)
+        time.sleep(0.018)
+        self._send_vk(VK_A, key_up=True)
+        time.sleep(0.015)
+        self._send_vk(VK_CONTROL, key_up=True)
+        time.sleep(0.024)
+        self.tap_vk(VK_BACK, hold_ms=20)
+        time.sleep(0.030)
+
+    def type_unicode_multiline(self, text: str) -> None:
+        """Zalozni vlozeni UTF-16 textu (vcetne emotikonu 🏹 / ⚔️ / 🛡️ a Shift+Enter) primo pres KEYEVENTF_UNICODE."""
+        if not IS_WIN or not text:
+            return
+        self.clear_input_ctrl_a_back()
+        lines = str(text).splitlines()
+        for idx, line in enumerate(lines):
+            raw_u16 = line.encode("utf-16-le")
+            units = [int.from_bytes(raw_u16[i : i + 2], "little") for i in range(0, len(raw_u16), 2)]
+            if units:
+                arr_t = INPUT * (len(units) * 2)
+                arr = arr_t()
+                for u_i, code_u in enumerate(units):
+                    dn = arr[u_i * 2]
+                    dn.type = INPUT_KEYBOARD
+                    dn.u.ki.wVk = 0
+                    dn.u.ki.wScan = code_u
+                    dn.u.ki.dwFlags = KEYEVENTF_UNICODE
+                    up = arr[u_i * 2 + 1]
+                    up.type = INPUT_KEYBOARD
+                    up.u.ki.wVk = 0
+                    up.u.ki.wScan = code_u
+                    up.u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                self._u32.SendInput(len(units) * 2, arr, ctypes.sizeof(INPUT))
+                time.sleep(0.025)
+            if idx < len(lines) - 1:
+                self._send_vk(VK_SHIFT, key_up=False)
+                time.sleep(0.014)
+                self.tap_vk(VK_RETURN, hold_ms=18)
+                time.sleep(0.014)
+                self._send_vk(VK_SHIFT, key_up=True)
+                time.sleep(0.022)
+
+    def get_clipboard_text(self) -> str | None:
+        """Precte aktualni Unicode text z Windows schranky (pro obnoveni po odeslani zpravy)."""
+        if not IS_WIN:
+            return None
+        for _ in range(5):
+            if self._u32.OpenClipboard(None):
+                try:
+                    h_data = self._u32.GetClipboardData(CF_UNICODETEXT)
+                    if not h_data:
+                        return None
+                    ptr = self._k32.GlobalLock(h_data)
+                    if not ptr:
+                        return None
+                    try:
+                        return ctypes.wstring_at(ptr)
+                    finally:
+                        self._k32.GlobalUnlock(h_data)
+                except Exception:
+                    return None
+                finally:
+                    self._u32.CloseClipboard()
+            time.sleep(0.018)
+        return None
+
+    def set_clipboard_text(self, text: str) -> bool:
+        """Ulozi plny UTF-16LE Unicode text (vcetne barevnych emotikonu 🏹 / ⚔️ / 🛡️) do Windows schranky."""
+        if not IS_WIN:
+            return False
+        raw = (str(text or "") + "\x00").encode("utf-16-le")
+        for _ in range(6):
+            if self._u32.OpenClipboard(None):
+                h_mem = 0
+                try:
+                    self._u32.EmptyClipboard()
+                    h_mem = self._k32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+                    if not h_mem:
+                        return False
+                    ptr = self._k32.GlobalLock(h_mem)
+                    if not ptr:
+                        self._k32.GlobalFree(h_mem)
+                        h_mem = 0
+                        return False
+                    ctypes.memmove(ptr, raw, len(raw))
+                    self._k32.GlobalUnlock(h_mem)
+                    if not self._u32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                        self._k32.GlobalFree(h_mem)
+                        return False
+                    h_mem = 0
+                    return True
+                except Exception:
+                    if h_mem:
+                        try:
+                            self._k32.GlobalFree(h_mem)
+                        except Exception:
+                            pass
+                    return False
+                finally:
+                    self._u32.CloseClipboard()
+            time.sleep(0.020)
+        return False
 
     def move_mouse(self, gx: int, gy: int) -> None:
         if IS_WIN:

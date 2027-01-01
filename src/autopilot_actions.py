@@ -266,6 +266,14 @@ class AutopilotActionsMixin:
                 self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
                 time.sleep(0.04)
                 continue
+            mc_dlg = self.scanner.find_message_center_dialog()
+            if mc_dlg is not None:
+                mcx, mcy = mc_dlg["closeXY"]  # type: ignore[misc]
+                self._click_local(int(mcx) + random.randint(-2, 2), int(mcy) + random.randint(-2, 2), hold_ms=20)
+                time.sleep(0.22)
+                self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+                time.sleep(0.04)
+                continue
             if self.scanner.is_battle_result_ok_open():
                 self._click_local(random.randint(935, 985), random.randint(821, 827), hold_ms=16)
                 time.sleep(0.145)
@@ -1438,6 +1446,346 @@ class AutopilotActionsMixin:
             return True
 
         self._ack_signal_task(exec_w, target_id, mode_str, "dialog_failed")
+        return False
+
+    def _ack_chat_task(
+        self,
+        world: str,
+        status: str,
+        pids: list[int] | None = None,
+        locks: list[int] | None = None,
+        manual: bool = False,
+    ) -> None:
+        if hasattr(self, "queue_browser_patch"):
+            self.queue_browser_patch(
+                {
+                    "ackChatTask": {
+                        "status": str(status),
+                        "pids": [int(x) for x in (pids or [])],
+                        "locks": [int(x) for x in (locks or [])],
+                        "manual": bool(manual),
+                        "at": int(time.time() * 1000),
+                    }
+                },
+                world=world,
+            )
+
+    def _read_live_chat_announce(self, world: str) -> dict:
+        tel, tel_at = self._get_world_tel_pair(world)
+        if (time.time() - tel_at) > 4.5:
+            return {}
+        ca = tel.get("chatAnnounce")
+        return dict(ca) if isinstance(ca, dict) else {}
+
+    def _should_abort_chat_announce(self, manual: bool) -> bool:
+        if not self._running:
+            return True
+        if not manual and not self.auto_toggle:
+            return True
+        if not manual:
+            cur_cmd = self._get_current_command()[1]
+            if cur_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:", "SIGNAL:", "STOP:")):
+                return True
+        return False
+
+    def _close_message_center_cleanly(self) -> None:
+        for _ in range(3):
+            self.scanner.refresh_snapshot()
+            mc = self.scanner.find_message_center_dialog()
+            if mc is None:
+                return
+            cx, cy = mc["closeXY"]  # type: ignore[misc]
+            self._click_local(int(cx) + random.randint(-2, 2), int(cy) + random.randint(-2, 2), hold_ms=19)
+            time.sleep(0.22)
+            self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+            time.sleep(0.05)
+
+    def announce_cb_chat_targets(self, hwnd: int, world: str, manual: bool = False) -> bool:
+        """Otevre Centrum zprav (C), najde vlakno Cechovni bitvy, overi ho a vlozi casy 🎯 20% sektoru (🏹 ... 🏹)."""
+        from src.worlds_meta import get_world_spec
+
+        ltr = self.resolve_world(world)
+        spec = get_world_spec(ltr)
+        chat_init = self._read_live_chat_announce(ltr)
+        if not chat_init or not bool(chat_init.get("wantSend")):
+            return False
+
+        is_manual = bool(manual or chat_init.get("manual"))
+        init_pids = [int(x) for x in (chat_init.get("pids") or []) if isinstance(x, (int, float))]
+        init_locks = [int(x) for x in (chat_init.get("locks") or []) if isinstance(x, (int, float))]
+
+        if not hwnd:
+            hwnd = self.ctrl.find_foe_window(ltr)[0]
+        if not hwnd:
+            if is_manual:
+                hwnd, _ = self.ensure_world_window_ready(ltr, launch_if_missing=False)
+            if not hwnd:
+                self._ack_chat_task(ltr, "no_window", init_pids, init_locks, is_manual)
+                return False
+
+        self.ctrl.release_r()
+        self.ctrl.wake_displays()
+        self._sync_monitor_for_hwnd(hwnd)
+        if is_manual:
+            self.ctrl.bring_to_foreground(hwnd)
+        elif not self._ensure_foe_active(hwnd, "Zápis časů CB do vlákna Cechovní bitvy"):
+            return False
+        time.sleep(0.14)
+
+        # Zavreme pripadnou vyskakovaci nabidku nebo jine okno pred stiskem C
+        self.scanner.refresh_snapshot()
+        promo_x, promo_y = self.scanner.find_promo_offer_close_btn()
+        if promo_x > 0 and promo_y > 0:
+            self._click_local(promo_x, promo_y, hold_ms=19)
+            time.sleep(0.24)
+            self.scanner.refresh_snapshot()
+
+        mc = self.scanner.find_message_center_dialog()
+        if mc is None and self._is_already_in_cb("", ltr, hwnd=hwnd) and self.scanner.is_center_dialog_open():
+            self.close_any_center_dialogs(4)
+            time.sleep(0.12)
+            self.scanner.refresh_snapshot()
+            mc = self.scanner.find_message_center_dialog()
+
+        # Pokud uz je otevrene jine vlakno nez Cechovni bitvy, zavreme ho krizkem [X], at C otevre cisty prehled
+        if mc is not None and mc.get("mode") == "thread":
+            live_ca = self._read_live_chat_announce(ltr)
+            if not bool(live_ca.get("isCbThreadOpen")):
+                self._close_message_center_cleanly()
+                time.sleep(0.18)
+                mc = None
+
+        # 1) Otevreni Centra zprav klavesou C
+        pre_ov_stamp = int(chat_init.get("overviewStamp") or 0)
+        if mc is None:
+            for attempt in range(2):
+                if self._should_abort_chat_announce(is_manual):
+                    return False
+                self._move_local(SAFE_MAP_X, SAFE_MAP_Y)
+                time.sleep(0.03)
+                self.ctrl.tap_c()
+                self.last_auto_action_at = time.monotonic()
+                wait_open = time.monotonic() + 1.35
+                time.sleep(0.16)
+                while time.monotonic() < wait_open:
+                    self.scanner.refresh_snapshot()
+                    mc = self.scanner.find_message_center_dialog()
+                    if mc is not None:
+                        break
+                    time.sleep(0.055)
+                if mc is not None:
+                    break
+                if attempt == 0:
+                    # Pojistne kliknuti do bezpecneho mista (kdyby mel fokus adresni radek Chrome)
+                    if self._is_already_in_cb("", ltr, hwnd=hwnd):
+                        self._click_local(SAFE_MAP_X, SAFE_MAP_Y, hold_ms=16)
+                        time.sleep(0.10)
+
+        if mc is None:
+            self._ack_chat_task(ltr, "open_failed", init_pids, init_locks, is_manual)
+            self.log(f"⚠️ Centrum zpráv (C) se na {spec['title']} nepodařilo otevřít")
+            return False
+
+        # 2) V prehledu Centra zprav zajistit zalozku Cech a najit radek 'Cechovni bitvy'
+        if mc.get("mode") == "overview":
+            wait_ov_tel = time.monotonic() + 0.90
+            while time.monotonic() < wait_ov_tel:
+                ca_now = self._read_live_chat_announce(ltr)
+                if int(ca_now.get("overviewStamp") or 0) > pre_ov_stamp:
+                    break
+                time.sleep(0.05)
+
+            self.scanner.refresh_snapshot()
+            mc = self.scanner.find_message_center_dialog()
+            ca_now = self._read_live_chat_announce(ltr)
+            if mc is None or mc.get("mode") != "overview":
+                self._close_message_center_cleanly()
+                self._ack_chat_task(ltr, "overview_lost", init_pids, init_locks, is_manual)
+                return False
+
+            if not bool(mc.get("cechTabActive")) or str(ca_now.get("activeCategory") or "guild") != "guild":
+                prev_st = int(ca_now.get("overviewStamp") or 0)
+                tx_c, ty_c = mc["cechTabXY"]  # type: ignore[misc]
+                self._click_local(int(tx_c) + random.randint(-4, 4), int(ty_c) + random.randint(-4, 4), hold_ms=19)
+                self.last_auto_action_at = time.monotonic()
+                w_cech = time.monotonic() + 1.0
+                time.sleep(0.14)
+                while time.monotonic() < w_cech:
+                    ca_now = self._read_live_chat_announce(ltr)
+                    if int(ca_now.get("overviewStamp") or 0) > prev_st:
+                        break
+                    time.sleep(0.05)
+                self.scanner.refresh_snapshot()
+                mc = self.scanner.find_message_center_dialog()
+                if mc is None or mc.get("mode") != "overview":
+                    self._close_message_center_cleanly()
+                    self._ack_chat_task(ltr, "overview_lost", init_pids, init_locks, is_manual)
+                    return False
+
+            if int(ca_now.get("cbRowIndex", -1)) < 0 and bool(mc.get("firstPageActive")):
+                prev_st = int(ca_now.get("overviewStamp") or 0)
+                fx_p, fy_p = mc["firstPageXY"]  # type: ignore[misc]
+                self._click_local(int(fx_p), int(fy_p), hold_ms=18)
+                w_fp = time.monotonic() + 0.95
+                time.sleep(0.14)
+                while time.monotonic() < w_fp:
+                    ca_now = self._read_live_chat_announce(ltr)
+                    if int(ca_now.get("overviewStamp") or 0) > prev_st:
+                        break
+                    time.sleep(0.05)
+
+            row_idx = int(ca_now.get("cbRowIndex", -1))
+            for _page in range(4):
+                if 0 <= row_idx <= 4:
+                    break
+                if self._should_abort_chat_announce(is_manual):
+                    self._close_message_center_cleanly()
+                    return False
+                self.scanner.refresh_snapshot()
+                mc = self.scanner.find_message_center_dialog()
+                if mc is None or mc.get("mode") != "overview" or not bool(mc.get("nextPageActive")):
+                    break
+                prev_st = int(ca_now.get("overviewStamp") or 0)
+                nx_p, ny_p = mc["nextPageXY"]  # type: ignore[misc]
+                self._click_local(int(nx_p) + random.randint(-2, 2), int(ny_p) + random.randint(-2, 2), hold_ms=18)
+                self.last_auto_action_at = time.monotonic()
+                w_np = time.monotonic() + 1.05
+                time.sleep(0.16)
+                while time.monotonic() < w_np:
+                    ca_now = self._read_live_chat_announce(ltr)
+                    if int(ca_now.get("overviewStamp") or 0) > prev_st:
+                        break
+                    time.sleep(0.05)
+                row_idx = int(ca_now.get("cbRowIndex", -1))
+
+            if not (0 <= row_idx <= 4):
+                self._close_message_center_cleanly()
+                self._ack_chat_task(ltr, "thread_not_found", init_pids, init_locks, is_manual)
+                self.log(f"⚠️ Vlákno „Cechovní bitvy“ nebylo v Centru zpráv ({spec['title']}) nalezeno")
+                return False
+
+            self.scanner.refresh_snapshot()
+            mc = self.scanner.find_message_center_dialog()
+            if mc is None or mc.get("mode") != "overview":
+                self._close_message_center_cleanly()
+                self._ack_chat_task(ltr, "overview_lost", init_pids, init_locks, is_manual)
+                return False
+
+            pre_conv_stamp = int(ca_now.get("openConvStamp") or 0)
+            row_x, row_y = mc["rowXYs"][row_idx]  # type: ignore[index]
+            self._click_local(int(row_x) + random.randint(-18, 18), int(row_y) + random.randint(-5, 5), hold_ms=20)
+            self.last_auto_action_at = time.monotonic()
+
+            thread_verified = False
+            w_conv = time.monotonic() + 1.65
+            time.sleep(0.18)
+            while time.monotonic() < w_conv:
+                self.scanner.refresh_snapshot()
+                mc = self.scanner.find_message_center_dialog()
+                ca_now = self._read_live_chat_announce(ltr)
+                if (
+                    mc is not None
+                    and mc.get("mode") == "thread"
+                    and int(ca_now.get("openConvStamp") or 0) > pre_conv_stamp
+                    and bool(ca_now.get("isCbThreadOpen"))
+                ):
+                    thread_verified = True
+                    break
+                time.sleep(0.055)
+
+            if not thread_verified:
+                self._close_message_center_cleanly()
+                self._ack_chat_task(ltr, "wrong_thread", init_pids, init_locks, is_manual)
+                self.log(f"⚠️ Otevřené vlákno nepotvrdilo název „Cechovní bitvy“ ({spec['title']}) — zápis zrušen")
+                return False
+
+        # 3) Kontrola cerstvych zprav od spoluhracu (duplicity) + vlozeni textu a klik na Poslat
+        time.sleep(0.08)
+        ca_open = self._read_live_chat_announce(ltr)
+        if not bool(ca_open.get("isCbThreadOpen")):
+            self._close_message_center_cleanly()
+            self._ack_chat_task(ltr, "wrong_thread", init_pids, init_locks, is_manual)
+            return False
+
+        final_text = str(ca_open.get("text") or "").strip()
+        final_pids = [int(x) for x in (ca_open.get("pids") or init_pids) if isinstance(x, (int, float))]
+        final_locks = [int(x) for x in (ca_open.get("locks") or init_locks) if isinstance(x, (int, float))]
+        if not final_text or bool(ca_open.get("alreadyInThread")):
+            self._close_message_center_cleanly()
+            self._ack_chat_task(ltr, "already_announced", init_pids, init_locks, is_manual)
+            self.log(f"📢 Časy 🎯 20% bojů ({spec['title']}) už jsou ve vláknu Cechovní bitvy vypsané — neduplikuji")
+            return True
+
+        if self._should_abort_chat_announce(is_manual):
+            self._close_message_center_cleanly()
+            return False
+
+        self.scanner.refresh_snapshot()
+        mc_thr = self.scanner.find_message_center_dialog()
+        if mc_thr is None or mc_thr.get("mode") != "thread":
+            self._close_message_center_cleanly()
+            self._ack_chat_task(ltr, "thread_closed", init_pids, init_locks, is_manual)
+            return False
+
+        saved_clipboard = self.ctrl.get_clipboard_text()
+        clip_ok = self.ctrl.set_clipboard_text(final_text)
+
+        sent_ok = False
+        try:
+            pre_sent_stamp = int(ca_open.get("lastSentStamp") or 0)
+            in_x, in_y = mc_thr["inputXY"]  # type: ignore[misc]
+            self._click_local(int(in_x) + random.randint(-20, 20), int(in_y) + random.randint(-3, 3), hold_ms=19)
+            time.sleep(0.11)
+            if clip_ok:
+                self.ctrl.clear_and_paste_ctrl_v()
+            else:
+                self.ctrl.type_unicode_multiline(final_text)
+            self.last_auto_action_at = time.monotonic()
+
+            send_ready = False
+            w_paste = time.monotonic() + 0.65
+            time.sleep(0.12)
+            while time.monotonic() < w_paste:
+                self.scanner.refresh_snapshot()
+                mc_thr = self.scanner.find_message_center_dialog()
+                if mc_thr is not None and mc_thr.get("mode") == "thread" and bool(mc_thr.get("sendEnabled")):
+                    send_ready = True
+                    break
+                time.sleep(0.045)
+
+            ca_chk = self._read_live_chat_announce(ltr)
+            if send_ready and mc_thr is not None and bool(ca_chk.get("isCbThreadOpen")) and not self._should_abort_chat_announce(is_manual):
+                sx_btn, sy_btn = mc_thr["sendXY"]  # type: ignore[misc]
+                self._click_local(int(sx_btn) + random.randint(-8, 8), int(sy_btn) + random.randint(-2, 2), hold_ms=21)
+                self.last_auto_action_at = time.monotonic()
+                w_sent = time.monotonic() + 1.15
+                time.sleep(0.16)
+                while time.monotonic() < w_sent:
+                    ca_after = self._read_live_chat_announce(ltr)
+                    if int(ca_after.get("lastSentStamp") or 0) > pre_sent_stamp:
+                        sent_ok = True
+                        break
+                    self.scanner.refresh_snapshot()
+                    mc_after = self.scanner.find_message_center_dialog()
+                    if mc_after is not None and mc_after.get("mode") == "thread" and not bool(mc_after.get("sendEnabled")):
+                        sent_ok = True
+                        break
+                    time.sleep(0.05)
+        finally:
+            if saved_clipboard is not None:
+                self.ctrl.set_clipboard_text(saved_clipboard)
+
+        self._close_message_center_cleanly()
+        self.last_auto_action_at = time.monotonic()
+
+        if sent_ok:
+            self._ack_chat_task(ltr, "sent", final_pids, final_locks, is_manual)
+            one_line = " | ".join(ln.strip() for ln in final_text.splitlines() if ln.strip())
+            self.log(f"📢 Zapsáno do Cechovní bitvy ({spec['title']}): {one_line}")
+            return True
+
+        self._ack_chat_task(ltr, "send_failed", init_pids, init_locks, is_manual)
+        self.log(f"⚠️ Nepodařilo se potvrdit odeslání zprávy do Cechovní bitvy ({spec['title']})")
         return False
 
     def _try_click_manual_province_attack(self, hwnd: int) -> bool:

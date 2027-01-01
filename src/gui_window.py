@@ -412,8 +412,21 @@ class DispecerMainWindow(QMainWindow):
             "(okolní sektory kolem jejich domečku autopilot nezavře; skončí automaticky s kolem CB)."
         )
         self.btn_allies_toggle.clicked.connect(self._toggle_allies_panel)
+        self.btn_chat_cb = QPushButton("📢 Chat CB (5m): VYP")
+        self.btn_chat_cb.setToolTip(
+            "Automatické hlášení nadcházejících bojů do vlákna „Cechovní bitvy“ (Centrum zpráv — klávesa C):\n"
+            "• ZAP: 5 minut před prvním bojem otevře Cechovní bitvy a vypíše časy zamčených 🎯 20% sektorů\n"
+            "  (⚔️ červená armáda / 🛡️ modrá armáda, s tvým podpisem 🏹 před prvním a za posledním).\n"
+            "• Zkontroluje poslední zprávy ve vláknu, takže nikdy nezopakuje časy vypsané spoluhráčem."
+        )
+        self.btn_chat_cb.clicked.connect(self._toggle_browser_chat_cb)
+        self.btn_chat_now = QPushButton("📢 Teď")
+        self.btn_chat_now.setToolTip("Hned otevřít Centrum zpráv (C) → Cechovní bitvy a vypsat aktuální zamčené 🎯 20% sektory")
+        self.btn_chat_now.clicked.connect(self._trigger_chat_cb_now)
         r3b.addWidget(self.btn_camps, 1)
         r3b.addWidget(self.btn_camp_mode, 1)
+        r3b.addWidget(self.btn_chat_cb, 1)
+        r3b.addWidget(self.btn_chat_now)
         r3b.addWidget(self.btn_allies_toggle, 1)
         act_lay.addLayout(r3b)
 
@@ -896,6 +909,21 @@ class DispecerMainWindow(QMainWindow):
         )
         self.refresh_ui()
 
+    def _toggle_browser_chat_cb(self) -> None:
+        cur = self.engine.get_world_profile(self.engine.active_world).get("autoAnnounceCbChat", False)
+        if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
+            cur = bool(self.engine.telemetry.get("autoAnnounceCbChat", cur))
+        saved = self.engine.update_world_profile(self.engine.active_world, {"autoAnnounceCbChat": not bool(cur)})
+        self.engine.log(
+            f"📢 Profil {get_world_spec(self.engine.active_world)['title']}: Hlásit 🎯 20% časy do Cechovní bitvy = "
+            + ("ZAP (5 min před prvním bojem • ⚔️/🛡️ • 🏹)" if saved["autoAnnounceCbChat"] else "VYP")
+        )
+        self.refresh_ui()
+
+    def _trigger_chat_cb_now(self) -> None:
+        self.engine.trigger_manual_cb_chat_announce(self.engine.active_world)
+        self.refresh_ui()
+
     def _toggle_browser_unl(self) -> None:
         cur = self.engine.get_world_profile(self.engine.active_world).get("ignoreLimits", False)
         if (time.time() - self.engine._get_world_tel_pair(self.engine.active_world)[1]) < 4.8:
@@ -1269,6 +1297,14 @@ class DispecerMainWindow(QMainWindow):
             self.btn_mark20.setProperty("activeMode", "true" if m20_on else "false")
             self.btn_mark20.style().unpolish(self.btn_mark20)
             self.btn_mark20.style().polish(self.btn_mark20)
+        ch_cb_on = bool(t.get("autoAnnounceCbChat"))
+        self.btn_chat_cb.setText(
+            f"📢 Chat CB ({act_w}): ZAP 🏹" if ch_cb_on else f"📢 Chat CB ({act_w}): VYP"
+        )
+        if (self.btn_chat_cb.property("activeMode") == "true") != ch_cb_on:
+            self.btn_chat_cb.setProperty("activeMode", "true" if ch_cb_on else "false")
+            self.btn_chat_cb.style().unpolish(self.btn_chat_cb)
+            self.btn_chat_cb.style().polish(self.btn_chat_cb)
         self.btn_camps.setText(
             f"🏰 Oblehy ({act_w}): ZAP" if t.get("autoBuildCamps") else f"🏰 Oblehy ({act_w}): VYP"
         )

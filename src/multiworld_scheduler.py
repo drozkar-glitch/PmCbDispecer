@@ -7,6 +7,7 @@ from collections.abc import Iterable
 import time
 from typing import Any
 
+from src.browser_watchdog import get_system_idle_seconds
 from src.worlds_meta import get_world_spec, normalize_world_letter
 
 DEFAULT_WORLD_PRIORITY: tuple[str, ...] = ("H", "A", "B", "C", "D", "E", "F", "G")
@@ -327,6 +328,18 @@ class MultiWorldScheduler:
         )
         if cmd == "WAIT:MIMO_CB" and (has_eligible_now or 0.0 < unlock_in <= CITY_PRE_FIGHT_ENTER_LEAD_SEC):
             cmd = "ENTER_CB:TERC"
+        if bridge_fresh and (not cmd or cmd == "IDLE" or cmd.startswith("WAIT:")):
+            ca = tel.get("chatAnnounce")
+            if isinstance(ca, dict) and bool(ca.get("wantSend")):
+                t_id = str(ca.get("taskId") or "auto")
+                if bool(ca.get("manual")):
+                    cmd = f"CHAT_MANUAL:{t_id}"
+                elif (
+                    unlock_in > 40.0
+                    and not self.engine.ctrl.is_lbutton_pressed()
+                    and get_system_idle_seconds() >= 8.0
+                ):
+                    cmd = f"CHAT:{t_id}"
         if has_eligible_now and cmd.startswith(("FIGHT:", "OPEN:", "ENTER_CB:")):
             unlock_in = 0.0
         return hwnd, cmd, unlock_in, (bridge_fresh or keep_known_unlock)
@@ -340,7 +353,7 @@ class MultiWorldScheduler:
         return 0.0 < h_unlock_in <= H_PREEMPT_UNLOCK_LEAD_SEC
 
     def _has_active_work(self, world: str, cmd: str) -> bool:
-        if cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:", "BUILD:", "SIGNAL:")):
+        if cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "ENTER_CB:", "BUILD:", "SIGNAL:", "CHAT:", "CHAT_MANUAL:")):
             return True
         if cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(world):
             return True
@@ -359,10 +372,12 @@ class MultiWorldScheduler:
             tier = 3
         elif cmd.startswith(("BUILD:", "SIGNAL:")):
             tier = 4
-        elif cmd.startswith("ENTER_CB:") or (0.0 < unlock_in <= SECONDARY_WAKE_LEAD_SEC):
+        elif cmd.startswith(("CHAT:", "CHAT_MANUAL:")):
             tier = 5
-        elif cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(world):
+        elif cmd.startswith("ENTER_CB:") or (0.0 < unlock_in <= SECONDARY_WAKE_LEAD_SEC):
             tier = 6
+        elif cmd == "WAIT:MIMO_CB" and hasattr(self.engine, "should_auto_enter_cb_now") and self.engine.should_auto_enter_cb_now(world):
+            tier = 7
         else:
             tier = 9
         sticky = 0 if world == self.exec_world else 1
@@ -587,7 +602,7 @@ class MultiWorldScheduler:
 
         c_hwnd, c_cmd, c_unl, c_fresh = states[chosen_w]
         needs_win = (
-            c_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:"))
+            c_cmd.startswith(("FIGHT:", "OPEN:", "PREP:", "BUILD:", "SIGNAL:", "CHAT:", "CHAT_MANUAL:"))
             or (0.0 < c_unl <= SECONDARY_WAKE_LEAD_SEC)
         )
         if not c_hwnd and c_fresh and needs_win:

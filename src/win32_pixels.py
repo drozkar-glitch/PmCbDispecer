@@ -277,6 +277,10 @@ class ScreenScanner:
             return False
 
         mid_hdr_y = int(round(sum(hdr_ys) / len(hdr_ys)))
+        # Vyloucime sirsi Centrum zprav / otevrene vlakno (ma vinove zahlavi na X=1335..1355 a [X] na X~1385, zatimco Provincni budovy maji na 1325..1355 [?]/[X])
+        if self.is_crimson_header(585, mid_hdr_y) and self.is_crimson_header(1335, mid_hdr_y) and self.is_crimson_header(1355, mid_hdr_y):
+            return False
+
         p_start = max(555, mid_hdr_y + 220)
         p_end = min(755, mid_hdr_y + 395)
         for py in range(p_start, p_end, 5):
@@ -907,8 +911,118 @@ class ScreenScanner:
                 return (cx, cy)
         return (0, 0)
 
+    def find_message_center_dialog(self) -> dict[str, object] | None:
+        """Rozpozna otevrene Centrum zprav (prehled vlaken i otevrene vlakno) a vrati souradnice ukotvene na [X]."""
+        if (
+            self.is_provincni_budovy_open()
+            or self.is_army_management_open()
+            or self.is_battle_result_ok_open()
+            or self.is_battle_wave2_open()
+        ):
+            return None
+
+        # Siroka tmave vinova hlavicka Centra zprav (~855 px pres X=585..1360, Y~325..395; Provincni budovy maji na X=1325..1355 tlacitka [?]/[X])
+        hdr_ys: list[int] = []
+        for sy in range(320, 402, 2):
+            if not (self.is_crimson_header(585, sy) and self.is_crimson_header(1335, sy) and self.is_crimson_header(1355, sy)):
+                continue
+            maroon_hits = 0
+            for sx in range(568, 1346, 48):
+                r, g, b = self.get_rgb(sx, sy)
+                if 58 <= r <= 152 and 14 <= g <= 62 and b <= 48 and (r - g) >= 34 and (r - b) >= 38:
+                    maroon_hits += 1
+            if maroon_hits >= 13:
+                hdr_ys.append(sy)
+        if len(hdr_ys) < 3:
+            return None
+        hdr_y = int(round(sum(hdr_ys) / len(hdr_ys)))
+
+        # Modrosedy zaviraci krizek [X] vpravo nahore (okolo X=1387, Y=354)
+        bx_list: list[int] = []
+        by_list: list[int] = []
+        for sy in range(max(230, hdr_y - 16), min(895, hdr_y + 18)):
+            for sx in range(1366, 1399):
+                r, g, b = self.get_rgb(sx, sy)
+                if (b - r) >= 14 and b >= 68 and g >= 52:
+                    bx_list.append(sx)
+                    by_list.append(sy)
+        if len(bx_list) >= 6:
+            close_x = int(round(sum(bx_list) / len(bx_list)))
+            close_y = int(round(sum(by_list) / len(by_list)))
+        else:
+            close_x, close_y = 1387, hdr_y
+
+        # Rozliseni otevreneho vlakna ('Napis zpravu' + 'Poslat') vs prehledu Centra zprav
+        in_y = min(900, close_y + 458)
+        input_box_hits = 0
+        for sx in range(max(555, close_x - 730), min(1390, close_x - 250), 60):
+            r, g, b = self.get_rgb(sx, in_y)
+            if 150 <= r <= 228 and 135 <= g <= 215 and 135 <= b <= 220 and abs(g - b) <= 20 and (r - b) <= 28:
+                input_box_hits += 1
+
+        if input_box_hits >= 6:
+            send_x = min(1390, close_x - 69)
+            send_y = min(902, close_y + 462)
+            send_warm = 0
+            for dx in (-26, 0, 24):
+                sr, sg, sb = self.get_rgb(max(530, min(1395, send_x + dx)), max(230, send_y - 4))
+                if sr >= 115 and (sr - sb) >= 34 and sr > sg:
+                    send_warm += 1
+            return {
+                "mode": "thread",
+                "hdrY": hdr_y,
+                "closeXY": (close_x, close_y),
+                "backXY": (max(545, close_x - 826), close_y),
+                "inputXY": (max(580, close_x - 500), in_y),
+                "sendXY": (send_x, send_y),
+                "sendEnabled": send_warm >= 2,
+            }
+
+        # Overime pergamenove radky prehledu Centra zprav
+        parch_rows = 0
+        for py in (close_y + 155, close_y + 245, close_y + 335):
+            if 235 <= py <= 895:
+                for px in (close_x - 560, close_x - 390, close_x - 210):
+                    pr, pg, pb = self.get_rgb(max(530, px), py)
+                    if pr >= 175 and pg >= 148 and pb >= 105 and (pr - pb) >= 32:
+                        parch_rows += 1
+        if parch_rows < 5:
+            return None
+
+        cech_check_x = max(555, close_x - 814)
+        cech_check_y = min(895, close_y + 63)
+        cr, cg, cb = self.get_rgb(cech_check_x, cech_check_y)
+        cech_active = cr >= 165 and cg >= 140 and (cr - cb) >= 32
+
+        pag_y = min(898, close_y + 452)
+        first_x = max(540, close_x - 451)
+        next_x = max(540, close_x - 294)
+
+        def _is_blue_pag_btn(cx_btn: int, cy_btn: int) -> bool:
+            blue_pts = 0
+            for dy in (-4, 0, 4):
+                for dx in (-5, 0, 5):
+                    br, bg, bb = self.get_rgb(cx_btn + dx, cy_btn + dy)
+                    if bb >= 82 and (bb - br) >= 14 and bg >= 65:
+                        blue_pts += 1
+            return blue_pts >= 2
+
+        rows = [(max(620, close_x - 414), min(895, close_y + 106 + idx * 76)) for idx in range(5)]
+        return {
+            "mode": "overview",
+            "hdrY": hdr_y,
+            "closeXY": (close_x, close_y),
+            "cechTabXY": (max(560, close_x - 789), min(895, close_y + 64)),
+            "cechTabActive": cech_active,
+            "rowXYs": rows,
+            "firstPageXY": (first_x, pag_y),
+            "firstPageActive": _is_blue_pag_btn(first_x, pag_y),
+            "nextPageXY": (next_x, pag_y),
+            "nextPageActive": _is_blue_pag_btn(next_x, pag_y),
+        }
+
     def is_center_dialog_open(self) -> bool:
-        """Detekuje Provincie, Spravu armady, Provincni budovy, napovedu, Vysledek bitvy, Specialni nabidky i modalni hlasky."""
+        """Detekuje Provincie, Spravu armady, Provincni budovy, Centrum zprav, Vysledek bitvy, Specialni nabidky i hlasky."""
         if (
             self.is_provincni_budovy_open()
             or self.is_army_management_open()
@@ -917,6 +1031,7 @@ class ScreenScanner:
             or self.is_battle_wave2_open()
             or self.find_lower_green_ok_btn()[0] > 0
             or self.find_promo_offer_close_btn()[0] > 0
+            or self.find_message_center_dialog() is not None
         ):
             return True
         hits = 0

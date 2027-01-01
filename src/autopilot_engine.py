@@ -94,6 +94,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         self.last_open_sig, self.last_open_attempt_at = "", 0.0
         self.last_build_sig, self.last_build_attempt_at = "", 0.0
         self.last_signal_sig, self.last_signal_attempt_at = "", 0.0
+        self.last_chat_sig, self.last_chat_attempt_at = "", 0.0
         self.last_handled_next = ""
         self.last_manual_click_at, self.last_auto_action_at = 0.0, 0.0
 
@@ -878,6 +879,7 @@ class AutopilotEngine(AutopilotActionsMixin):
         "fightUnmarked",
         "guardCenterRings",
         "autoMarkTarget20",
+        "autoAnnounceCbChat",
         "ignoreLimits",
         "maxPenalty",
         "maxAttrition",
@@ -902,6 +904,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             "fightUnmarked": True,
             "guardCenterRings": False,
             "autoMarkTarget20": False,
+            "autoAnnounceCbChat": False,
             "ignoreLimits": False,
             "maxPenalty": 20,
             "maxAttrition": 110 if ltr == "H" else 40,
@@ -932,6 +935,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             "fightUnmarked": bool(src.get("fightUnmarked", defs["fightUnmarked"])),
             "guardCenterRings": bool(src.get("guardCenterRings", defs["guardCenterRings"])),
             "autoMarkTarget20": bool(src.get("autoMarkTarget20", defs["autoMarkTarget20"])),
+            "autoAnnounceCbChat": bool(src.get("autoAnnounceCbChat", defs["autoAnnounceCbChat"])),
             "ignoreLimits": bool(src.get("ignoreLimits", defs["ignoreLimits"])),
             "maxPenalty": pen,
             "maxAttrition": att,
@@ -1375,6 +1379,11 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if (w_online and "autoMarkTarget20" in wtel)
                     else bool(wprof.get("autoMarkTarget20", False))
                 )
+                eff_auto_chat_cb = (
+                    bool(wtel.get("autoAnnounceCbChat"))
+                    if (w_online and "autoAnnounceCbChat" in wtel)
+                    else bool(wprof.get("autoAnnounceCbChat", False))
+                )
                 eff_camps = bool(wtel.get("autoBuildCamps")) if (w_online and "autoBuildCamps" in wtel) else bool(wprof["autoBuildCamps"])
                 eff_camp_mode = self.normalize_camp_build_mode(
                     wtel.get("campBuildMode") if (w_online and wtel.get("campBuildMode")) else wprof.get("campBuildMode", "classic")
@@ -1408,6 +1417,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     "fightUnmarked": eff_unmarked,
                     "guardCenterRings": eff_guard_center,
                     "autoMarkTarget20": eff_auto_mark20,
+                    "autoAnnounceCbChat": eff_auto_chat_cb,
                     "autoBuildCamps": eff_camps,
                     "campBuildMode": eff_camp_mode,
                     "panelHidden": eff_panel_hid,
@@ -1659,7 +1669,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             self._cb_calib_busy = False
 
     def _find_calib_or_test_on_other_world(self) -> tuple[str, int, str]:
-        """Zkontroluje, zda v jinem otevrenem okne FoE prave nebezi pruvodce CALIB: nebo TEST:."""
+        """Zkontroluje, zda v jinem otevrenem okne FoE prave nebezi pruvodce CALIB:, TEST: nebo rucni CHAT_MANUAL:."""
         now = time.time()
         for item in self.ctrl.list_foe_windows():
             t_cmd = str(item.get("cmd") or "").strip()
@@ -1668,12 +1678,26 @@ class AutopilotEngine(AutopilotActionsMixin):
                 return w_ltr, int(item["hwnd"]), t_cmd
         with self._lock:
             for w_ltr, w_tel in self._worlds_telemetry.items():
-                if (now - float(self._worlds_telemetry_at.get(w_ltr, 0.0))) < 3.2:
+                if (now - float(self._worlds_telemetry_at.get(w_ltr, 0.0))) < 3.4:
                     t_cmd = str(w_tel.get("cmd") or "").strip()
                     if t_cmd.startswith(("CALIB:", "TEST:")):
                         h_cand, _, _ = self.ctrl.find_foe_window(w_ltr)
                         return w_ltr, h_cand, t_cmd
+                    ca = w_tel.get("chatAnnounce")
+                    if isinstance(ca, dict) and bool(ca.get("wantSend")) and bool(ca.get("manual")):
+                        h_cand, _, _ = self.ctrl.find_foe_window(w_ltr)
+                        task_id = str(ca.get("taskId") or "manual")
+                        return w_ltr, h_cand, f"CHAT_MANUAL:{task_id}"
         return "", 0, ""
+
+    def trigger_manual_cb_chat_announce(self, world: str | None = None) -> dict[str, Any]:
+        """Pozada PmCbStit na zvolenem svete o okamzite vypsani zamcenych 🎯 20% sektoru do vlakna Cechovni bitvy."""
+        ltr = self.resolve_world(world)
+        spec = get_world_spec(ltr)
+        stamp = int(time.time() * 1000)
+        self.queue_browser_patch({"forceChatAnnounceStamp": stamp}, world=ltr)
+        self.log(f"📢 Požadavek na zápis časů 🎯 20% sektorů do Cechovní bitvy odeslán ({spec['title']})")
+        return {"ok": True, "world": ltr, "stamp": stamp}
 
     def _get_current_command(self) -> tuple[int, str]:
         """Cteni aktualniho povelu uvnitr dilcich akci (vcetne okamziteho preruseni pri priorite Sveta H)."""
@@ -1977,6 +2001,15 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self.ctrl.release_r()
                     time.sleep(0.14)
                     continue
+                if cmd.startswith("CHAT_MANUAL:"):
+                    self.ctrl.release_r()
+                    man_w = self.active_world
+                    c_sig = f"{man_w}:{cmd}"
+                    if c_sig != self.last_chat_sig or (time.monotonic() - self.last_chat_attempt_at) >= 3.5:
+                        self.last_chat_sig, self.last_chat_attempt_at = c_sig, time.monotonic()
+                        self.announce_cb_chat_targets(hwnd, man_w, manual=True)
+                    time.sleep(0.15)
+                    continue
                 if cmd.startswith(("CALIB:", "TEST:")):
                     cal_w = self.active_world
                     if self.is_world_watched(cal_w):
@@ -1991,6 +2024,18 @@ class AutopilotEngine(AutopilotActionsMixin):
                     time.sleep(0.14)
                     continue
                 self._check_prefight_1min_warnings_and_wake(hwnd, cmd)
+                if cmd.startswith("CHAT:"):
+                    self.ctrl.release_r()
+                    exec_w = self.scheduler.exec_world or self.active_world
+                    if self.was_in_fight and hwnd and self.ctrl.is_foe_foreground(hwnd):
+                        self.close_after_fight()
+                    c_sig = f"{exec_w}:{cmd}"
+                    if c_sig != self.last_chat_sig or (time.monotonic() - self.last_chat_attempt_at) >= 6.0:
+                        self.last_chat_sig, self.last_chat_attempt_at = c_sig, time.monotonic()
+                        self.announce_cb_chat_targets(hwnd, exec_w, manual=False)
+                    else:
+                        time.sleep(0.12)
+                    continue
                 if cmd.startswith("ENTER_CB:"):
                     self.ctrl.release_r()
                     self.invalidate_camera_state()

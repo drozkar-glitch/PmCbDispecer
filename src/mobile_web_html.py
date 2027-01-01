@@ -236,6 +236,10 @@ body {
   <button class="btn" id="btn-mode" style="margin-bottom:7px;">🎯 Cíl: JEN TERČE</button>
   <button class="btn" id="btn-guard-center" style="margin-bottom:7px;">🛡️ Střed 1–2: NEHLÍDAT</button>
   <button class="btn" id="btn-mark20" style="margin-bottom:7px;">🎯 Značit 20% sektory: VYP</button>
+  <div style="display:flex;gap:7px;margin-bottom:7px;">
+    <button class="btn" id="btn-chat-cb" style="flex:1;">📢 Chat CB (5m • 🏹): VYP</button>
+    <button class="btn btn-acc" id="btn-chat-now" style="width:auto;padding:10px 14px;" title="Hned vypsat zamčené 🎯 20% sektory do vlákna Cechovní bitvy">📢 Teď</button>
+  </div>
   <div class="grid2" style="margin-bottom:7px;">
     <button class="btn" id="btn-unl">♾️ Bez limitů: VYP</button>
     <button class="btn" id="btn-camps">🏰 Oblehy: VYP</button>
@@ -433,6 +437,8 @@ function fmtCampModeLabel(mode, worldLtr) {
 document.getElementById('btn-mode').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {fightUnmarked: !Boolean(lastState?.telemetry?.fightUnmarked)}});
 document.getElementById('btn-guard-center').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {guardCenterRings: !Boolean(lastState?.telemetry?.guardCenterRings)}});
 document.getElementById('btn-mark20').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {autoMarkTarget20: !Boolean(lastState?.telemetry?.autoMarkTarget20)}});
+document.getElementById('btn-chat-cb').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {autoAnnounceCbChat: !Boolean(lastState?.telemetry?.autoAnnounceCbChat)}});
+document.getElementById('btn-chat-now').onclick = () => postAction({action: 'announce_cb_chat_now', world: selectedWorld});
 document.getElementById('btn-unl').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {ignoreLimits: !Boolean(lastState?.telemetry?.ignoreLimits)}});
 document.getElementById('btn-camps').onclick = () => postAction({action: 'update_world_profile', world: selectedWorld, patch: {autoBuildCamps: !Boolean(lastState?.telemetry?.autoBuildCamps)}});
 document.getElementById('btn-camp-mode').onclick = () => {
@@ -716,6 +722,10 @@ async function refreshStatus() {
     const btnM20 = document.getElementById('btn-mark20');
     btnM20.textContent = m20On ? `🎯 Značit 20% (${selectedWorld}): ZAP (+ auto-odznačení)` : `🎯 Značit 20% (${selectedWorld}): VYP`;
     btnM20.classList.toggle('active', m20On);
+    const chCbOn = Boolean(t.autoAnnounceCbChat);
+    const btnChCb = document.getElementById('btn-chat-cb');
+    btnChCb.textContent = chCbOn ? `📢 Chat CB 5m (${selectedWorld}): ZAP 🏹` : `📢 Chat CB 5m (${selectedWorld}): VYP`;
+    btnChCb.classList.toggle('active', chCbOn);
     document.getElementById('btn-unl').textContent = t.ignoreLimits ? `♾️ Bez limitů (${selectedWorld}): ZAP` : `♾️ Bez limitů (${selectedWorld}): VYP`;
     document.getElementById('btn-camps').textContent = t.autoBuildCamps ? `🏰 Oblehy (${selectedWorld}): ZAP` : `🏰 Oblehy (${selectedWorld}): VYP`;
     document.getElementById('btn-camp-mode').textContent = fmtCampModeLabel(t.campBuildMode, selectedWorld);
