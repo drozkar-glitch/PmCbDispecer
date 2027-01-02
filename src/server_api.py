@@ -255,6 +255,27 @@ class LocalDispatchServer:
                         return
                     self._reply_json(res)
                     return
+                if path == "/api/rc_step":
+                    qs = parse_qs(parsed.query)
+                    d_b64 = (qs.get("d") or [""])[0]
+                    cb_name = (qs.get("cb") or [""])[0]
+                    req_obj: dict[str, Any] = {"op": "ping"}
+                    if d_b64:
+                        try:
+                            pad = d_b64 + ("=" * ((4 - len(d_b64) % 4) % 4))
+                            dec = json.loads(base64.urlsafe_b64decode(pad.encode("ascii")).decode("utf-8"))
+                            if isinstance(dec, dict):
+                                req_obj = dec
+                        except Exception:
+                            pass
+                    rc_p = getattr(engine_ref, "rc_placer", None)
+                    res_rc = rc_p.handle_step(req_obj) if rc_p is not None else {"ok": False, "reason": "unavailable"}
+                    if cb_name and cb_name.isidentifier():
+                        js = f"window.{cb_name} && window.{cb_name}({json.dumps(res_rc, ensure_ascii=False)});".encode("utf-8")
+                        self._reply_bytes(js, "application/javascript; charset=utf-8")
+                        return
+                    self._reply_json(res_rc)
+                    return
                 if path == "/api/screenshot.jpg":
                     jpg = engine_ref.capture_preview_jpeg()
                     if not jpg:
@@ -277,6 +298,12 @@ class LocalDispatchServer:
 
                 if parsed.path == "/api/telemetry":
                     self._reply_json(engine_ref.ingest_telemetry(data))
+                    return
+
+                if parsed.path == "/api/rc_step":
+                    rc_p = getattr(engine_ref, "rc_placer", None)
+                    res_rc = rc_p.handle_step(data) if rc_p is not None else {"ok": False, "reason": "unavailable"}
+                    self._reply_json(res_rc)
                     return
 
                 if parsed.path == "/api/action":

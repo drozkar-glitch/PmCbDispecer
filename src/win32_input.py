@@ -33,9 +33,11 @@ VK_A = 0x41
 VK_C = 0x43
 VK_V = 0x56
 VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
 VK_TAB = 0x09
 VK_CONTROL = 0x11
 VK_MENU = 0x12
+VK_ESCAPE = 0x1B
 VK_UNASSIGNED_WAKE = 0xE8
 VK_0 = 0x30
 CF_UNICODETEXT = 13
@@ -116,6 +118,13 @@ class RECT(ctypes.Structure):
         ("top", ctypes.c_int32),
         ("right", ctypes.c_int32),
         ("bottom", ctypes.c_int32),
+    ]
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int32),
+        ("y", ctypes.c_int32),
     ]
 
 
@@ -220,6 +229,8 @@ class Win32Controller:
             self._k32.GlobalLock.restype = ctypes.c_void_p
             self._k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
             self._k32.GlobalUnlock.restype = wintypes.BOOL
+            self._u32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+            self._u32.GetCursorPos.restype = wintypes.BOOL
             self._k32.GlobalFree.argtypes = [ctypes.c_void_p]
             self._k32.GlobalFree.restype = ctypes.c_void_p
 
@@ -458,9 +469,111 @@ class Win32Controller:
             time.sleep(0.020)
         return False
 
+    def get_cursor_pos(self) -> tuple[int, int]:
+        if not IS_WIN:
+            return (0, 0)
+        pt = POINT()
+        if self._u32.GetCursorPos(ctypes.byref(pt)):
+            return (int(pt.x), int(pt.y))
+        return (0, 0)
+
+    def is_user_abort_pressed(self) -> bool:
+        if not IS_WIN:
+            return False
+        return bool(
+            (self._u32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+            or (self._u32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+        )
+
     def move_mouse(self, gx: int, gy: int) -> None:
         if IS_WIN:
             self._u32.SetCursorPos(int(gx), int(gy))
+
+    def human_move_mouse(
+        self, gx: int, gy: int, duration_s: float = 0.24, check_yank: bool = True
+    ) -> tuple[bool, str]:
+        """Plynuly lidsky prejezd kurzoru po jemne zakrivene trajektorii s okamzitym prerusenim pri pohybu rukou / Esc / pravem tlacitku."""
+        if not IS_WIN:
+            return (True, "ok")
+        import math
+        import random
+
+        sx, sy = self.get_cursor_pos()
+        tx, ty = int(gx), int(gy)
+        dx, dy = float(tx - sx), float(ty - sy)
+        dist = math.hypot(dx, dy)
+        if dist < 2.0:
+            self.move_mouse(tx, ty)
+            return (True, "ok")
+
+        dur = max(0.055, min(0.65, float(duration_s)))
+        steps = max(7, min(28, int(round(dur / 0.011))))
+        step_dt = dur / float(steps)
+        nx_perp, ny_perp = -dy / dist, dx / dist
+        arc_mag = random.uniform(-1.0, 1.0) * min(18.0, max(2.5, dist * 0.045))
+
+        last_x, last_y = sx, sy
+        for i in range(1, steps + 1):
+            if self.is_user_abort_pressed():
+                return (False, "aborted_key")
+            if check_yank and i > 1:
+                cx_now, cy_now = self.get_cursor_pos()
+                if math.hypot(cx_now - last_x, cy_now - last_y) > 95.0:
+                    return (False, "aborted_mouse")
+            u = i / float(steps)
+            s = u * u * (3.0 - 2.0 * u)
+            arc = math.sin(math.pi * u) * arc_mag
+            px = int(round(sx + dx * s + nx_perp * arc))
+            py = int(round(sy + dy * s + ny_perp * arc))
+            if i == steps:
+                px, py = tx, ty
+            self.move_mouse(px, py)
+            last_x, last_y = px, py
+            time.sleep(step_dt * random.uniform(0.88, 1.12))
+        return (True, "ok")
+
+    def human_drag_mouse(
+        self, gx1: int, gy1: int, gx2: int, gy2: int, duration_s: float = 0.20
+    ) -> tuple[bool, str]:
+        """Lidsky posun mapy mesta tazenim mysi se zastavenim setrvacnosti kamery na konci."""
+        if not IS_WIN:
+            return (True, "ok")
+        import math
+        import random
+
+        ok_mv, reason = self.human_move_mouse(gx1, gy1, duration_s=random.uniform(0.11, 0.16))
+        if not ok_mv:
+            return (False, reason)
+        time.sleep(random.uniform(0.022, 0.036))
+        if self.is_user_abort_pressed():
+            return (False, "aborted_key")
+
+        dx, dy = float(int(gx2) - int(gx1)), float(int(gy2) - int(gy1))
+        steps = max(10, min(20, int(round(max(0.12, duration_s) / 0.012))))
+        step_dt = max(0.12, duration_s) / float(steps)
+        last_x, last_y = int(gx1), int(gy1)
+
+        self.mouse_down()
+        try:
+            time.sleep(random.uniform(0.020, 0.032))
+            for i in range(1, steps + 1):
+                if self.is_user_abort_pressed():
+                    return (False, "aborted_key")
+                cx_now, cy_now = self.get_cursor_pos()
+                if math.hypot(cx_now - last_x, cy_now - last_y) > 110.0:
+                    return (False, "aborted_mouse")
+                u = i / float(steps)
+                s = 1.0 - (1.0 - u) * (1.0 - u)
+                px = int(round(gx1 + dx * s))
+                py = int(round(gy1 + dy * s))
+                self.move_mouse(px, py)
+                last_x, last_y = px, py
+                time.sleep(step_dt * random.uniform(0.90, 1.10))
+            time.sleep(random.uniform(0.075, 0.105))
+        finally:
+            self.mouse_up()
+        time.sleep(0.035)
+        return (True, "ok")
 
     def mouse_down(self) -> None:
         self._send_mouse_flag(MOUSEEVENTF_LEFTDOWN)

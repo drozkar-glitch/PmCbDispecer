@@ -30,6 +30,7 @@ from src.cb_season_calendar import (
     is_cb_off_season_break,
 )
 from src.multiworld_scheduler import MultiWorldScheduler
+from src.rc_city_placer import RcCityPlacer
 from src.win32_input import IS_WIN, Win32Controller
 from src.win32_pixels import ScreenScanner
 from src.worlds_meta import (
@@ -75,6 +76,7 @@ class AutopilotEngine(AutopilotActionsMixin):
     def __init__(self) -> None:
         self.ctrl = Win32Controller()
         self.scanner = ScreenScanner()
+        self.rc_placer = RcCityPlacer(self)
         self._lock = threading.RLock()
         self._running = True
         self.config = self._load_config()
