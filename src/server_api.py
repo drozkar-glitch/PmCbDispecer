@@ -424,10 +424,6 @@ class LocalDispatchServer:
                         prof = engine_ref.update_world_profile(w_arg, patch, push_to_browser=True)
                         self._reply_json({"ok": True, "world": engine_ref.resolve_world(w_arg), "profile": prof})
                         return
-                    if act == "announce_cb_chat_now":
-                        res_ch = engine_ref.trigger_manual_cb_chat_announce(w_arg)
-                        self._reply_json(res_ch)
-                        return
                     if act == "toggle_world_ally":
                         try:
                             gid = int(data.get("guildId") or 0)

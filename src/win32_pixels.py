@@ -972,7 +972,7 @@ class ScreenScanner:
                 "mode": "thread",
                 "hdrY": hdr_y,
                 "closeXY": (close_x, close_y),
-                "backXY": (max(545, close_x - 826), close_y),
+                "backXY": (max(545, close_x - 824), close_y),
                 "inputXY": (max(580, close_x - 500), in_y),
                 "sendXY": (send_x, send_y),
                 "sendEnabled": send_warm >= 2,
@@ -1007,14 +1007,38 @@ class ScreenScanner:
                         blue_pts += 1
             return blue_pts >= 2
 
-        rows = [(max(620, close_x - 414), min(895, close_y + 106 + idx * 76)) for idx in range(5)]
+        rows = [(max(620, close_x - 414), min(895, close_y + 105 + idx * 68)) for idx in range(5)]
+
+        def _is_thread_bubble_row(ry_c: int) -> bool:
+            top_cream = 0
+            for dx_b in (-692, -682, -672):
+                tr, tg, tb = self.get_rgb(max(525, close_x + dx_b), max(230, ry_c - 12))
+                if tr >= 190 and tg >= 172 and tb >= 140 and 10 <= (tr - tb) <= 72:
+                    top_cream += 1
+            er, eg, eb = self.get_rgb(max(525, close_x - 702), ry_c)
+            edge_brown = 80 <= er <= 165 and 54 <= eg <= 126 and 28 <= eb <= 90 and (er - eb) >= 28
+            wr, wg, wb = self.get_rgb(max(525, close_x - 692), ry_c)
+            wall_cream = wr >= 195 and wg >= 180 and wb >= 150 and 10 <= (wr - wb) <= 72
+            return top_cream >= 2 and edge_brown and wall_cream
+
+        bubble_rows = [_is_thread_bubble_row(ry) for (_, ry) in rows]
+        if bubble_rows[0]:
+            first_thread_row = 0
+        elif not bubble_rows[0] and bubble_rows[1]:
+            first_thread_row = 1
+        else:
+            first_thread_row = -1
+
         return {
             "mode": "overview",
             "hdrY": hdr_y,
             "closeXY": (close_x, close_y),
-            "cechTabXY": (max(560, close_x - 789), min(895, close_y + 64)),
+            "cechTabXY": (max(560, close_x - 785), min(895, close_y + 72)),
+            "socialTabXY": (max(560, close_x - 785), min(895, close_y + 148)),
             "cechTabActive": cech_active,
             "rowXYs": rows,
+            "bubbleRows": bubble_rows,
+            "firstThreadRow": first_thread_row,
             "firstPageXY": (first_x, pag_y),
             "firstPageActive": _is_blue_pag_btn(first_x, pag_y),
             "nextPageXY": (next_x, pag_y),

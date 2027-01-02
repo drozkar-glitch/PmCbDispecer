@@ -1669,7 +1669,7 @@ class AutopilotEngine(AutopilotActionsMixin):
             self._cb_calib_busy = False
 
     def _find_calib_or_test_on_other_world(self) -> tuple[str, int, str]:
-        """Zkontroluje, zda v jinem otevrenem okne FoE prave nebezi pruvodce CALIB:, TEST: nebo rucni CHAT_MANUAL:."""
+        """Zkontroluje, zda v jinem otevrenem okne FoE prave nebezi pruvodce CALIB: nebo TEST:."""
         now = time.time()
         for item in self.ctrl.list_foe_windows():
             t_cmd = str(item.get("cmd") or "").strip()
@@ -1683,21 +1683,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     if t_cmd.startswith(("CALIB:", "TEST:")):
                         h_cand, _, _ = self.ctrl.find_foe_window(w_ltr)
                         return w_ltr, h_cand, t_cmd
-                    ca = w_tel.get("chatAnnounce")
-                    if isinstance(ca, dict) and bool(ca.get("wantSend")) and bool(ca.get("manual")):
-                        h_cand, _, _ = self.ctrl.find_foe_window(w_ltr)
-                        task_id = str(ca.get("taskId") or "manual")
-                        return w_ltr, h_cand, f"CHAT_MANUAL:{task_id}"
         return "", 0, ""
-
-    def trigger_manual_cb_chat_announce(self, world: str | None = None) -> dict[str, Any]:
-        """Pozada PmCbStit na zvolenem svete o okamzite vypsani zamcenych 🎯 20% sektoru do vlakna Cechovni bitvy."""
-        ltr = self.resolve_world(world)
-        spec = get_world_spec(ltr)
-        stamp = int(time.time() * 1000)
-        self.queue_browser_patch({"forceChatAnnounceStamp": stamp}, world=ltr)
-        self.log(f"📢 Požadavek na zápis časů 🎯 20% sektorů do Cechovní bitvy odeslán ({spec['title']})")
-        return {"ok": True, "world": ltr, "stamp": stamp}
 
     def _get_current_command(self) -> tuple[int, str]:
         """Cteni aktualniho povelu uvnitr dilcich akci (vcetne okamziteho preruseni pri priorite Sveta H)."""
@@ -2001,15 +1987,6 @@ class AutopilotEngine(AutopilotActionsMixin):
                     self.ctrl.release_r()
                     time.sleep(0.14)
                     continue
-                if cmd.startswith("CHAT_MANUAL:"):
-                    self.ctrl.release_r()
-                    man_w = self.active_world
-                    c_sig = f"{man_w}:{cmd}"
-                    if c_sig != self.last_chat_sig or (time.monotonic() - self.last_chat_attempt_at) >= 3.5:
-                        self.last_chat_sig, self.last_chat_attempt_at = c_sig, time.monotonic()
-                        self.announce_cb_chat_targets(hwnd, man_w, manual=True)
-                    time.sleep(0.15)
-                    continue
                 if cmd.startswith(("CALIB:", "TEST:")):
                     cal_w = self.active_world
                     if self.is_world_watched(cal_w):
@@ -2032,7 +2009,7 @@ class AutopilotEngine(AutopilotActionsMixin):
                     c_sig = f"{exec_w}:{cmd}"
                     if c_sig != self.last_chat_sig or (time.monotonic() - self.last_chat_attempt_at) >= 6.0:
                         self.last_chat_sig, self.last_chat_attempt_at = c_sig, time.monotonic()
-                        self.announce_cb_chat_targets(hwnd, exec_w, manual=False)
+                        self.announce_cb_chat_targets(hwnd, exec_w)
                     else:
                         time.sleep(0.12)
                     continue

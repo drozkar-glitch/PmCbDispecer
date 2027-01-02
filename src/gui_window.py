@@ -420,13 +420,9 @@ class DispecerMainWindow(QMainWindow):
             "• Zkontroluje poslední zprávy ve vláknu, takže nikdy nezopakuje časy vypsané spoluhráčem."
         )
         self.btn_chat_cb.clicked.connect(self._toggle_browser_chat_cb)
-        self.btn_chat_now = QPushButton("📢 Teď")
-        self.btn_chat_now.setToolTip("Hned otevřít Centrum zpráv (C) → Cechovní bitvy a vypsat aktuální zamčené 🎯 20% sektory")
-        self.btn_chat_now.clicked.connect(self._trigger_chat_cb_now)
         r3b.addWidget(self.btn_camps, 1)
         r3b.addWidget(self.btn_camp_mode, 1)
         r3b.addWidget(self.btn_chat_cb, 1)
-        r3b.addWidget(self.btn_chat_now)
         r3b.addWidget(self.btn_allies_toggle, 1)
         act_lay.addLayout(r3b)
 
@@ -918,10 +914,6 @@ class DispecerMainWindow(QMainWindow):
             f"📢 Profil {get_world_spec(self.engine.active_world)['title']}: Hlásit 🎯 20% časy do Cechovní bitvy = "
             + ("ZAP (5 min před prvním bojem • ⚔️/🛡️ • 🏹)" if saved["autoAnnounceCbChat"] else "VYP")
         )
-        self.refresh_ui()
-
-    def _trigger_chat_cb_now(self) -> None:
-        self.engine.trigger_manual_cb_chat_announce(self.engine.active_world)
         self.refresh_ui()
 
     def _toggle_browser_unl(self) -> None:
